@@ -5,385 +5,216 @@ An experiment in writing optimized matmul kernels in Mojo using only [Claude Cod
 - **Decode:** 1 × 11008 × 2048 (memory-bandwidth bound)
 - **Prefill:** 96 × 11008 × 2048 (compute-bound)
 
-Beyond those, the dispatch kernel and the `bench/focus.mojo` harness now run a
-wider shape set and other element types (`--dtype f32/f16/bf16`). The
-cache-blocking constants are byte-based, so every dtype gets the cache
-footprint the kernels were tuned at in f64. Before that, float32 trailed
-`linalg` by 3-7% across the whole compute-bound wide-N band: the KC cap gave
-f32 half the panel depth in bytes, and the wide TILE_N left N=11008 at 21.5
-j-tiles per core (a ~2-3% straggler tax f64 never saw because its narrower NR
-split the same N evenly). The heavy wide-N band now uses the finer
-TILE_N=4*NELTS (as the tall-K band already did) with a 16 KB-per-column KC
-cap, which lifts the f32 band to parity (interleaved A/B: up-m512 0.970 to
-0.999, M512-g 0.964 to 1.001, oddN 0.961 to 1.004, up-m256 0.945 to 0.984)
-with f64 tie-or-better on the same shapes (see docs/DESIGN.md "Wide-N heavy
-band"). The float32 small-box band is routed granularity-aware: the
-byte-based small-box gates admit twice the N×K area in f32 while the no-pack /
-1D-column hazards scale with the doubled NR=64, which had sunk sq300-f32 to
-0.25× linalg and sq320-f32 to 0.73×; routing those through `_square_ish`'s
-balanced 2D grid lifts them 3.8× and 1.5× to ~parity (see docs/DESIGN.md
-"Small-box f32 routing"). bfloat16 keeps bf16 storage and computes in f32
-(AVX-512 has no bf16 SIMD FMA, so a bf16 accumulator emulates element-wise
-at 1-5 GFLOPS): the pack stages widen A/B panels to f32 as they copy, the
-no-pack and GEMV paths widen on load, and C narrows once per tile store.
-That took every bf16 shape from 0.005-0.07× linalg to a WIN or tie over 10
-epochs (prefill 1 → 216 GFLOPS at 1.22× linalg, decode 2 → 42 at 3.9×; see
-docs/DESIGN.md "bf16: keep bf16 storage, compute in f32" and docs/SOL.md idea 2). On
-CPUs with Intel AMX (`amx_tile` + `amx_bf16`, e.g. Granite Rapids), bf16
-additionally dispatches to a `tdpbf16ps` tile kernel (`matmul/amx.mojo`, LLVM AMX
-intrinsics via `llvm_intrinsic`; docs/SOL.md idea 3) for shapes with M % 32 == K % 32 == 0 (any N):
-2x2 f32 accumulator tiles stay in tile registers across the whole K sweep,
-A is read unpacked by `tileloadd`'s strided gather, and B is VNNI
-pair-interleaved per group of j-tiles (a row-outer pack sized to 3/8 of the
-L2, with the A block reused across the group). That raises the bf16 ceiling
-roughly 9-10x past both linalg and the machine's AVX-512 f32 peak (sq2048
-~3.6 TFLOPS, the heavy wide-N band 2.6-3.2 TFLOPS, prefill ~1.7 TFLOPS on
-the 2.10 GHz 4-core Granite Rapids box; the j-tile grouping alone was
-1.4-1.7x over the first tile kernel, see docs/DESIGN.md "AMX bf16", third
-pass).
+```mojo
+from matmul import Matrix, matmul
 
-See docs/SOL.md for the speed-of-light analysis (measured FMA peak and memory
-bandwidth ceilings, per-shape rooflines, % of SOL standings, and five
-prioritized ideas for the next agents).
+var a = Matrix[DType.float32](96, 2048, fill=0.5)
+var b = Matrix[DType.float32](2048, 11008, fill=0.25)
+var c = Matrix[DType.float32](96, 11008)
+matmul(c, a, b)  # C = A * B, in float64, float32 or bfloat16
+```
+
+## How it works
+
+The library is about 750 lines in four files, with one idea per file.
+
+**One micro-kernel** (`matmul/grid.mojo`). `microkernel[dtype, R, NV]` holds an
+R-row by NV-vector block of C in AVX-512 registers, sweeps K over it, and
+stores it once. The full tile is 6 rows by 4 vectors: 24 accumulators plus 8
+live B vectors fill the 32 zmm registers exactly. A ragged edge is the same
+function at a smaller R or NV with a masked load and store, so there is no
+remainder kernel and no scalar loop.
+
+**One loop nest** (`grid_gemm`, same file). C is cut into a 2D grid of those
+tiles and each worker owns a contiguous run of it, so a wide C splits by
+columns and a thin C splits by rows with no special case. Per K panel a worker
+takes its columns a slab at a time. It reads the slab's part of B where it is
+or copies it into a dense buffer of its own, and one call sweeps every tile of
+the slab. A deep panel with a copied slab is the classic packed GEMM. A
+shallow panel read in place is a streaming GEMV. Both are the same loop with
+different numbers.
+
+**One routing function** (`matmul/plan.mojo`). `plan(m, n, k)` is a pure
+function that returns a `Plan`, a discriminated union (`Variant[Grid, Amx]`)
+whose cases carry every number their kernel needs. The kernels hold no shape
+heuristics, so this table is the whole policy:
+
+| Shape | Plan | Meaning |
+|---|---|---|
+| bf16 on an AMX machine, M and K multiples of 32, M·N·K from 2^14 | `Amx(workers, group)` | the tile-register kernel |
+| B up to 512 KB (f64, f32) | `Grid(kc=K, slab=16, in place)` | the product is cache resident, copy nothing |
+| M = 1 | `Grid(kc=16, slab=16, in place)` | a GEMV: read B once, 16 rows at a time (bf16 also reads each row one tile ahead) |
+| M up to 16 | `Grid(kc=32, slab=16, in place, read ahead)` | read B once, 32 rows at a time, each row one tile ahead |
+| M up to 256 | `Grid(kc=min(K, 512), slab=2, copied)` | small-M GEMM |
+| everything else | `Grid(kc=min(K, 2048), slab=1, copied)` | large GEMM |
+
+A product worth under about 45 µs of one core runs on the calling thread:
+16 MB of (M + 6)·N·K elements on the grid (the 6 rows stand for reading B),
+2^25 multiply-adds on the tiles. Every other product uses all physical cores.
+
+**One AMX kernel** (`matmul/amx.mojo`) for bf16 on CPUs that have it.
+`tdpbf16ps` does about 16 times the flops per cycle of an AVX-512 f32 FMA.
+
+bf16 without AMX runs on the grid in f32. Each worker widens the rows of A and
+the columns of B it is about to use into its own buffers, accumulates C wide,
+and rounds each slab once.
+
+docs/DESIGN.md explains each choice, the measurement behind every constant,
+the known gaps, and the dead ends.
 
 ## Results
 
-Peak GFLOPS by hardware (higher is better):
+Measured 2026-12-07 on a 4-core Granite Rapids VM: Intel Xeon @ 2.30 GHz,
+AVX-512 and AMX, 2 MB of L2 per core, 504 MB of L3, KVM, Mojo 1.0.0b3
+(Machine C in docs/DESIGN.md). The ceilings these runs measured for
+themselves: FMA peak 428 GFLOPS in f64 and 785 to 850 in f32, AMX peak about
+11,400, L3 read 43 to 57 GB/s, DRAM read 40 to 43 GB/s. Every number below is
+specific to that machine and boot.
 
-### Prefill (96 × 11008 × 2048)
+`mojo -I . bench/focus.mojo`: 10 epochs, each the peak of 12 interleaved runs
+of `matmul` and the stdlib `linalg.matmul`. A cell is `matmul` over `linalg`,
+mean ± stdev. **WIN** marks a mean more than 2σ above 1.0. No cell is a LOSE
+(2σ below 1.0), here or on the 18 corner shapes of `--set sweep`. docs/SOL.md
+has both sets in GFLOPS and as a share of each shape's roofline.
 
-| Kernel | Xeon Skylake 2.80 GHz (4c) | Xeon Emerald Rapids 2.10 GHz (4c) |
+| Shape | M x N x K | f64 | f32 | bf16 |
+|---|---|---|---|---|
+| decode | 1 x 11008 x 2048 | 2.04 ± 0.08 **WIN** | 1.78 ± 0.10 **WIN** | 2.17 ± 0.29 **WIN** |
+| prefill | 96 x 11008 x 2048 | 1.15 ± 0.06 **WIN** | 1.11 ± 0.05 **WIN** | 4.77 ± 0.29 **WIN** |
+| sq512 | 512 x 512 x 512 | 0.97 ± 0.04 | 1.04 ± 0.08 | 6.13 ± 0.87 **WIN** |
+| sq1024 | 1024 x 1024 x 1024 | 1.01 ± 0.04 | 1.04 ± 0.12 | 7.28 ± 0.55 **WIN** |
+| sq2048 | 2048 x 2048 x 2048 | 1.02 ± 0.04 | 1.03 ± 0.02 | 7.75 ± 0.97 **WIN** |
+| M512-g | 512 x 4096 x 4096 | 1.02 ± 0.02 | 1.02 ± 0.02 | 6.07 ± 0.84 **WIN** |
+| up-m256 | 256 x 11008 x 2048 | 1.00 ± 0.02 | 0.98 ± 0.05 | 6.11 ± 0.57 **WIN** |
+| up-m512 | 512 x 11008 x 2048 | 1.01 ± 0.03 | 1.01 ± 0.01 | 6.93 ± 0.28 **WIN** |
+| dn-m512 | 512 x 2048 x 11008 | 1.03 ± 0.03 | 1.04 ± 0.04 | 4.41 ± 0.32 **WIN** |
+| sq128 | 128 x 128 x 128 | 0.90 ± 0.05 | 1.67 ± 2.84 | 3.24 ± 0.81 **WIN** |
+| sq256 | 256 x 256 x 256 | 1.00 ± 0.01 | 0.96 ± 0.03 | 3.79 ± 0.87 **WIN** |
+| sq384 | 384 x 384 x 384 | 1.03 ± 0.04 | 0.99 ± 0.06 | 5.41 ± 1.43 **WIN** |
+| box512 | 512 x 128 x 512 | 1.10 ± 0.07 | 1.02 ± 0.10 | 4.49 ± 1.13 **WIN** |
+| oddN | 512 x 11007 x 2048 | 1.01 ± 0.02 | 1.03 ± 0.03 | 6.49 ± 0.75 **WIN** |
+| sq300 | 300 x 300 x 300 | 1.14 ± 0.05 **WIN** | 0.97 ± 0.04 | 1.34 ± 0.11 **WIN** |
+| sq320 | 320 x 320 x 320 | 1.05 ± 0.02 **WIN** | 1.07 ± 0.04 | 4.03 ± 0.77 **WIN** |
+
+The bf16 column is the AMX kernel wherever M and K are multiples of 32.
+`linalg` has no AMX path, which is why those ratios are so large. decode,
+sq300 and every bf16 product on a CPU without AMX take the grid kernel.
+
+128³ is where the serial limit shows. In f32 `matmul` runs it on one core at
+170 to 184 GFLOPS. `linalg` wakes its thread pool and reads 215 to 248 when
+the pool answers quickly, so a typical epoch is near 0.78 (three single
+epochs afterwards read 0.73, 0.79 and 0.80), and one epoch with a slow pool
+puts the mean at 1.67 ± 2.84. In f64 `matmul` wakes its own pool for 128³ and
+reads 0.90. docs/DESIGN.md has the trade under `SERIAL_BYTES`.
+
+OpenBLAS and MKL on the two headline shapes, in f64 GFLOPS. The Python rows
+are the peak of 20 runs of `python bench/sota.py`, a separate process, so
+compare loosely. The Mojo rows are from the run above.
+
+| Kernel | Decode 1 x 11008 x 2048 | Prefill 96 x 11008 x 2048 |
 |---|---|---|
-| SciPy dgemm | 144.6 | 200.8 |
-| NumPy | 216.9 | 235.6 |
-| **Mojo (agentic matmul)** | 208.4 | **256.6** |
-| Mojo linalg (stdlib) | 182.4 | **247.5** |
+| SciPy `dgemm` | 3.8 | 128 |
+| NumPy (OpenBLAS) | 11.0 | 195 |
+| MKL | 10.3 | 245 |
+| Mojo `linalg` (stdlib) | 6 | 195 |
+| **`matmul`** | 12 | 224 |
 
-### Decode (1 × 11008 × 2048)
+MKL is ahead on prefill.
 
-| Kernel | Xeon Skylake 2.80 GHz (4c) | Xeon Emerald Rapids 2.10 GHz (4c) |
+## Against the design it replaced
+
+The earlier library routed every shape through a cascade of ten branches to
+six kernel drivers and three micro-kernels. The grid kernel covers all of them.
+
+| | Before | Now |
 |---|---|---|
-| SciPy dgemm | **5.5** | 8.4 |
-| NumPy | 13.4 | 25.0 |
-| **Mojo (agentic matmul)** | 13.9 | **28.5** |
-| Mojo linalg (stdlib) | 5.9 | 11.4 |
+| Library lines (`matmul/`, without the SOL probe) | 1,975 | 765 |
+| Code lines (no blanks, comments or docstrings) | 1,114 | 511 |
+| Runtime `if` / `elif` | 61 | 20 |
+| Functions | 78 | 36 |
+| Kernel drivers | 6 | 2 |
+| Micro-kernels | 3 | 1 |
+| Routing functions | 12 | 2 |
+| Files | 10 | 5 |
+| Test files | 3 | 1 |
+
+Speed against the old library, measured in one process with both kernels
+reading the same A and B and writing the same C (median of 48 interleaved
+runs, new over old):
+
+| M x N x K | f64 | f32 | bf16 |
+|---|---|---|---|
+| 1 x 11008 x 2048 (decode) | 0.96 | 0.88 | 1.12 |
+| 96 x 11008 x 2048 (prefill) | 0.88 | 0.98 | 1.10 |
+| 512 x 512 x 512 | 1.01 | 1.01 | 1.07 |
+| 1024 x 1024 x 1024 | 1.00 | 1.00 | 1.07 |
+| 2048 x 2048 x 2048 | 0.99 | 1.00 | 1.07 |
+| 512 x 4096 x 4096 | 1.04 | 1.20 | 1.03 |
+| 256 x 11008 x 2048 | 0.99 | 0.98 | 1.07 |
+| 512 x 11008 x 2048 | 1.07 | 0.97 | 1.08 |
+| 512 x 2048 x 11008 | 1.00 | 1.05 | 1.10 |
+| 512 x 11007 x 2048 (ragged N) | 1.00 | 0.97 | 1.07 |
+| 128 x 128 x 128 | 0.90 | 1.80 | 6.37 |
+| 256 x 256 x 256 | 0.99 | 1.09 | 2.94 |
+| 300 x 300 x 300 | 0.98 | 1.01 | 1.48 |
+| 512 x 128 x 512 | 0.98 | 1.01 | 1.03 |
+| 2 x 11008 x 2048 (few rows) | 1.79 | 1.47 | 1.70 |
+| 8 x 4096 x 2048 | 1.58 | 1.70 | 1.64 |
+| 16 x 4096 x 2048 | 1.21 | 1.22 | 1.26 |
+| 32 x 4096 x 2048 | 1.05 | 0.99 | 1.07 |
+| 64 x 512 x 4096 (tall K) | 1.08 | 1.27 | 1.10 |
+| 257 x 575 x 1100 (ragged) | 0.92 | 1.27 | 1.78 |
+| 512 x 16 x 512 (thin N) | 1.00 | 0.88 | 6.06 |
+| 64 x 100 x 300 | 1.36 | 2.54 | 2.69 |
+| 96 x 96 x 96 (small) | 7.32 | 8.69 | 22.86 |
+| 64 x 64 x 64 | 1.15 | 1.18 | 3.71 |
+| 33 x 47 x 51 | 4.75 | 13.17 | 15.63 |
+| 7 x 13 x 11 | 1.59 | 3.36 | 4.13 |
+| 8 x 8 x 8 | 0.57 | 2.56 | 2.68 |
+| 1 x 1 x 1 | 0.16 | 0.16 | 0.13 |
+| 1 x 100 x 100 (single row) | 0.85 | 0.69 | 0.53 |
+| 1 x 1024 x 8 | 0.71 | 0.60 | 0.70 |
+| 1 x 4096 x 1024 | 1.02 | 0.99 | 1.06 |
+
+Geometric means over every shape of that run, 72 per dtype:
+
+| Shape set | f64 | f32 | bf16 |
+|---|---|---|---|
+| The 16 focus shapes | 0.99 | 1.04 | 1.34 |
+| 16 corner shapes, 2 to 512 rows | 1.14 | 1.28 | 1.92 |
+| 14 shapes of 1 to 8 rows over a B of 2 to 360 MB | 1.24 | 1.17 | 1.23 |
+| 14 more, mostly single rows | 1.14 | 1.15 | 1.13 |
+| 12 tiny products, up to 96 x 96 x 96 | 1.65 | 2.52 | 3.18 |
+
+The 96 x 96 x 96 row measures this host's thread wake-up: the old library
+sent that product to four workers, and waking them here takes 20 to 300 µs.
+Shapes near 1.0 move by a few percent between launches. Over five launches
+the headline shapes read 0.97 to 1.04 (f64 decode), 0.91 to 0.96 (f64
+prefill), 0.83 to 0.96 (f32 decode), 0.92 to 0.99 (f32 prefill), 0.98 to 1.10
+(bf16 decode) and 1.10 to 1.24 (bf16 prefill).
+
+So the rewrite is level with the old library on the large GEMMs, 1.2 to 1.8
+times faster on 2 to 16 rows over a wide B, and 3 to 6 times faster on small
+bf16 products, which now run the AMX tiles on one core. It is behind in four
+places: the fixed cost of one call (1 x 1 x 1 at 0.13 to 0.17, 8 x 8 x 8 in
+f64 at 0.42 to 0.57), single rows over a B of a few hundred KB or less (0.5
+to 0.9), decode in f32 (0.83 to 0.96) and prefill in f64 (0.88 to 0.96).
+docs/DESIGN.md lists every gap with what was tried.
 
 ## Layout
 
 ```
-matmul/           the library (a Mojo package)
-  dispatch.mojo     matmul_dispatch: shape gates, cache heuristics, tile picks
-  microkernel.mojo  RegisterTile, operand loaders, the three micro-kernels
-  packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
-  gemv.mojo         decode_gemv (M = 1)
-  nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
-  amx.mojo          Intel AMX bf16 tile kernel (tdpbf16ps)
-  matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on
-  tile.mojo         Tile, a zero-cost window into a row-major buffer
-  cpu_cache.mojo    memoized cpuid L2/L3 detection
-  sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
-bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
-tests/            correctness suites (test_basic, test_dispatch, test_dtypes)
-examples/         demo.mojo, the post-setup smoke test
-docs/             DESIGN.md, SOL.md, COMPARISON.md
-sol/              C speed-of-light tools (FMA peak + memory bandwidth)
+matmul/        the library (a Mojo package)
+  plan.mojo      matmul, and plan: the pure function that picks a kernel
+  grid.mojo      the AVX-512 kernel: one micro-kernel over a 2D tile grid
+  amx.mojo       the Intel AMX kernel for bf16
+  matrix.mojo    Matrix and Tile
+bench/         focus.mojo (the benchmark), sol.mojo (machine ceilings), sota.py
+tests/         test_matmul.mojo
+tools/         lint.py
+examples/      demo.mojo, the post-setup smoke test
+docs/          DESIGN.md, SOL.md
 ```
-
-## Kernels
-
-The library keeps only the state-of-the-art kernels — the earlier evolution
-steps (naive, tiled, simd, parallel, register-blocked, packed, comptime, goto,
-and the v2 prefill kernel) have been removed. `matmul_dispatch` routes each
-shape to the fastest of these four:
-
-Every kernel is built on two shared, zero-cost abstractions:
-
-- **`RegisterTile`** (`matmul/microkernel.mojo`) — an MR×(NR_VECS·NELTS) block of C held in
-  SIMD registers and swept over K with `rank1_update`. The compiler flattens its
-  `InlineArray` accumulator into registers, so the FMA/load/store it emits is
-  byte-for-byte identical to a hand-numbered register nest.
-- **`Tile`** (`matmul/tile.mojo`) — a rows×cols window into a row-major buffer (rows
-  `stride` apart), generic over origin so one type names both read-only operands
-  and the writable C target. Its accessors (`sub`, `row`, `addr`) are all
-  `@always_inline` over the same offset arithmetic the kernels would write by
-  hand, so it is a zero-cost rename of `ptr + i*stride + j` — the kernels speak in
-  tiles instead of raw pointer math. Each kernel gets its operands from
-  `Matrix.noalias_view()` once at the top and threads those views (not raw
-  pointers) through its workers; `Matrix.view()` is the plain (non-noalias)
-  variant for callers off the hot path.
-
-The four kernels:
-
-- **`packed_gemm`** — the workhorse packed GEMM: per-worker A/B-panel
-  packing, the `RegisterTile` micro-kernel with hoisted B-loads + noalias,
-  a register-tiled masked tail (`masked_microkernel`) for the M- and
-  N-remainders, and an optional shared single pack of A.
-- **`decode_gemv`** — j-parallel GEMV with L1-resident column chunks and
-  software prefetch, for decode shapes (M = 1). Streams B exactly once.
-- **`nopack_gemm`** — M-parallel, no-packing register-tiled kernel for the
-  two regimes the N-parallel prefill kernel handles badly: thin-N (small N,
-  large M·K) and small M-dominant boxes whose B stays L2-resident.
-- **`serial_gemm`** — serial register-tiled kernel for tiny shapes, where
-  any thread launch / packing overhead dwarfs the compute.
-
-## Dispatch logic
-
-`matmul_dispatch` routes each shape to the kernel and tile that measured best for
-it (see the comment in `matmul_dispatch` for the authoritative table):
-
-- `M·N·K < 2^19` (tiny): serial register-tiled `serial_gemm` — no thread
-  launch, allocation, or packing. Avoids the fixed parallel-kernel overhead that
-  made tiny GEMMs 7–30× slower than `linalg` (sq8 0.03× → 2.37× after).
-- `M == 1`: decode GEMV (streams B once).
-- `2 ≤ M ≤ 5`: the packed micro-kernel with `MR = M` — packs B once and reuses it
-  across all rows (vs the GEMV re-streaming all of B per row, ~2× slower at M=4).
-- **Small box, M-dominant, B fits L2** (`M ≥ 64`, `M ≥ N`, B = `K·N·8` fits L2):
-  M-parallel, no-packing `nopack_gemm` — each core owns a band of C's rows and
-  sweeps the full N, reading A/B straight from source (B stays L2-resident, so
-  packing buys nothing). The packed prefill kernel's packing + thread-launch
-  overhead dwarfs the tiny compute on these cache-resident shapes; this branch
-  pays none of it. Fixes the worst shapes in the general sweep — sq128 0.65→1.0,
-  sq96 0.71→1.16, 512×128×512 0.56→0.84. The tile **MR is picked per shape so it
-  divides M with no leftover-row tail**: MR=6 (24 accumulators, deepest ILP) when
-  `M % 6 == 0`, else MR=4 (16 accumulators, still deep enough to hide FMA
-  latency, and divides every multiple-of-4 box). An M not divisible by MR ran its
-  tail one row at a time (a 1×NR tile) far below the MR-row throughput, which made
-  sq256 (M%6=4) the single worst shape in the robust peak sweep (~0.84); MR=4
-  brings it to ~0.95, 512×128×512 0.89→0.97, 256×128×512 0.97→1.08, while the
-  M%6==0 boxes (sq96, sq192) keep MR=6. See docs/DESIGN.md. The B-fits-L2 test is
-  **L2-adaptive**:
-  a compile-time 512 KB tier (kept cpuid-free for the few-µs tiny boxes) plus a
-  `B ≤ L2/3` tier (`_box_l2_budget`, only reached once B > 512 KB, where the op
-  is large enough that the one-time memoized cpuid is free). The no-pack route
-  re-reads all of B per MR-row block, so B must stay L2-resident *alongside* the
-  packed-A micro-panel + C + prefetch headroom across the whole M-sweep — which
-  holds only to ~1/3 of L2. On the 2 MB-L2 Xeon that admits up to sq288
-  (B≈648 KB) and **excludes** sq320+ (B≥800 KB): re-measured interleaved A/B vs
-  the packed square-ish path, no-pack wins only to sq288 (~0.92–1.00) and loses
-  badly above it (sq320 ~0.67, sq352 ~0.56, sq384 ~0.42, 640×256×512 ~0.47),
-  where the packed path runs 0.78–0.95. (An earlier, more generous `(2·L2)/3`
-  ≈ 1.35 MB cut sent sq320–sq416 + tall boxes to no-pack — they were then the
-  worst losses in the whole sweep; the old no-pack "wins" there were measured on
-  an older Mojo nightly whose `linalg.matmul` was slower and have since flipped.)
-  On a 1 MB-L2 part L2/3 = 341 KB sits below the 512 KB tier-1, so it keeps
-  no-pack only for B ≤ 512 KB. The `M ≥ N` gate keeps it unreachable for every
-  wide/headline shape (Qwen up/down proj are `N ≫ M`).
-- `M ≥ 6`: parallel `packed_gemm` (N-parallel: each worker owns a band of
-  j-tiles, reading the dominant B matrix from DRAM once into private L2). Tile and
-  KC are selected per regime — narrow NR=16 for `N ≤ 192` (so a small N still
-  splits into ≥ num_workers j-tiles), 8×24 only for very-wide-N small-M (Qwen
-  up-proj small batch), 6×32 elsewhere; KC scaled up where the L2 allows it.
-  For `M ≥ 192` this branch also packs A **once** (`SHARED_A`, see Dead ends)
-  instead of once per N-worker — a +3–10% win across the whole large-M band.
-
-Tunable parameters (tile MR×NR, KC, KU) are hardware-specific — see notes below.
-
-## Current standing vs `linalg.matmul`
-
-Validated on the Qwen MLP sweep (M = 1..512, both projection orientations) on
-the 2.10 GHz Xeon (4 cores, AVX-512, float64), measured interleaved so both
-kernels see the same turbo/thermal state:
-
-- **21/22 Qwen shapes WIN.** Decode (M=1) wins ~2.4–2.6×; small/mid-M wins
-  1.05–3.4×; the lone exception is down-proj M=512 at ~0.99 (parity).
-- Beats NumPy (OpenBLAS) and SciPy dgemm on all 22 shapes.
-- General-shape `--full` sweep: a clear majority WIN after the small-N /
-  wide-N-small-M / square-large-M / small-box fixes (the exact tally swings
-  ±several with VM turbo/thermal, so judge per-shape via interleaved A/B, not the
-  single-run count). Two recent levers: (1) the square-ish branch is now a
-  **pack-B-only / TileK=K** GEMM matching stdlib linalg (found by reading linalg's
-  open source + emit-asm: on a square A is as large as B, so linalg packs only B,
-  reads A unpacked, and sweeps the whole K so C is stored once). We do the same
-  (PACK_A=False, KC >= min(K,2048), TileN = 4·NELTS): interleaved A/B vs the old
-  pack-both square path is sq512 +19%, sq768 +14%, sq1024 +12%, sq1536 +12%, sq2048
-  +6.5% (all 2σ WIN), bit-identical to naive. The branch used to step TileN by K
-  (128/64/32), tuned for the big squares, which quietly handed the small ones an
-  **unbalanced** tiling: sq384 (K=384) got TileN=64 → 6 j-tiles across 4 cores
-  ([2,2,1,1]), the worst loss in the whole suite (and sq300, sq320 the same way).
-  Collapsing the branch to the **finest TileN=4·NELTS** (12 j-tiles for sq384,
-  3/core, balanced) removes it. In the full bench/focus.mojo harness (10 epochs, 2σ
-  verdict) sq384 goes **0.828 LOSE → 1.007 tie**, sq1024 0.974 LOSE → 0.983 tie,
-  sq512 0.962 → 0.987, sq2048/sq256 unchanged — nothing in the band regresses,
-  bit-identical (see docs/DESIGN.md "Small-N square"). The squares whose column count is
-  not a multiple of the core count (sq300, sq320 → 10 columns / 4 cores, a [3,3,3,1]
-  makespan) kept a residual loss that no TileN choice fixes; `pack_b_only_2d` now
-  splits each column into MR-row blocks so the **columns × row-blocks** grid balances
-  (sq320 540 tiles / 4 cores, 135 each), gated to where the grid makespan beats the
-  column makespan by ≥1/8. In bench/focus.mojo (10 epochs, 2σ) sq320 goes **0.883 LOSE →
-  1.021 tie** (221 → 261 GFLOPS) and sq300 1.021 tie → **1.080 WIN**, bit-identical
-  (see docs/DESIGN.md "Small-N square residual"). The same pack-B-only path also
-  takes the **big boxes** (B ~ 512 KB,
-  the top of the small-box window) off the no-pack route — sq256, 512×128×512 and
-  256×128×512 lift ~+10–14% (bonly/no-pack) and move from LOSE to parity, while
-  the genuinely small boxes (sq96/128/192) keep no-pack (B > 384 KB cut); (2) the
-  small-box M-parallel route
-  flipped the two worst shapes in the whole sweep — square sq96/sq128, which
-  interleaved-A/B (peak/40) lifts 0.65–0.71 → 1.0–1.16 — plus the tall
-  cache-resident boxes (512×128×512 0.56→0.84, 256×128×512 0.63→0.90); a later
-  MR-divides-M tile pick on that route (MR=6 only when M%6==0, else MR=4) lifted
-  the no-tail-divisible boxes another step — sq256, the single worst shape in the
-  robust peak sweep at ~0.84, to ~0.95, and 256×128×512 to ~1.08 (see the
-  small-box bullet above and docs/DESIGN.md). Residual losses are the mid/large packed
-  squares (sq512 ~0.96, sq768/1024 ~0.93–0.97 at robust peak) and low-arithmetic-
-  intensity corners (K=128, odd N/K) where `linalg`'s masked AVX-512 remainder
-  handling wins. The big-square gap is algorithmic (pack/compute overlap or
-  M-blocking), not a tile pick.
-
-### Key findings from tuning
-
-The micro-kernel itself is not the bottleneck on most shapes: `packed_gemm`
-and `linalg.matmul` compile to the same 6×32/8×24 register tile running
-`vfmadd231pd` at ~2 FMA/cycle. The wins and losses came from everything *around*
-it:
-
-- **Load balance.** The kernel parallelizes over N (j-tiles), so the tile must
-  split N evenly across workers. `N=2048` balances perfectly with NR=32
-  (TILE_N=64 → 32 even tiles); a small N starves cores unless NR shrinks. Most
-  per-shape wins trace back to picking a tile that tiles N cleanly.
-- **Masked M-remainder.** Handling `m % MR` leftover rows as one register-blocked
-  masked block (instead of row-by-row) freed the tile choice from needing
-  `MR | M`, flipping 5 losing shapes to wins. Verified bit-identical
-  (`test_dispatch` max_err 0.0).
-- **Masked N-remainder.** The mirror image: the last j-tile of an
-  N-not-a-multiple-of-NR shape ends in a partial NR-panel. It used to be computed
-  by a row-by-row `vectorize` tail that swept K once per row with only NR_VECS-deep
-  ILP — far too shallow to hide FMA latency, so the partial tile ran at a fraction
-  of the microkernel's throughput and dragged down the straggler worker. Because
-  the packed B panel is already zero-padded to full NR, the fix runs the *same*
-  register-blocked MR×NR_VECS microkernel on it (the zero columns contribute
-  nothing) and masks only the C store to the valid columns — full-NELTS SIMD for
-  each complete lane, a scalar tail for the straddling lane. The cost had scaled
-  with the remainder width (worst at a 31-wide remainder): on the 2.10 GHz Xeon
-  `512×11007×2048` ran **0.85→1.01** vs `linalg`, with the multiple-of-NR
-  `512×11008×2048` already at parity. Every N now holds ~parity regardless of its
-  remainder. Bit-identical (`test_dispatch` max_err 0.0 across remainder widths
-  7/8/24/31 on both the wide-N and square-ish branches). A later pass finished
-  the job: that shared masked tile was still a cold-path loop (no K-unroll, a
-  per-row guard on every K-step), which is fine for the thin M-remainder slice
-  it was built for and far too slow when the whole trailing column of an
-  N-not-multiple-of-NR shape is made of it. f32 made that visible (NR doubles
-  to 64, so sq300's 44-wide remainder column is 1 of 5 columns, 20% of all
-  tiles, and the shape sat at **0.81 LOSE** while the remainder-free sq320 ran
-  1.05). Full-rows partial-N tiles now run `partial_n_microkernel`, the same
-  KU-unrolled sweep as the full kernel masking only the C load/store: sq300-f32
-  **0.812 LOSE → 0.985 tie** (395 → 492 GFLOPS) and sq300-f64 lifts to a
-  **1.084 WIN** (251 → 271 GFLOPS), bit-identical (see docs/DESIGN.md "Partial-N
-  panels at full throughput").
-- **K-unroll must not exceed the register file.** The 6×32 micro-kernel holds
-  `MR·NR_VECS = 24` SIMD accumulators, and the comptime k-unroll `KU` keeps
-  `KU·NR_VECS` B-vectors live per unrolled step. `KU=2` needs `24 + 8 = 32` zmm
-  registers — exactly the AVX-512 file — while `KU=4` needs `24 + 16 = 40` and
-  spills. The `KU` had drifted to 4 on the shared `_prefill` 6×32 path; restoring
-  `KU=2` is bit-identical (codegen-only; `test_dispatch` max_err 0.0) and
-  measured — head-to-head KU2-vs-KU4, peak/30 ×3 on the 2.80 GHz Skylake VM — a
-  **uniform win across the heavy-GEMM band**: up-proj/down-proj M=256 **+3 %**
-  (flips 0.96–0.99 LOSE→WIN), M=512 **+3–6 %**, h4k/ffn-up8k M=512 +2–5 %, the
-  big squares sq1536/sq2048 +2–4 %; and neutral-to-slight-win (never a
-  regression) on small-M (M≤64), small-N, and the headline prefill M=96
-  (+0.3–1.7 %). The `NR_VECS=2` narrow-N tile (only 12 accumulators) doesn't
-  spill at `KU=4`, so it keeps it.
-- **KC is cache-size-dependent.** On the 1 MB-L2 Skylake, KC=512 is best; on the
-  2 MB-L2 Xeon, KC=2048 (fewer k-panels, less C re-traffic) wins large-M — the
-  *opposite* conclusion. Every KC/tile pick in the file is hardware-specific; the
-  large-M and square-ish branches resolve the split at runtime from the detected
-  L2 (a hardcoded square-ish KC=1024 that helped the Xeon cost the Skylake ~15%
-  on sq2048), reserving the cpuid probe for shapes big enough to absorb its cost.
-- **Packing is pure overhead when the whole problem is cache-resident.** For a
-  small box where B fits L2, the packed prefill kernel's A/B packing + per-worker
-  buffer alloc + parallelize launch cost more than the matmul itself; routing to
-  the M-parallel no-pack kernel won 1.0–1.6× where the packed path lost 0.65–0.79.
-- **Don't probe the hardware on the hot path.** `l2_cache_size()` issues ~6
-  `cpuid` instructions, which on a KVM guest trap to the hypervisor at **~61 µs
-  per call** — fatal on a few-µs GEMM (it sank sq96 to 0.19× when the dispatch
-  gate queried it live). The small-box gate uses a compile-time L2 constant; the
-  live query stays in the large-M branches where the op is milliseconds.
-
-### Dead ends (measured, do not re-attempt without new evidence)
-
-- **2-D `MC×KC` cache blocking** and **2-D `(M,N)` worker split** — both built and
-  measured *slower*. On these large-L3 parts (33–260 MB) A already fits in L3, so
-  the "redundant" A re-reads v3 does are cheap L3 traffic, not DRAM; splitting M
-  only adds redundant B-packing. Packed-A L2 residency is not the bottleneck.
-- **In-kernel packed-B prefetch** — neutral-to-harmful (0.98–1.01); ILP + HW
-  prefetcher already hide the L2→L1 latency.
-- **Masked-SIMD / zero-edge tiles** — a zero-edge 4×32 lost at every M, so the
-  scalar M-remainder is not the bottleneck.
-- **`SHARED_A`** (pack A once, share across N-workers) — by default every
-  N-worker re-packs the full A (M·KC per k-panel), `num_workers` redundant
-  copies. This was long held to be **a wash on the wide/tall headline shapes**
-  (N ≫ M) — true, but only because the headline is M=96, where A is tiny next
-  to the N-sweep so the per-worker re-pack is cheap L3 traffic. The reasoning
-  does **not** extend up the M axis: once M grows, A is no longer small and the
-  `num_workers`× re-pack is a real cost. Interleaved A/B (peak/30) on the
-  2.10 GHz Xeon found a clean crossover at **M ≈ 192** on *every* orientation:
-  M ≤ 128 a wash (up-proj M=96 +0.6%, down-proj M=96 −1% — so the headlines
-  stay on the per-worker path), M ≥ 192 a clean **+3–10%** that flips the whole
-  large-M band LOSE→WIN — up-proj M=512 0.96→0.99 (`ShA/cur` 1.03), h4k-m512
-  (512×4096×4096) 0.99→1.04, N4000 0.91→1.01, ffn-up8k 0.98→1.03, down-proj
-  M=512 0.93→0.97. `SHARED_A=True` is therefore now enabled from the **square-ish,
-  wide-N, AND tall-K branches for M ≥ 192** (previously square-ish only); the
-  small-M bands and both Qwen headline shapes keep the byte-for-byte per-worker
-  path. Bit-identical (`test_dispatch` max_err 0.0 across both orientations
-  and the gate boundary). On the big squares it had already lifted sq512
-  ~0.85→0.90 and sq2048 ~0.86→0.92.
-
-### Still open
-
-Micro-kernel parity with `linalg` on the heaviest GEMMs (square M ≥ 256, now
-~0.90–0.94 after the square-ish shared-A pack, where both kernels sit at ~55–66%
-of the 358 GFLOPS f64 peak). The large-M **wide-N** band had drifted back to a
-2–4% loss on a newer nightly (the `KU=2` fix flipped it to WIN, but `linalg` then
-got faster across nightlies and the half-L2 `KC=1024` k-panel's extra C re-traffic
-became the whole margin). It is now **back at parity/WIN** after switching that
-band to a single *C-stored-once* k-panel — `KC = min(K, 2048)` in `_l2_resident_kc`,
-the same TileK `linalg` uses (interleaved A/B, 8 epochs: up-proj M=256 0.96→1.00,
-M=512 0.97→1.00, odd-N 0.96→1.00, 512×4096×4096 0.99→**1.02 WIN**; bit-identical,
-2 MB Machine B unchanged — see docs/DESIGN.md *`_l2_resident_kc`*). The residual loss is
-now just the heavy **squares** (sq512 ~0.96, sq1024 ~0.98). The **tall-K
-down-proj** (dn-m512, K=11008), long the other stable loss, reached parity in two
-passes. First the band stopped inheriting the wide-N `KC=2048` single-panel pick,
-which backfires on tall K (K=11008 can never fit one panel, so "C stored once" is
-unreachable, while the M·KC packed-A panel overflows L2): capping `KC` at 1024 on
-the finer `TILE_N=4·NELTS` lifted a noisy 0.90±0.073 (0.71 tail) to a stable
-0.956±0.011. Then the rung dropped the A-pack entirely (pack-B-only, the square-ish
-treatment): on a tall K the A matrix is the dominant operand (dn-m512's A is 45 MB,
-past L3), so the shared pre-pack was a full extra DRAM sweep, and without a packed-A
-panel to keep resident the KC cap returns to the deeper C-stored-once 2048.
-Interleaved A/B old→new: dn-m384 0.974→1.005, **dn-m512 0.968→0.995**, dn-k4096
-0.955→0.998 (ffn-dn8k gives back 2% and stays a 1.05 WIN); in full bench/focus.mojo
-**dn-m512 0.956±0.011 LOSE → 1.002±0.006 tie**, dead parity (bit-identical,
-`test_dispatch` max_err 0.0 — see docs/DESIGN.md *Tall-K large-M, second pass*). The
-same pass exposed that a packed-B tile sized to the *whole* per-core L2 is a cliff
-(f32 512×4096×4096 ran 0.844 at the whole-L2 KC=4096 tile vs 0.991 at half-L2
-KC=2048, a 17% gap); `_l2_resident_kc` now sizes the tile at **half** the L2, which
-also lifts the f32 tall-K band +3.6–6.5% to ≥1.0 (see docs/DESIGN.md *Half-L2 packed-B
-tile*). Closing the heavy squares to full parity likely needs pack/compute
-overlap — substantial and unproven on this hardware.
-The odd-N remainder
-(N=11007 was ~0.85–0.88) is now **fixed** by the masked-N partial-panel
-microkernel (see *Masked N-remainder* above): the partial tile runs at full
-microkernel throughput and the shape holds parity (1.01). Closing the square gap
-likely needs pack/compute overlap — substantial and unproven on this hardware.
-The thin-N and small-box cache-resident gaps are
-handled by the M-parallel no-pack route; its L2-fit cut is L2-adaptive
-(compile-time 512 KB tier + a `B ≤ L2/3` tier). The no-pack route only wins
-while B stays well inside L2 (≈ up to sq288 on the 2 MB Xeon); past that B
-spills mid-M-sweep and the packed square-ish path wins, so the cut excludes
-sq320+ and the tall boxes. (An earlier `(2·L2)/3` ≈ 1.35 MB cut admitted that
-whole band to no-pack — once `linalg.matmul` improved in a newer nightly those
-shapes flipped to the *worst* losses in the sweep, sq384 0.42; re-routing them
-back to packed lifts them to 0.78–0.95.)
-
-> **Methodology note:** ratios from a single `bench/sweep.mojo` run swing ±5–10% at
-> M ≥ 128 from turbo/thermal state on shared VMs, and we kept misreading those
-> swings as real wins or losses (up-m512 has shown 0.79 in one launch and 1.04 in
-> another with byte-identical code). Judge a kernel change with `bench/focus.mojo`,
-> which is built for exactly this: it runs the shape set for N independent epochs
-> (default 10), each a peak over ~12 interleaved A/B reps, and reports the ratio's
-> mean ± stdev with a 2σ verdict (WIN / LOSE / tie). A shape is only a real win or
-> loss when its 2σ band clears 1.0; a `tie` (band straddles 1.0) is within
-> run-to-run noise no matter what a single run printed. Never judge off one ratio,
-> and never compare absolute GFLOPS across separate process launches.
 
 ## Setup
 
@@ -398,15 +229,17 @@ resolves:
 
 ```bash
 source .venv/bin/activate
-mojo -I . examples/demo.mojo             # smoke test: multiply two matrices
-mojo -I . bench/linalg_baseline.mojo     # Mojo stdlib linalg.matmul baseline
-mojo -I . bench/sweep.mojo --iterate     # FAST: dispatch vs linalg on corner/edge shapes (default)
-mojo -I . bench/sweep.mojo --full        # SLOW: full per-M sweep over many aspect ratios + general grid
-mojo -I . bench/focus.mojo               # JUDGE A CHANGE: mean ± stdev + 2σ verdict over 10 epochs
-mojo -I . bench/focus.mojo --quick       # fast single-epoch sanity check (NOT for judging)
-python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
-bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
-mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
-mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
-mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
+mojo -I . examples/demo.mojo               # smoke test
+mojo -I . tests/test_matmul.mojo           # correctness: every tile shape, every plan, f64/f32/bf16
+python3 tools/lint.py                      # the code rules this repo holds itself to
+mojo -I . bench/focus.mojo                 # judge a change: mean ± stdev and a 2σ verdict over 10 epochs
+mojo -I . bench/focus.mojo --quick         # one epoch, for the edit loop only
+mojo -I . bench/focus.mojo --dtype f32     # also bf16
+mojo -I . bench/focus.mojo --set sweep     # corner and edge shapes
+mojo -I . bench/focus.mojo --sol           # this machine's ceilings: FMA peak, AMX peak, L3 and DRAM bandwidth
+python bench/sota.py                       # NumPy, SciPy and MKL on the headline shapes
 ```
+
+Ratios from a single run swing 5 to 10% with the turbo and thermal state of a
+shared VM. Judge a change by the default `bench/focus.mojo` verdicts, never by
+one ratio, and never compare GFLOPS between two launches.

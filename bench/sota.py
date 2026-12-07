@@ -227,13 +227,7 @@ def main():
     print(f"Dtype: float64 | Warmup: {WARMUP} | Iterations: {ITERS}")
     print()
 
-    # Theoretical peak: Xeon @ 2.8 GHz, AVX-512, FMA
-    # float64: 512-bit / 64-bit = 8 doubles, 2 ops (FMA) = 16 flops/cycle
-    # Single core: 2.8e9 * 16 = 44.8 GFLOPS
-    # 4 cores: 179.2 GFLOPS
-    print("Theoretical peak (Intel Xeon @ 2.80 GHz, AVX-512, float64):")
-    print("  Single core: 44.8 GFLOPS")
-    print("  4 cores:    179.2 GFLOPS")
+    print("This machine's ceilings: mojo -I . bench/focus.mojo --sol")
     print()
 
     summary = []

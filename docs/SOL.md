@@ -1,337 +1,153 @@
-# Speed-of-light (SOL) and SOTA analysis
+# Speed of light
 
-Measured 2026-07-06 on the 2.10 GHz Xeon (Machine B class: 4 cores, AVX-512,
-2 MB/core L2, 260 MB shared L3, KVM). The CPU also reports `amx_bf16`,
-`amx_tile`, `amx_int8`, `avx512_fp16`, and `avx512_bf16`, which matter for the
-low-precision ideas below. All compute and bandwidth ceilings here are
-**empirical**, measured in the same boot as the kernel benchmarks with the
-microbenchmarks in `sol/` (`bash sol/run.sh`). Re-measure on your machine
-before comparing; every number is hardware- and even boot-specific.
+What this machine can do at best, how the benchmark measures it, and how far
+each shape is from it. Every number is specific to the hardware and to the
+boot, so `bench/focus.mojo` measures the ceilings again in its own process on
+every run (`bench/sol.mojo`). `mojo -I . bench/focus.mojo --sol` prints them
+and stops.
 
-## Compute SOL: measured FMA peak beats the paper formula
+## The ceilings
 
-The paper formula in AGENTS.md uses the base clock:
+**Compute.** The all-core FMA peak: every core runs 16 independent AVX-512
+FMA chains on registers, with no memory traffic. The paper formula uses the
+base clock and undershoots:
 
 ```
-2.1 GHz x 8 lanes x 2 (FMA) x 2 units x 4 cores = 268.8 GFLOPS f64
+2.3 GHz x 8 doubles x 2 (FMA) x 2 FMA units x 4 cores = 294.4 GFLOPS f64
 ```
 
-Measured with a 16-chain AVX-512 FMA microbenchmark (`sol/sol_fma.c`), the
-cores turbo well above base under full-width FMA load:
+Machine C, seven launches on 2026-12-07: 333 to 428 GFLOPS in f64 (13 to
+45% over the paper number) and 785 to 890 in f32. The AMX peak read 8,600 to
+12,600 GFLOPS, L3 read 39 to 57 GB/s and DRAM read 36 to 51 GB/s. That spread
+between launches is why the benchmark measures them again on every run.
 
-| | 1 core | 4 cores | implied clock |
-|---|---|---|---|
-| f64 FMA peak | 82 GFLOPS | **310 GFLOPS** | 2.57 / 2.43 GHz |
-| f32 FMA peak | 166 GFLOPS | **666 GFLOPS** | same |
+**AMX.** The same idea with `tdpbf16ps` on the tile registers. One
+instruction is 16 x 16 x 32 multiply-adds, about 16 times the flops per cycle
+of an f32 FMA.
 
-The measured all-core peak is 15% above the paper number. Use the measured
-peak as the denominator for efficiency claims, and re-measure it in the same
-boot as the kernel run (turbo policy varies across VM placements).
+**Memory.** All-core read bandwidth, with every core summing a buffer of its
+own. A buffer set that fills three quarters of L3 measures the L3 rate, and
+256 MB per core measures DRAM.
 
-Derived ceilings for the narrow types on this part:
+## The roofline
 
-- **f16 (avx512_fp16 native FMA): ~1330 GFLOPS** (2x the f32 peak: 32 lanes).
-- **bf16 via f32-convert: ~666 GFLOPS** (compute in f32 after upconvert).
-- **bf16 via AMX (`tdpbf16ps`): ~9.8 TFLOPS paper** (1024 flops/cycle/core at
-  ~2.4 GHz). Unvalidated on this machine; even 30% of it is ~3 TFLOPS.
+No kernel can avoid reading A and B once and writing C once. For an
+M x N x K product that traffic is (M·K + K·N + M·N) elements. The bandwidth
+limit is the read rate times the flops per byte of that traffic, at the L3
+rate when the traffic fits in L3 and at the DRAM rate otherwise. The roofline
+is the lower of the compute peak and the bandwidth limit, and the benchmark
+tags each shape `compute` or `bw` to say which one binds.
 
-## Memory SOL
+Every focus shape except decode does 10 to 170 flops per byte and is compute
+bound. Decode (1 x 11008 x 2048) does 0.25 flops per byte. Its B is 180 MB in
+f64, which fits this 504 MB L3, so its roofline is the L3 read rate.
 
-Measured with an AVX-512 read sweep at cache-sized footprints (`sol/sol_bw.c`):
+Reading %SOL:
 
-| Level | 1 thread | 4 threads |
-|---|---|---|
-| DRAM read | 14.6 GB/s | **57 GB/s** |
-| L3 read | 27.7 GB/s | **108 GB/s** |
-| L2 read | ~116 GB/s | ~513 GB/s |
-| L1 read | ~205 GB/s (ILP-limited) | |
+- A compute-bound shape stops short of 100%, because the B copy and the C
+  traffic run in series with the arithmetic. How far short depends on the
+  host. The two largest squares read 96 and 97% on Machine B (old library)
+  and 73 to 80% on Machine C, level with `linalg` on both.
+- A bandwidth-bound shape over 100% was served from a warmer cache than the
+  roofline assumed. The benchmark loop keeps B in L3 between runs, which a
+  real single-pass decode does not get.
+- The ceilings are measured once, at the start of the process. On a shared
+  VM the machine can slow down afterwards, and then every shape reads low
+  together. A ceiling measured in a slow moment does the opposite and lifts
+  the whole column, as in the f64 sweep table below. Compare %SOL between
+  shapes of one run, and re-run when a whole column looks off.
 
-Roofline ridge points (f64, 4 cores): compute peak / DRAM BW = 5.4 flops/byte,
-compute peak / L3 BW = 2.9 flops/byte. Every `bench/focus.mojo` shape except decode
-has arithmetic intensity 10 to 170 flops/byte, so **the whole suite except
-decode is compute-bound** with SOL = 310 GFLOPS (f64). Decode
-(1x11008x2048) has AI = 0.25 flops/byte; its B matrix is 180 MB, which fits
-the 260 MB L3, so its roofline is **27 GFLOPS at L3 bandwidth** (14 GFLOPS if
-B ever streams from DRAM).
+## Standings
 
-## Where the kernels stand vs SOL (f64, this boot)
+Machine C, 2026-12-07, `mojo -I . bench/focus.mojo` for each dtype: the mean
+over 10 epochs of the peak of 12 runs, in GFLOPS and as a share of the
+shape's roofline. `bw` marks a roofline set by bandwidth. (AMX) marks a bf16
+shape on the tile kernel, whose compute peak is the AMX peak. The ratios to
+`linalg` from the same runs are in README.md.
 
-`bench/focus.mojo` 10 epochs, mean of per-epoch peak GFLOPS, same boot as the
-310 GFLOPS FMA measurement:
+Ceilings of these runs: f64 FMA 428 GFLOPS, L3 49 GB/s, DRAM 43 GB/s. f32
+FMA 850, L3 57, DRAM 42. bf16 FMA 785 (it computes in f32), AMX 11,153,
+L3 43, DRAM 40.
 
-| Shape | dispatch | linalg | % of SOL (dispatch) |
-|---|---|---|---|
-| decode | 18 | 9 | 67% of L3 roofline (27) |
-| **prefill** | 237 | 217 | **76%** |
-| sq512 | 285 | 290 | 92% |
-| sq1024 | 299 | 302 | 96% |
-| sq2048 | 302 | 301 | **97%** |
-| M512-g | 268 | 281 | 86% |
-| up-m256 | 255 | 264 | 82% |
-| up-m512 | 277 | 284 | 89% |
-| dn-m512 | 282 | 283 | 91% |
-| sq128 | 157 | 159 | 51% (few-µs op, overhead-bound) |
-| sq256 | 270 | 264 | 87% |
-| sq384 | 284 | 283 | 92% |
-| box512 | 268 | 258 | 86% |
-| oddN | 275 | 282 | 89% |
-| sq300 | 258 | 236 | 83% |
-| sq320 | 278 | 269 | 90% |
+| Shape | M x N x K | f64 GFLOPS | %SOL | f32 GFLOPS | %SOL | bf16 GFLOPS | %SOL |
+|---|---|---|---|---|---|---|---|
+| decode | 1 x 11008 x 2048 | 12 | 102 bw | 33 | 118 bw | 71 | 163 bw |
+| prefill | 96 x 11008 x 2048 | 224 | 52 compute | 506 | 59 compute | 1675 | 42 bw (AMX) |
+| sq512 | 512 x 512 x 512 | 281 | 65 compute | 540 | 63 compute | 2269 | 30 bw (AMX) |
+| sq1024 | 1024 x 1024 x 1024 | 315 | 73 compute | 633 | 74 compute | 2807 | 25 compute (AMX) |
+| sq2048 | 2048 x 2048 x 2048 | 322 | 75 compute | 681 | 80 compute | 3382 | 30 compute (AMX) |
+| M512-g | 512 x 4096 x 4096 | 290 | 67 compute | 615 | 72 compute | 2384 | 21 compute (AMX) |
+| up-m256 | 256 x 11008 x 2048 | 265 | 61 compute | 496 | 58 compute | 2493 | 25 bw (AMX) |
+| up-m512 | 512 x 11008 x 2048 | 292 | 68 compute | 602 | 70 compute | 2838 | 25 compute (AMX) |
+| dn-m512 | 512 x 2048 x 11008 | 296 | 69 compute | 584 | 68 compute | 1799 | 16 compute (AMX) |
+| sq128 | 128 x 128 x 128 | 143 | 33 compute | 170 | 19 compute | 474 | 25 bw (AMX) |
+| sq256 | 256 x 256 x 256 | 267 | 62 compute | 421 | 49 compute | 1000 | 26 bw (AMX) |
+| sq384 | 384 x 384 x 384 | 284 | 66 compute | 483 | 56 compute | 1893 | 33 bw (AMX) |
+| box512 | 512 x 128 x 512 | 282 | 65 compute | 501 | 59 compute | 1521 | 40 bw (AMX) |
+| oddN | 512 x 11007 x 2048 | 299 | 69 compute | 614 | 72 compute | 2571 | 23 compute (AMX) |
+| sq300 | 300 x 300 x 300 | 245 | 57 compute | 486 | 57 compute | 328 | 41 compute |
+| sq320 | 320 x 320 x 320 | 262 | 61 compute | 559 | 65 compute | 1207 | 25 bw (AMX) |
 
-The SOL lens inverts the linalg-relative picture. The big squares, long
-treated as the open problem because they show ~0.96-0.99 vs linalg, sit at
-96-97% of the machine's measured FMA peak: **both kernels are at the wall
-there, and there is almost nothing left to win.** The headline prefill, a
-1.09 WIN vs linalg, is the largest real compute-bound gap in the suite at
-76% of SOL (~70 GFLOPS on the table). Decode is at 72 GB/s effective
-bandwidth vs the measured 108 GB/s L3 read ceiling.
+The corner shapes, `--set sweep`. Ceilings of these runs: f64 FMA 333, L3 45,
+DRAM 48. f32 FMA 890, L3 50, DRAM 44. bf16 FMA 818, AMX 8,583, L3 39,
+DRAM 44. The f64 run launched into a slower state (FMA 333 against 428
+above), so its compute-bound shares read about a quarter higher than the
+first table's would for the same rate.
 
-## Per-dtype snapshot (quick single-epoch, absolute GFLOPS)
+| Shape | M x N x K | f64 GFLOPS | %SOL | f32 GFLOPS | %SOL | bf16 GFLOPS | %SOL |
+|---|---|---|---|---|---|---|---|
+| m2-wide | 2 x 11008 x 2048 | 29 | 131 bw | 73 | 146 bw | 114 | 145 bw |
+| m4 | 4 x 2048 x 512 | 66 | 146 bw | 111 | 112 bw | 136 | 88 bw |
+| m8-wide | 8 x 4096 x 2048 | 87 | 96 bw | 214 | 107 bw | 237 | 76 bw |
+| m9-wide | 9 x 4096 x 2048 | 99 | 98 bw | 236 | 105 bw | 238 | 68 bw |
+| m32-wide | 32 x 4096 x 2048 | 154 | 46 compute | 310 | 39 bw | 694 | 56 bw (AMX) |
+| m64-tall | 64 x 512 x 4096 | 189 | 56 compute | 418 | 47 compute | 971 | 44 bw (AMX) |
+| m128-tall | 128 x 512 x 4096 | 225 | 67 compute | 472 | 53 compute | 1456 | 37 bw (AMX) |
+| m256-wide | 256 x 4096 x 2048 | 263 | 78 compute | 557 | 62 compute | 2554 | 30 bw (AMX) |
+| m257-wide | 257 x 4096 x 2048 | 270 | 81 compute | 607 | 68 compute | 497 | 60 compute |
+| m384-tall | 384 x 512 x 4096 | 279 | 83 compute | 627 | 70 compute | 2212 | 27 bw (AMX) |
+| thin-n16 | 512 x 16 x 512 | 205 | 120 bw | 300 | 79 bw | 808 | 137 bw (AMX) |
+| thin-n48 | 512 x 48 x 512 | 245 | 73 compute | 494 | 55 compute | 1131 | 71 bw (AMX) |
+| deep-k | 128 x 32 x 2048 | 245 | 85 bw | 447 | 70 bw | 910 | 91 bw (AMX) |
+| ragged | 257 x 575 x 1100 | 264 | 79 compute | 540 | 60 compute | 364 | 44 compute |
+| sq192 | 192 x 192 x 192 | 249 | 74 compute | 460 | 51 compute | 1013 | 40 bw (AMX) |
+| sq96 | 96 x 96 x 96 | 92 | 27 compute | 177 | 22 bw | 486 | 38 bw (AMX) |
+| sq64 | 64 x 64 x 64 | 87 | 35 bw | 164 | 30 bw | 299 | 35 bw (AMX) |
+| tiny-odd | 33 x 47 x 51 | 61 | 38 bw | 108 | 30 bw | 90 | 16 bw |
 
-| Shape | f64 disp | f32 disp | f16 disp | f16 linalg | bf16 disp | bf16 linalg |
-|---|---|---|---|---|---|---|
-| prefill | 237 | 484 | 850 | 327 | **5** | 263 |
-| sq1024 | 299 | 589 | 1021 | 355 | **5** | 286 |
-| sq2048 | 302 | 617 | 1014 | 353 | **5** | 296 |
-| decode | 18 | 36 | 93 | 43 | **5** | 33 |
-| dtype SOL | 310 | 666 | ~1330 | | ~666 (AVX-512) / ~9800 (AMX) | |
+## Where the gaps are
 
-Two headlines:
+Read from the tables above (Machine C):
 
-- **f16 is a large undocumented win**: the generic microkernel lowers to
-  native `avx512_fp16` FMA and runs 2.4-2.9x faster than linalg (which stays
-  around 350 GFLOPS) at ~77% of the 2x-f32 ceiling.
-- **bf16 was broken at the time of this table**: the generic microkernel
-  dropped to 4-5 GFLOPS, 0.02x linalg, because LLVM has no bf16 SIMD FMA to
-  lower to and emulated element-wise. Fixed since (idea 2 below, DONE): bf16
-  now computes in f32 and every shape is a WIN or tie vs linalg. The bf16
-  columns above are the historical broken numbers. On AMX parts (this
-  machine), bf16 shapes with M % 32 == K % 32 == 0 (any N) now dispatch to
-  the tdpbf16ps tile kernel (idea 3 below, DONE) and run 1.1-2.4 TFLOPS,
-  past even the f16 column's AVX-512 ceiling.
-
-## SOTA baselines (bench/sota.py, this boot, separate processes)
-
-Prefill (96x11008x2048, f64), peak GFLOPS: MKL 233, NumPy multi 216,
-NumPy 1-thread 209, SciPy dgemm 159. Dispatch's 237 interleaved mean-of-peaks
-still leads, and MKL is now the strongest external baseline (bench/sota.py
-gained MKL since the README tables were written).
-
-Decode (1x11008x2048, f64), peak GFLOPS: MKL 24.7, NumPy 1-thread 23.4,
-NumPy multi 9.4, SciPy 6.3. **MKL's 24.7 GFLOPS is 99 GB/s effective, near
-the 108 GB/s measured L3 read ceiling. Dispatch measured 18 GFLOPS (72 GB/s)
-in the same boot.** Cross-process comparisons are noisy (see the methodology
-note in README.md), yet the gap to the measured roofline is consistent:
-decode has ~1.5x headroom on this part, and OpenBLAS reaches ~23 GFLOPS with
-a single thread.
-
----
-
-# Five ideas for the next agents
-
-Ordered by expected value. Judge every kernel change with `mojo
-bench/focus.mojo` (2-sigma verdict), never a single ratio.
-
-## 1. SOL-aware verdicts: report % of roofline, not just ratio-vs-linalg — DONE
-
-Implemented. `matmul/sol.mojo` is a Mojo port of `sol/sol_fma.c` and `sol/sol_bw.c`
-(plus an L3-size probe added to `matmul/cpu_cache.mojo`): it self-measures the
-all-core FMA peak (in the dtype under test), L3 and DRAM read bandwidth, and
-the detected L3 size in the same process as the kernel run. `bench/focus.mojo` now
-measures those ceilings once up front, prints a SOL banner, and adds a **%SOL**
-column (dispatch GFLOPS / roofline, where roofline = min(FMA peak, BW ×
-arithmetic intensity) with the bandwidth chosen as L3 when the working set fits
-the detected L3, else DRAM) plus a `compute`/`bw` bound tag on every shape.
-
-The lens change is immediate: on a Machine-A-class box (2.80 GHz, 1 MB/core L2,
-33 MB L3), `bench/focus.mojo` reports `sq2048` as a LOSE vs linalg (0.987) yet at
-92% of SOL (at the wall), and `prefill` as a WIN vs linalg (1.117) at only 63%
-of SOL (the real gap). Decode reads above 100% of its cold-DRAM roofline
-because its 180 MB B cannot fit this 33 MB L3, so the harness's keep-B-hot reps
-beat a true cold pass, which is exactly the honesty gap idea 5 calls out.
-
-Because the numbers are re-measured every run, they transfer across machines
-and Mojo nightlies, where the linalg denominator keeps moving. The original
-motivation held: the linalg-relative lens repeatedly pointed agents at the
-wrong work (the near-wall squares vs the real prefill gap). The tables above in
-this file are from a specific Machine-B boot and will differ from any given
-run; trust the `bench/focus.mojo` banner for the machine you are on.
-
-## 2. Fix bf16: 4-5 GFLOPS today, 0.02x linalg, a 60x bug-class win — DONE
-
-Implemented as prescribed: bf16 keeps bf16 storage for A, B and C and
-computes in f32 (`gemm.compute_dtype`). The upconversion rides the pack for
-the packed kernels (`_pack_a_panel`/`_pack_b_slab` widen as they copy, so
-packed panels are f32 and the hot K-sweep is exactly the f32 microkernel),
-the no-pack and GEMV paths widen on load (`load_a_col`/`load_b_row` take a
-cast target), and C narrows once per register-tile store. The decode GEMV
-accumulates into an f32 staging row (a bf16 accumulator would round to 8
-mantissa bits every KU steps) while B streams in bf16 at half the f32 bytes.
-Tile geometry (NELTS/NR/TILE_N) and the byte-based routing gates follow the
-compute dtype, so bf16 rides the f32-measured dispatch map; the storage-byte
-gates initially routed bf16 sq320 onto the no-pack path at 0.54 vs linalg,
-and routing by compute bytes brought it back (DESIGN.md "bf16: keep bf16
-storage, compute in f32"). Every cast folds away when storage equals
-compute: test_dispatch (f64) still prints max_err 0.0.
-
-Measured on a Machine-A-class box (2.80 GHz Skylake, 4 cores, no
-avx512_bf16), bench/focus.mojo 10 epochs, 2-sigma verdicts, before -> after:
-
-| Shape | before (disp / ratio) | after (disp / ratio) |
-|---|---|---|
-| decode | 2 / 0.29 | **42 / 3.87 WIN** |
-| prefill | 1 / 0.006 | **216 / 1.22 WIN** |
-| sq2048 | 1 / 0.005 | **242 / 1.10 WIN** |
-| up-m512 | 1 / 0.005 | **405 / 1.85 WIN** |
-| dn-m512 | 0 / 0.005 | **242 / 1.06 WIN** |
-| sq300 | 0 / 0.013 | **161 / 1.43 WIN** |
-
-All 16 shapes: 14 WIN, 2 tie (sq128, sq256), no losses. The wide-N band
-lands at 360-405 GFLOPS, past the ~350 the f16 path gets from linalg and
-approaching the f32 kernels on the same shapes. Correctness is gated by
-`tests/test_dtypes.mojo`, which now covers every dispatch route in bf16
-against a naive f64 reference: max_rel ~0.006, the single f32-to-bf16
-rounding of C. `bench/focus.mojo` measures its SOL banner in the compute dtype,
-so the bf16 %SOL column is a real f32-peak roofline instead of the
-emulated-FMA rate. `avx512_bf16`'s `vdpbf16ps` remains an optional second
-step on machines that have it (this one does not).
-
-## 3. AMX tile microkernel for bf16: raise the ceiling ~15x — DONE
-
-Implemented as prescribed (`matmul/amx.mojo`, dispatched from `matmul_dispatch`;
-design details in DESIGN.md "AMX bf16"). The xstate request is the one
-`arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)` syscall via
-`external_call`, memoized with the cpuid AMX-TILE/AMX-BF16 check; the tile
-ops (`ldtilecfg`, `tileloadd`, `tdpbf16ps`, `tilestored`, `tilerelease`) are
-LLVM's immediate-tile-register AMX intrinsics via `llvm_intrinsic`,
-comptime-gated on `CompilationTarget.has_intel_amx()` so non-AMX targets
-compile the old cascade unchanged (Mojo cannot express the `x86_amx` IR
-type the register-allocated `*.internal` intrinsic family needs, so the
-fixed-register family is the fit). The kernel
-is N-parallel over 32-column j-tiles: B is VNNI pair-interleaved per j-tile
-(`SIMD.interleave`), A is read unpacked by `tileloadd`'s strided row gather,
-and each 32x32 C block is a 2x2 grid of f32 accumulator tiles that stays in
-tile registers across the whole K sweep (C stored once, then narrowed to
-bf16). Gated to bf16 with m % 32 == n % 16 == k % 32 == 0 above the tiny
-cutoff on a machine that grants AMX; everything else falls through to the
-existing cascade unchanged (test_dispatch f64 max_err 0.0, and the f64
-suite re-ran clean).
-
-Measured on this Machine-B-class box (2.10 GHz Granite Rapids, 4 cores),
-bench/focus.mojo --dtype bf16, 10 epochs, 2-sigma verdicts, mean dispatch GFLOPS:
-
-| Shape | before (f32-compute path) | after (AMX) | vs linalg |
-|---|---|---|---|
-| sq2048 | ~296 | **2438** | 6.67 WIN |
-| sq384 | ~250 | **2262** | 6.67 WIN |
-| sq1024 | ~286 | **2247** | 6.20 WIN |
-| dn-m512 | ~300 | **1923** | 5.46 WIN |
-| M512-g | ~330 | **1912** | 5.36 WIN |
-| up-m512 | ~405 | **1829** | 5.19 WIN |
-| prefill | ~500 | **1051** | 3.21 WIN |
-
-All 16 shapes WIN (decode and sq300 stay on the AVX-512 routes: M=1 and
-m/k % 32 != 0). The squares land at ~25% of the ~9.8 TFLOPS AMX paper peak —
-inside the "even 25-30%" band above — and ~3.7x past the 666 GFLOPS AVX-512
-f32 ceiling. Two follow-ups have since landed (DESIGN.md "Second pass"): the
-gate now takes any N (a partial trailing panel packs zero-padded and masks
-its C store), which moves oddN (n=11007, previously a fall-through at ~550
-GFLOPS) onto the tiles, and `matmul/sol.mojo` measures a `tdpbf16ps` peak so the
-bf16 %SOL column judges AMX-routed shapes against the real tile ceiling
-instead of reading 250-370% of the AVX-512 peak.
-
-A third pass (DESIGN.md "Third pass: j-tile groups with a row-outer B
-pack") re-validated both on a Granite Rapids box and then restructured the
-loop: each worker packs B in groups of j-tiles sized to 3/8 of the L2,
-row-outer (one visit per B row pair for the whole group, which is what the
-wide-N pack was missing), and sweeps M blocks outer with the group's j-tiles
-inner so the A block is reused from L2. bench/focus.mojo --dtype bf16, 10
-epochs, same boot, mean dispatch GFLOPS before -> after (bit-identical
-output):
-
-| Shape | before | after | gain | vs linalg |
-|---|---|---|---|---|
-| prefill | 1077 | **1689** | 1.57x | 5.15 WIN |
-| up-m256 | 1601 | **2229** | 1.39x | 6.52 WIN |
-| up-m512 | 1712 | **2867** | 1.67x | 8.17 WIN |
-| oddN | 1614 | **2787** | 1.73x | 8.06 WIN |
-| sq2048 | 2347 | **3342** | 1.42x | 9.10 WIN |
-| sq1024 | 2299 | **2764** | 1.20x | 7.53 WIN |
-| M512-g | 1753 | **2478** | 1.41x | 6.96 WIN |
-| dn-m512 | 1712 | 1914 | 1.12x | 5.43 WIN |
-| sq384 | 1993 | 2023 | 1.02x | 5.95 WIN |
-| sq512 | 2208 | 2293 | 1.04x | 6.59 WIN |
-| box512 | 1464 | 1655 | 1.13x | 5.02 WIN |
-| sq320 | 1450 | 1614 | 1.11x | 5.71 WIN |
-
-The wide-N band, the open item above, moved the most: prefill 1.08 -> 1.69
-TFLOPS and up-m512 to 2.87. The squares now reach 33% of the measured
-10.1 TFLOPS tile peak (sq2048 3.34 TFLOPS). dn-m512 (K=11008, one 704 KB
-j-tile per group, so no grouping) gains only from the fixed pack prefetch.
-Nothing lost outside noise; the tiny shapes (sq128, sq300, decode) do not
-route to the tiles and are unchanged.
-
-Still open on the AMX path: the K-sweep itself streams 4 KB of A and B
-tiles from L2 per 64 cycles of tdpbf16ps, close to the L2 fill bandwidth,
-so the remaining 3x to the tile peak likely needs a packed A (contiguous
-1 KB tiles, prefetch-friendly) or K-blocking that keeps one operand in L1.
-
-## 4. Take prefill from 76% to ~90% of SOL: C traffic and pack overlap — DEAD END (measured)
-
-Both halves of this idea were implemented and measured on a Machine-B-class
-box, and neither pays; the full experiment tables are in DESIGN.md "Dead
-end: the prefill-band C-traffic and pack-overlap ideas". Summary: the
-C-stored-once deeper k-panel (pack-B-only KC=2048, the m > 192 treatment)
-runs 0.83 vs the current rung at M=96 — at small M the deep panel breaks the
-L2 residency of the packed-A panel + B slab + C tile, which the KC=256
-geometry is the only one to preserve (every KC/TILE_N/pack-choice neighbor
-was swept; all lose). A phase-split measurement (pack-only / compute-only
-variants of the same kernel) shows the real structure: the B pack is 16% of
-runtime at M=96 and runs at its own per-core copy-throughput floor, compute
-alone reaches 92% of the FMA peak, and the two are strictly serialized.
-Prefetch-based overlap (full-row pack prefetch at any distance; bursts of
-next-slab prefetches between microkernel sweeps at t0/t1/t2 locality) is a
-wash to a 2-5% LOSS. The rung's ~76% of SOL equals ~96% of the serialized
-pack+compute model, so ~90% of SOL is unreachable with this kernel
-architecture; the levers left are a second memory agent per core (SMT /
-dedicated pack thread) or fewer B bytes per flop (narrower dtypes — which is
-what idea 3's AMX path now delivers for bf16).
-
-## 5. Decode: close the gap to the L3 roofline, and make the benchmark honest
-
-UPDATE (2026-07-08, Machine-B-class boot): the performance half no longer
-reproduces. Decode re-measured 25 GFLOPS = ~101 GB/s effective, ~94% of the
-same-process 108 GB/s L3 read ceiling and above the MKL 24.7 cited below —
-the 18 GFLOPS / 72 GB/s standing was boot-specific. The idea's tuning
-suggestions all measured worse or flat (2 workers 0.50x, 3 workers 0.76x,
-KU=16 0.97x, doubled prefetch distance 0.98x; DESIGN.md "SOL.md idea 5
-note"). What remains open from this idea is the benchmark-honesty half (the
-cold-B variant below) and fewer-byte weight formats (bf16 decode now rides
-idea 2's path at ~2.1x linalg; int8 weights would halve bytes again).
-
-Original analysis: decode sits at 72 GB/s effective vs a measured 108 GB/s
-L3 read ceiling, and
-MKL demonstrates 99 GB/s (24.7 GFLOPS) on the same machine, so ~1.4x is on
-the table. Profile where the bytes go: per-worker chunk size vs L1
-(the current L1-resident column chunks), prefetch distance, and whether
-4-way j-parallelism self-interferes in L3 (NumPy reaches 23 GFLOPS with ONE
-thread; try 2-3 workers). Second, the benchmark keeps B hot in L3 across
-reps, which a real single-pass decode never sees; add a cold-B variant
-(rotate through several 180 MB B buffers so each rep starts uncached) so
-wins are real. Past the roofline, the only lever is fewer bytes: f16 decode
-already measures 93 GFLOPS, and the bf16 path (idea 2, now DONE: bf16 decode
-measured 42 GFLOPS / 3.9x linalg on a Machine-A box) halves bytes again. An
-int8-weight GEMV with f32 accumulate would quadruple effective decode
-throughput vs f64 at the same bandwidth.
-
-## Honorable mentions
-
-- Add MKL to the interleaved harness as a second baseline (it is now the
-  strongest external SOTA on this machine, and bench/sota.py's cross-process
-  numbers are not comparable to bench/focus.mojo ratios).
-- A one-shot per-machine autotune cache for the tunables the docs call
-  hardware-specific (KC, TILE_N, MR, the L2/3 cut): measure once, store, load
-  at dispatch. Machines A and B already want opposite KC picks.
-- sq128-class few-µs shapes idle at ~51% of SOL on launch/sync overhead; a
-  persistent worker pool (avoid per-call `parallelize` setup) is the known
-  fix if anyone cares about that band.
+1. **The large GEMMs stop at 63 to 80% of the FMA peak, and `linalg` stops
+   with them.** 512³ to 2048³ and the 512-row shapes run at 281 to 322
+   GFLOPS in f64 and 540 to 681 in f32, and their ratio to `linalg` is 0.97
+   to 1.04. On Machine B the old library ran them at 86 to 97% of that
+   host's peak, and here it is level with the new one. What holds every
+   kernel a quarter under the register-only peak on this host has not been
+   measured. A kernel loop over operands that stay in L1 would split it into
+   arithmetic and memory traffic.
+2. **Prefill, 52% in f64 and 59% in f32.** The B copy runs in series with the
+   arithmetic and C is stored once per K panel. On Machine B the copy was
+   about 16% of the run. In f64 the old library is 4 to 12% ahead
+   (docs/DESIGN.md, known gaps), and MKL read 6 to 9% ahead from another
+   process.
+3. **17 to 64 rows.** 32 x 4096 x 2048 runs at 46% in f64 and 39% in f32,
+   64 x 512 x 4096 at 56% and 47%. The copy of B is spread over few rows,
+   and streaming B stops paying at about 32 rows.
+4. **Small products.** 64³ to 128³ run at 19 to 35% in f64 and f32. One core
+   has a quarter of the all-core peak, and four cores cost a thread wake-up
+   of 20 to 300 µs on this host against 6 to 50 µs of work.
+5. **Decode is at its roofline** (102 to 163%), because the benchmark loop
+   keeps B in L3. Past the roofline the only lever is fewer bytes: bf16
+   halves B against f32.
+6. **bf16 on the tiles, 16 to 42% of its roofline on the focus shapes.** The
+   AMX peak is measured on registers alone, and the kernel loads 1 KB of A
+   and B tiles for every `tdpbf16ps`. The large shapes run at 1,700 to 3,400
+   GFLOPS, 4 to 8 times `linalg`.
+7. **bf16 without AMX.** The fallback computes in f32, so its ceiling is the
+   f32 FMA peak, and widening A and B and rounding C cost it a third of the
+   f32 rate: 300³ runs at 328 GFLOPS against 486. AVX-512 FP16 or int8
+   weights would be different kernels.
+8. **Cache sizes are constants** tuned on a 2 MB L2. A machine with a 1 MB L2
+   wants shallower panels.
