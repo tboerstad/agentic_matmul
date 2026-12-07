@@ -15,11 +15,13 @@ from std.utils import Variant
 
 comptime Plan = Variant[Grid, Amx]
 
-# Panel depths in K-steps. One grid column is four SIMD vectors, 256 bytes per
-# K-step in every dtype, so a depth is the same number of bytes in f32 and f64.
-comptime STREAM_KC = 32  # B read in place, 32 rows at a time
+# Panel depths in K-steps. A full grid column is four SIMD vectors, 256 bytes
+# per K-step in f32 and f64, so a depth is the same number of bytes in both.
+comptime GEMV_KC = 16  # one row of C: B read in place, 16 rows at a time
+comptime STREAM_KC = 32  # a few rows of C: B read in place, 32 rows at a time
 comptime SMALL_M_KC = 512  # with 2-column slabs: 256 KB of packed B
 comptime DEEP_KC = 2048  # with 1-column slabs: 512 KB of packed B
+comptime IN_PLACE_SLAB = 16  # columns per kernel call when nothing is copied
 
 comptime STREAM_M = 8  # up to this many rows, stream B past C once
 comptime SMALL_M = 256  # up to this many rows, A's K-panel stays in L2 too
@@ -42,12 +44,14 @@ def plan[dtype: DType](m: Int, n: Int, k: Int) -> Plan:
     # A small bf16 B takes the copying regimes below, which widen it once
     # outside the kernel.
     if dtype == CDT and k * n * size_of[Scalar[dtype]]() <= IN_PLACE_BYTES:
-        return Plan(Grid(workers, max(k, 1), 1, False))
+        return Plan(Grid(workers, max(k, 1), IN_PLACE_SLAB, False, False))
+    if m == 1:
+        return Plan(Grid(workers, GEMV_KC, IN_PLACE_SLAB, False, False))
     if m <= STREAM_M:
-        return Plan(Grid(workers, STREAM_KC, 1, False))
+        return Plan(Grid(workers, STREAM_KC, IN_PLACE_SLAB, False, True))
     if m <= SMALL_M:
-        return Plan(Grid(workers, min(k, SMALL_M_KC), 2, True))
-    return Plan(Grid(workers, min(k, DEEP_KC), 1, True))
+        return Plan(Grid(workers, min(k, SMALL_M_KC), 2, True, False))
+    return Plan(Grid(workers, min(k, DEEP_KC), 1, True, False))
 
 
 def matmul[

@@ -75,12 +75,15 @@ def every_tile_shape[dtype: DType]() raises:
     """Row counts that leave every bottom-block height (1..6) against column
     counts that give every tile width (1..4 vectors, whole and ragged), under
     explicit plans: packed and in place, one worker and several, one K-panel
-    and several."""
+    and several, slabs of one column and of many, with and without
+    read-ahead."""
     var plans = [
-        Grid(1, 64, 1, False),
-        Grid(3, 16, 1, False),
-        Grid(1, 16, 2, True),
-        Grid(4, 24, 3, True),
+        Grid(1, 64, 1, False, False),
+        Grid(3, 16, 16, False, True),
+        Grid(2, 8, 3, False, False),
+        Grid(1, 16, 2, True, False),
+        Grid(4, 24, 3, True, False),
+        Grid(2, 37, 16, True, False),
     ]
     var ms = [1, 2, 3, 4, 5, 6, 7, 11, 12, 13]
     var ns = [1, 7, 8, 9, 16, 17, 25, 31, 32, 33, 47, 64, 65, 100, 129]
@@ -182,8 +185,13 @@ def test_plan_routes() raises:
     var cores = num_physical_cores()
     var tiny = plan[DType.float64](8, 8, 8)[Grid]
     assert_true(tiny.workers == 1 and tiny.kc == 8 and not tiny.pack_b)
+    # One row reads B in place 16 rows at a time. A few rows read it 32 at a
+    # time, one tile ahead.
     var decode = plan[DType.float64](1, 11008, 2048)[Grid]
-    assert_true(decode.workers == cores and decode.kc == 32 and not decode.pack_b)
+    assert_true(decode.workers == cores and decode.kc == 16)
+    assert_true(not decode.pack_b and not decode.stream)
+    var few = plan[DType.float64](4, 2048, 512)[Grid]
+    assert_true(few.kc == 32 and few.stream and not few.pack_b)
     var prefill = plan[DType.float64](96, 11008, 2048)[Grid]
     assert_true(prefill.kc == 512 and prefill.slab == 2 and prefill.pack_b)
     var heavy = plan[DType.float32](512, 4096, 4096)[Grid]
