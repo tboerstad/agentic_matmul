@@ -27,10 +27,10 @@ own and accumulates C wide, rounding every slab once when it is complete.
 from matmul.matrix import Tile, compute_dtype
 from std.algorithm.functional import parallelize
 from std.collections import InlineArray
-from std.math import ceildiv
+from std.math import ceildiv, iota
 from std.memory.unsafe_pointer import alloc
 from std.sys import simd_width_of, size_of
-from std.sys.intrinsics import prefetch, PrefetchOptions
+from std.sys.intrinsics import masked_load, masked_store, prefetch, PrefetchOptions
 
 # The register tile is up to MR rows by MAX_NV SIMD vectors. 6 x 4 is 24
 # accumulators, and the K-sweep keeps 8 B vectors live beside them, which
@@ -62,6 +62,14 @@ struct Columns(ImplicitlyCopyable, Movable):
     def first(self, col: Int) -> Int:
         """The first vector of column `col`."""
         return col * self.base + min(col, self.wider)
+
+
+@always_inline
+def _first[width: Int](count: Int) -> SIMD[DType.bool, width]:
+    """A mask over the first `count` of `width` lanes: every lane when `count`
+    is `width` or more. A masked load or store touches only those lanes, so a
+    ragged matrix edge needs no scalar loop."""
+    return iota[DType.int64, width]().lt(SIMD[DType.int64, width](count))
 
 
 struct RegisterTile[dtype: DType, R: Int, NV: Int, NELTS: Int](Copyable):
@@ -112,29 +120,23 @@ struct RegisterTile[dtype: DType, R: Int, NV: Int, NELTS: Int](Copyable):
     def load[org: MutOrigin](mut self, c: Tile[Self.dtype, org]):
         """Read the C block. Lanes past `c.cols` (the matrix edge) stay zero."""
         comptime for r in range(Self.R):
-            var row = c.row(r)
             comptime for nv in range(Self.NV):
-                var j = nv * Self.NELTS
-                if j + Self.NELTS <= c.cols:
-                    self.acc[r * Self.NV + nv] = row.load[width=Self.NELTS](
-                        offset=j
-                    )
-                else:
-                    for e in range(j, c.cols):
-                        self.acc[r * Self.NV + nv][e - j] = row[e]
+                self.acc[r * Self.NV + nv] = masked_load[Self.NELTS](
+                    c.row(r) + nv * Self.NELTS,
+                    _first[Self.NELTS](c.cols - nv * Self.NELTS),
+                    SIMD[Self.dtype, Self.NELTS](0),
+                )
 
     @always_inline
     def store[org: MutOrigin](self, c: Tile[Self.dtype, org]):
         """Write the tile back to the C block, up to `c.cols`."""
         comptime for r in range(Self.R):
-            var row = c.row(r)
             comptime for nv in range(Self.NV):
-                var j = nv * Self.NELTS
-                if j + Self.NELTS <= c.cols:
-                    row.store(offset=j, val=self.acc[r * Self.NV + nv])
-                else:
-                    for e in range(j, c.cols):
-                        row[e] = self.acc[r * Self.NV + nv][e - j]
+                masked_store[Self.NELTS](
+                    self.acc[r * Self.NV + nv],
+                    c.row(r) + nv * Self.NELTS,
+                    _first[Self.NELTS](c.cols - nv * Self.NELTS),
+                )
 
 
 def microkernel[
@@ -215,8 +217,9 @@ def _copy[
     dtype: DType, sdtype: DType, s_org: Origin, d_org: MutOrigin
 ](src: Tile[sdtype, s_org], dst: Tile[dtype, d_org]):
     """Copy the top-left `dst.rows` x `src.cols` of `src` into `dst`, cast to
-    its dtype and zero-padded on the right. This packs B slabs and converts
-    between a storage dtype and its compute dtype."""
+    its dtype. `dst` may be wider by less than one SIMD vector, and that
+    padding is zeroed. This packs B slabs and converts between a storage
+    dtype and its compute dtype."""
     comptime NELTS = simd_width_of[dtype]()
     var wide = src.cols - src.cols % (MAX_NV * NELTS)
     var whole = src.cols - src.cols % NELTS
@@ -234,10 +237,12 @@ def _copy[
                 )
         for j in range(wide, whole, NELTS):
             out.store(offset=j, val=row.load[width=NELTS](offset=j).cast[dtype]())
-        for j in range(whole, src.cols):
-            out[j] = row[j].cast[dtype]()
-        for j in range(src.cols, dst.cols):
-            out[j] = 0
+        var tail = masked_load[NELTS](
+            row + whole, _first[NELTS](src.cols - whole), SIMD[sdtype, NELTS](0)
+        )
+        masked_store[NELTS](
+            tail.cast[dtype](), out + whole, _first[NELTS](dst.cols - whole)
+        )
 
 
 @fieldwise_init

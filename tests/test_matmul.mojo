@@ -101,15 +101,16 @@ def regimes[dtype: DType]() raises:
     """Shapes through `matmul` that land in every regime of `plan`."""
     # Tiny: one worker, B in place.
     check_all[dtype]([(1, 1, 1), (1, 64, 64), (64, 1, 64), (33, 47, 51), (80, 80, 80)])
-    # Stream: up to 8 rows over a B too big to stay cached.
+    # Stream: up to 16 rows over a B too big to stay cached.
     check_all[dtype](
         [(1, 2048, 512), (1, 999, 777), (4, 2048, 512), (5, 770, 600), (8, 575, 1100)]
     )
+    check_all[dtype]([(9, 8200, 300), (13, 2048, 768), (16, 770, 600)])
     # Small M: packed two-column slabs, several K-panels, ragged N and M.
     check_all[dtype](
-        [(9, 770, 600), (13, 2048, 768), (96, 2048, 768), (130, 575, 1100), (256, 770, 1100)]
+        [(17, 770, 600), (29, 2048, 768), (96, 2048, 768), (130, 575, 1100), (256, 770, 1100)]
     )
-    check_all[dtype]([(9, 8200, 300), (96, 11007, 520)])
+    check_all[dtype]([(17, 8200, 300), (96, 11007, 520)])
     # Large M: deep one-column slabs.
     check_all[dtype](
         [(257, 575, 1100), (300, 1100, 1100), (384, 770, 600), (513, 479, 2100), (512, 1024, 600)]
@@ -179,28 +180,44 @@ def test_amx_shapes() raises:
     # Group edges: 6 j-tiles per group at K = 2048, 3 at K = 4096.
     check_all[DType.bfloat16]([(96, 2048, 2048), (64, 11007, 2048), (32, 200, 4096)])
     check_all[DType.bfloat16]([(512, 1100, 128), (320, 320, 320)])
+    # Small products, which run the tiles on one core, down to one column.
+    check_all[DType.bfloat16](
+        [(32, 16, 32), (32, 17, 32), (128, 1, 128), (64, 5, 64), (64, 64, 64), (96, 100, 96)]
+    )
 
 
 def test_plan_routes() raises:
     var cores = num_physical_cores()
     var tiny = plan[DType.float64](8, 8, 8)[Grid]
     assert_true(tiny.workers == 1 and tiny.kc == 8 and not tiny.pack_b)
-    # One row reads B in place 16 rows at a time. A few rows read it 32 at a
-    # time, one tile ahead.
+    # Work under SERIAL_BYTES stays on the calling thread.
+    assert_equal(plan[DType.float64](127, 128, 128)[Grid].workers, 1)
+    assert_equal(plan[DType.float64](128, 128, 128)[Grid].workers, cores)
+    assert_equal(plan[DType.float32](128, 128, 128)[Grid].workers, 1)
+    # One row reads B in place 16 rows at a time. Up to 16 rows read it 32 at
+    # a time, one tile ahead.
     var decode = plan[DType.float64](1, 11008, 2048)[Grid]
     assert_true(decode.workers == cores and decode.kc == 16)
     assert_true(not decode.pack_b and not decode.stream)
-    var few = plan[DType.float64](4, 2048, 512)[Grid]
+    var few = plan[DType.float64](16, 2048, 512)[Grid]
     assert_true(few.kc == 32 and few.stream and not few.pack_b)
+    assert_true(plan[DType.float64](17, 2048, 512)[Grid].pack_b)
     var prefill = plan[DType.float64](96, 11008, 2048)[Grid]
     assert_true(prefill.kc == 512 and prefill.slab == 2 and prefill.pack_b)
     var heavy = plan[DType.float32](512, 4096, 4096)[Grid]
     assert_true(heavy.kc == 2048 and heavy.slab == 1 and heavy.pack_b)
     var thin = plan[DType.float64](512, 16, 512)[Grid]
     assert_true(thin.workers == cores and thin.kc == 512 and not thin.pack_b)
-    # AMX takes bf16 when M and K are multiples of 32 and the machine has it.
-    assert_equal(plan[DType.bfloat16](96, 2048, 2048).isa[Amx](), amx_usable())
+    # AMX takes bf16 when M and K are multiples of 32 and the machine has it:
+    # on every core for a large product, on one for a small one.
     assert_true(plan[DType.bfloat16](100, 2048, 2048).isa[Grid]())
+    assert_true(plan[DType.bfloat16](32, 8, 32).isa[Grid]())
+    var large = plan[DType.bfloat16](96, 2048, 2048)
+    var small = plan[DType.bfloat16](64, 64, 64)
+    assert_equal(large.isa[Amx](), amx_usable())
+    assert_equal(small.isa[Amx](), amx_usable())
+    if amx_usable():
+        assert_true(large[Amx].workers == cores and small[Amx].workers == 1)
     # A small bf16 B is copied, which widens it outside the kernel.
     assert_true(plan[DType.bfloat16](100, 100, 100)[Grid].pack_b)
     assert_true(not plan[DType.float32](100, 100, 100)[Grid].pack_b)
