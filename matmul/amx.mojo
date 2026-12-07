@@ -14,7 +14,7 @@ multiples of 32. Any N works: a ragged right edge packs zero-padded and its C
 store is clipped.
 """
 
-from matmul.matrix import Matrix, Tile
+from matmul.matrix import Tile
 from std.algorithm.functional import parallelize
 from std.ffi import external_call
 from std.math import ceildiv
@@ -142,9 +142,48 @@ def _store_c[
                 c.row(r)[j] = v[j]
 
 
+@always_inline
+def _block[
+    dtype: DType, c_org: MutOrigin, a_org: Origin, b_org: Origin, s_org: MutOrigin
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: UnsafePointer[Scalar[dtype], b_org],
+    scratch: UnsafePointer[Float32, s_org],
+):
+    """One block of C, 32 rows by up to 32 columns, from its corner `c`. `a`
+    starts at the block's first row and `b` holds the j-tile's packed panels.
+    The accumulator tiles stay in registers for the whole K sweep, so C is
+    stored once. A block of 16 columns or fewer runs one panel."""
+    var k = a.cols
+    var two_panels = c.cols > 16
+    comptime for t in range(4):
+        tile_zero[t]()
+    for p in range(0, k, 32):
+        tile_load[4](a.row(0) + p, a.stride * 2)
+        tile_load[5](a.row(16) + p, a.stride * 2)
+        tile_load[6](b + p * 16, 64)
+        tile_dpbf16ps[0, 4, 6]()
+        tile_dpbf16ps[2, 5, 6]()
+        if two_panels:
+            tile_load[7](b + (k + p) * 16, 64)
+            tile_dpbf16ps[1, 4, 7]()
+            tile_dpbf16ps[3, 5, 7]()
+    _store_c[0](c, scratch)
+    _store_c[2](c.sub(16, 0), scratch)
+    if two_panels:
+        _store_c[1](c.sub(0, 16), scratch)
+        _store_c[3](c.sub(16, 16), scratch)
+
+
 def amx_gemm[
-    dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], plan: Amx):
+    dtype: DType, c_org: MutOrigin, a_org: Origin, b_org: Origin
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    plan: Amx,
+):
     """C = A * B on the tile registers. Needs bf16, `amx_usable()`, and M and
     K in multiples of 32."""
     comptime assert dtype == DType.bfloat16, "the AMX kernel is bf16 only"
@@ -152,51 +191,31 @@ def amx_gemm[
     # never picks this kernel there.
     comptime if not CompilationTarget.has_intel_amx():
         return
-    var cv = c.view()
-    var av = a.view()
-    var bv = b.view()
-    var m = av.rows
-    var n = bv.cols
-    var k = av.cols
-    var j_tiles = ceildiv(n, 32)
-    var tile_len = k * 32  # packed elements per j-tile: two 16-column panels
+    var j_tiles = ceildiv(b.cols, 32)
+    var tile_len = a.cols * 32  # packed elements per j-tile: two 16-column panels
     var b_len = plan.group * tile_len
     var b_buf = alloc[Scalar[dtype]](plan.workers * b_len)
 
-    def worker(w: Int) {read cv, read av, read bv, read plan, mut b_buf, read m, read n, read k, read j_tiles, read tile_len, read b_len}:
+    def worker(w: Int) {read c, read a, read b, read plan, mut b_buf, read j_tiles, read tile_len, read b_len}:
         var bp = b_buf + w * b_len
         var scratch = stack_allocation[256, Float32, alignment=64]()
         var jt_end = (w + 1) * j_tiles // plan.workers
         tile_configure()
         for g0 in range(w * j_tiles // plan.workers, jt_end, plan.group):
             var g1 = min(g0 + plan.group, jt_end)
-            var group_b = bv.sub(0, g0 * 32)
-            group_b.cols = min(n, g1 * 32) - g0 * 32
+            var group_b = b.sub(0, g0 * 32)
+            group_b.cols = min(group_b.cols, (g1 - g0) * 32)
             _pack_pairs(group_b, bp)
             # Row blocks outside, the group's j-tiles inside: a 32-row block
             # of A comes into L2 once and serves every j-tile of the group.
-            for i0 in range(0, m, 32):
+            for i0 in range(0, a.rows, 32):
                 for jt in range(g0, g1):
-                    var c_block = cv.sub(i0, jt * 32)
-                    var two_panels = c_block.cols > 16
-                    var b0 = bp + (jt - g0) * tile_len
-                    comptime for t in range(4):
-                        tile_zero[t]()
-                    for p in range(0, k, 32):
-                        tile_load[4](av.row(i0) + p, av.stride * 2)
-                        tile_load[5](av.row(i0 + 16) + p, av.stride * 2)
-                        tile_load[6](b0 + p * 16, 64)
-                        tile_dpbf16ps[0, 4, 6]()
-                        tile_dpbf16ps[2, 5, 6]()
-                        if two_panels:
-                            tile_load[7](b0 + (k + p) * 16, 64)
-                            tile_dpbf16ps[1, 4, 7]()
-                            tile_dpbf16ps[3, 5, 7]()
-                    _store_c[0](c_block, scratch)
-                    _store_c[2](c_block.sub(16, 0), scratch)
-                    if two_panels:
-                        _store_c[1](c_block.sub(0, 16), scratch)
-                        _store_c[3](c_block.sub(16, 16), scratch)
+                    _block(
+                        c.sub(i0, jt * 32),
+                        a.sub(i0, 0),
+                        bp + (jt - g0) * tile_len,
+                        scratch,
+                    )
         tile_release()
 
     parallelize(worker, plan.workers, plan.workers)

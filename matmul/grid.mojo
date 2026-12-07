@@ -1,18 +1,25 @@
 """The GEMM kernel: one register-tile micro-kernel run over a 2D grid of C tiles.
 
-C is cut into MR-row blocks and columns of up to MAX_NV SIMD vectors. Each
-worker owns a contiguous run of that grid in column-major order, so any shape
-splits evenly across the cores: a wide C splits by columns, a thin one by rows.
+C is cut into MR-row blocks and columns of up to MAX_NV SIMD vectors. The
+columns are balanced: N is cut into SIMD vectors and those are dealt evenly to
+the fewest columns that hold them, so every tile carries the same work to
+within one vector. Each worker owns a contiguous run of that grid in
+column-major order, so any shape splits evenly across the cores: a wide C
+splits by columns, a thin one by rows.
 The K dimension is cut into panels of `kc` steps. Inside a panel a worker
 either reads B where it is or copies the columns it is about to sweep into a
 dense private slab, then runs the micro-kernel on every tile of those columns.
 
-The `Grid` plan carries the four numbers that differ between shapes. A deep
-panel with a one-column slab is the classic packed GEMM, a shallow panel read
-in place is a streaming GEMV, and both are the same loop.
+The `Grid` plan carries the numbers that differ between shapes. A deep panel
+with a one-column slab is the classic packed GEMM, a shallow panel read in
+place is a streaming GEMV, and both are the same loop.
+
+The arithmetic runs in the compute dtype. bf16 is stored narrower than it is
+computed, so each worker widens the rows of A it reads into a slab of its own
+and accumulates C wide, rounding every column once when it is complete.
 """
 
-from matmul.matrix import Matrix, Tile, compute_dtype
+from matmul.matrix import Tile, compute_dtype
 from std.algorithm.functional import parallelize
 from std.collections import InlineArray
 from std.math import ceildiv
@@ -33,7 +40,7 @@ struct Grid(ImplicitlyCopyable, Movable):
 
     var workers: Int
     var kc: Int  # K-panel depth, in K-steps
-    var slab: Int  # columns packed together
+    var slab: Int  # columns of B copied and swept together
     var pack_b: Bool  # copy B into dense slabs (False reads B in place)
 
 
@@ -136,166 +143,162 @@ def _sweep[
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
     b: Tile[bdtype, b_org],
-    ip0: Int,
-    ip1: Int,
     accumulate: Bool,
 ):
-    """Run the micro-kernel down row blocks ip0..ip1 of one column. `c` is the
-    column from its top to the right matrix edge and `a` is the K-panel of A.
-    The block that holds the last `c.rows % MR` rows runs a shorter tile."""
+    """Run the micro-kernel down one column of C, MR rows at a time. `c`
+    reaches from its corner to the right matrix edge and `a` starts on the
+    same row. The last `c.rows % MR` rows run a shorter tile."""
     comptime NELTS = simd_width_of[dtype]()
-    var whole = min(ip1, c.rows // MR)
+    var whole = c.rows - c.rows % MR
     comptime for NV in range(1, MAX_NV + 1):
         if b.cols == NV * NELTS:
-            for ip in range(ip0, whole):
-                microkernel[dtype, MR, NV](
-                    c.sub(ip * MR, 0), a.sub(ip * MR, 0), b, accumulate
-                )
+            for i in range(0, whole, MR):
+                microkernel[dtype, MR, NV](c.sub(i, 0), a.sub(i, 0), b, accumulate)
             comptime for R in range(1, MR):
-                if ip1 > whole and c.rows % MR == R:
+                if c.rows - whole == R:
                     microkernel[dtype, R, NV](
-                        c.sub(whole * MR, 0), a.sub(whole * MR, 0), b, accumulate
+                        c.sub(whole, 0), a.sub(whole, 0), b, accumulate
                     )
 
 
 @always_inline
-def _pack_b[
-    dtype: DType, bdtype: DType, b_org: Origin, p_org: MutOrigin
-](b: Tile[bdtype, b_org], dst: Tile[dtype, p_org]):
-    """Copy the top-left `dst.rows` x `b.cols` of `b` into the dense `dst`,
-    widened to the compute dtype and zero-padded on the right."""
+def _copy[
+    dtype: DType, sdtype: DType, s_org: Origin, d_org: MutOrigin
+](src: Tile[sdtype, s_org], dst: Tile[dtype, d_org]):
+    """Copy the top-left `dst.rows` x `src.cols` of `src` into `dst`, cast to
+    its dtype and zero-padded on the right. This packs B slabs and converts
+    between a storage dtype and its compute dtype."""
     comptime NELTS = simd_width_of[dtype]()
-    var wide = b.cols - b.cols % (MAX_NV * NELTS)
-    var whole = b.cols - b.cols % NELTS
-    for p in range(dst.rows):
-        var src = b.row(p)
-        var out = dst.row(p)
+    var wide = src.cols - src.cols % (MAX_NV * NELTS)
+    var whole = src.cols - src.cols % NELTS
+    for r in range(dst.rows):
+        var row = src.row(r)
+        var out = dst.row(r)
         prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-            b.row(p + 8)
+            src.row(r + 8)
         )
         for j in range(0, wide, MAX_NV * NELTS):
             comptime for nv in range(MAX_NV):
                 out.store(
                     offset=j + nv * NELTS,
-                    val=src.load[width=NELTS](offset=j + nv * NELTS).cast[dtype](),
+                    val=row.load[width=NELTS](offset=j + nv * NELTS).cast[dtype](),
                 )
         for j in range(wide, whole, NELTS):
-            out.store(offset=j, val=src.load[width=NELTS](offset=j).cast[dtype]())
-        for j in range(whole, b.cols):
-            out[j] = src[j].cast[dtype]()
-        for j in range(b.cols, dst.cols):
+            out.store(offset=j, val=row.load[width=NELTS](offset=j).cast[dtype]())
+        for j in range(whole, src.cols):
+            out[j] = row[j].cast[dtype]()
+        for j in range(src.cols, dst.cols):
             out[j] = 0
 
 
-def _grid[
-    dtype: DType, bdtype: DType, c_org: MutOrigin, a_org: Origin, b_org: Origin
+@always_inline
+def _column[
+    dtype: DType, sdtype: DType, bdtype: DType,
+    c_org: MutOrigin, a_org: Origin, b_org: Origin,
+    cw_org: MutOrigin, aw_org: Origin,
 ](
-    c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
+    c: Tile[sdtype, c_org],
+    a: Tile[sdtype, a_org],
     b: Tile[bdtype, b_org],
-    plan: Grid,
+    accumulate: Bool,
+    c_wide: UnsafePointer[Scalar[dtype], cw_org],
+    a_wide: UnsafePointer[Scalar[dtype], aw_org],
 ):
-    """C = A * B over the tile grid. C and A are in the compute dtype."""
-    comptime NELTS = simd_width_of[dtype]()
-    var n = c.cols
-    var k = a.cols
-    var blocks = ceildiv(c.rows, MR)
-    # Columns are balanced: N is cut into `nvecs` SIMD vectors and those are
-    # dealt evenly to the fewest columns that hold them, so every tile carries
-    # the same work to within one vector.
-    var nvecs = ceildiv(n, NELTS)
-    var ncols = ceildiv(nvecs, MAX_NV)
-    var tiles = blocks * ncols
-    var slab = min(plan.slab, ncols)
-    var b_len = slab * MAX_NV * NELTS * plan.kc
-    var b_buf = alloc[Scalar[dtype]](plan.workers * b_len)
+    """One column of C against one K panel of B. `c` holds the column's rows
+    and `a` starts on the first of them. Both reach to their right matrix
+    edge, so the last panel is the one as deep as `a` is wide.
 
-    def worker(w: Int) {read c, read a, read b, read plan, mut b_buf, read n, read k, read blocks, read nvecs, read ncols, read tiles, read slab, read b_len}:
-        var t0 = w * tiles // plan.workers
-        var t1 = (w + 1) * tiles // plan.workers
-        var col_end = ceildiv(t1, blocks)
-        for pc in range(0, k, plan.kc):
-            var kc = min(plan.kc, k - pc)
-            var a_panel = a.sub(0, pc)
-            # The packed slab holds vectors packed_v0..packed_v1 of this panel.
-            var packed_v0 = 0
-            var packed_v1 = 0
-            for col in range(t0 // blocks, col_end):
-                var v0 = col * nvecs // ncols
-                var v1 = (col + 1) * nvecs // ncols
-                var width = (v1 - v0) * NELTS
-                var c_col = c.sub(0, v0 * NELTS)
-                var ip0 = max(t0 - col * blocks, 0)
-                var ip1 = min(t1 - col * blocks, blocks)
-                # A column that ends inside B can be read where it is. A
-                # ragged right edge always goes through the zero-padded pack.
-                if not plan.pack_b and v1 * NELTS <= n:
-                    _sweep(
-                        c_col,
-                        a_panel,
-                        Tile(b.row(pc) + v0 * NELTS, kc, width, b.stride),
-                        ip0,
-                        ip1,
-                        pc > 0,
-                    )
-                else:
-                    if v0 >= packed_v1:
-                        packed_v0 = v0
-                        packed_v1 = min(col + slab, col_end) * nvecs // ncols
-                        var src = b.sub(pc, v0 * NELTS)
-                        src.cols = min(n, packed_v1 * NELTS) - v0 * NELTS
-                        _pack_b(
-                            src,
-                            Tile(
-                                b_buf + w * b_len,
-                                kc,
-                                (packed_v1 - v0) * NELTS,
-                                (packed_v1 - v0) * NELTS,
-                            ),
-                        )
-                    _sweep(
-                        c_col,
-                        a_panel,
-                        Tile(
-                            b_buf + w * b_len + (v0 - packed_v0) * NELTS,
-                            kc,
-                            width,
-                            (packed_v1 - packed_v0) * NELTS,
-                        ),
-                        ip0,
-                        ip1,
-                        pc > 0,
-                    )
-
-    parallelize(worker, plan.workers, plan.workers)
-    b_buf.free()
+    A storage dtype narrower than the compute dtype (bf16) runs on wide
+    copies: the worker's widened rows of A at `a_wide`, and the wide C at
+    `c_wide`, which is rounded into `c` once, after the last panel."""
+    comptime if sdtype == dtype:
+        _sweep(c, a, b, accumulate)
+    else:
+        var acc = Tile(c_wide, c.rows, c.cols, c.stride)
+        _sweep(acc, Tile(a_wide, c.rows, b.rows, b.rows), b, accumulate)
+        if a.cols == b.rows:
+            acc.cols = min(acc.cols, b.cols)
+            var done = c.sub(0, 0)
+            done.cols = acc.cols
+            _copy(acc, done)
 
 
 def grid_gemm[
-    dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], plan: Grid):
-    """C = A * B. A storage dtype narrower than its compute dtype (bf16) has A
-    widened once up front and C accumulated wide and rounded once at the end,
-    so the kernel only ever widens B."""
-    comptime CDT = compute_dtype[dtype]()
-    comptime if dtype == CDT:
-        _grid(c.view(), a.view(), b.view(), plan)
+    sdtype: DType, c_org: MutOrigin, a_org: Origin, b_org: Origin
+](
+    c: Tile[sdtype, c_org],
+    a: Tile[sdtype, a_org],
+    b: Tile[sdtype, b_org],
+    plan: Grid,
+):
+    """C = A * B over the tile grid."""
+    comptime dtype = compute_dtype[sdtype]()
+    comptime NELTS = simd_width_of[dtype]()
+    var blocks = ceildiv(c.rows, MR)
+    var nvecs = ceildiv(c.cols, NELTS)
+    var ncols = ceildiv(nvecs, MAX_NV)
+    var tiles = blocks * ncols
+    var slab = min(plan.slab, ncols)
+    # Each worker owns one slab of packed B. A storage dtype narrower than the
+    # compute dtype adds a slab of widened A per worker and one wide C.
+    var b_len = slab * MAX_NV * NELTS * plan.kc
+    var a_len = c.rows * plan.kc if sdtype != dtype else 0
+    var c_len = c.rows * c.stride if sdtype != dtype else 0
+    var slab_len = b_len + a_len
+    var slabs = alloc[Scalar[dtype]](plan.workers * slab_len + c_len)
+
+    def worker(w: Int) {read c, read a, read b, read plan, mut slabs, read blocks, read nvecs, read ncols, read tiles, read slab, read b_len, read slab_len}:
+        var t0 = w * tiles // plan.workers
+        var t1 = (w + 1) * tiles // plan.workers
+        var b_slab = slabs + w * slab_len
+        var a_slab = b_slab + b_len
+        var c_wide = slabs + plan.workers * slab_len
+        # The rows of A this worker reads. A run that stays inside one column
+        # reads that column's share of the rows, a longer run reads them all.
+        var lo = 0
+        var hi = c.rows
+        if t1 - t0 <= blocks - t0 % blocks:
+            lo = t0 % blocks * MR
+            hi = min((t0 % blocks + t1 - t0) * MR, c.rows)
+        for pc in range(0, a.cols, plan.kc):
+            var kc = min(plan.kc, a.cols - pc)
+            comptime if sdtype != dtype:
+                var a_src = a.sub(lo, pc)
+                a_src.cols = kc
+                _copy(a_src, Tile(a_slab, hi - lo, kc, kc))
+            for g0 in range(t0 // blocks, ceildiv(t1, blocks), slab):
+                # One slab: columns g0..g1, which start at vector `first` of B.
+                var g1 = min(g0 + slab, ceildiv(t1, blocks))
+                var first = g0 * nvecs // ncols
+                var span = (g1 * nvecs // ncols - first) * NELTS
+                # A slab that ends inside B can be read where it is. A ragged
+                # right edge always goes through the zero-padded copy.
+                var in_place = not plan.pack_b and first * NELTS + span <= c.cols
+                if not in_place:
+                    var src = b.sub(pc, first * NELTS)
+                    src.cols = min(src.cols, span)
+                    _copy(src, Tile(b_slab, kc, span, span))
+                for col in range(g0, g1):
+                    var v0 = col * nvecs // ncols
+                    var width = ((col + 1) * nvecs // ncols - v0) * NELTS
+                    # The rows of this column that fall in the worker's run,
+                    # and where they sit in the wide copies.
+                    var i0 = max(t0 - col * blocks, 0) * MR
+                    var i1 = min(min(t1 - col * blocks, blocks) * MR, c.rows)
+                    var c_part = c.sub(i0, v0 * NELTS)
+                    c_part.rows = i1 - i0
+                    var c_acc = c_wide + i0 * c.stride + v0 * NELTS
+                    var a_rows = a_slab + (i0 - lo) * kc
+                    if in_place:
+                        var b_col = Tile(b.row(pc) + v0 * NELTS, kc, width, b.stride)
+                        _column(c_part, a.sub(i0, pc), b_col, pc > 0, c_acc, a_rows)
+                    else:
+                        var b_col = Tile(b_slab + (v0 - first) * NELTS, kc, width, span)
+                        _column(c_part, a.sub(i0, pc), b_col, pc > 0, c_acc, a_rows)
+
+    # One worker runs on the calling thread and skips the thread pool round trip.
+    if plan.workers == 1:
+        worker(0)
     else:
-        var a_len = a.rows * a.cols
-        var c_len = c.rows * c.cols
-        var a_wide = alloc[Scalar[CDT]](a_len)
-        var c_wide = alloc[Scalar[CDT]](c_len)
-        var a_src = a.data.unsafe_ptr()
-        for i in range(a_len):
-            a_wide[i] = a_src[i].cast[CDT]()
-        _grid(
-            Tile(c_wide, c.rows, c.cols, c.cols),
-            Tile(a_wide, a.rows, a.cols, a.cols),
-            b.view(),
-            plan,
-        )
-        var c_dst = c.data.unsafe_ptr()
-        for i in range(c_len):
-            c_dst[i] = c_wide[i].cast[dtype]()
-        a_wide.free()
-        c_wide.free()
+        parallelize(worker, plan.workers, plan.workers)
+    slabs.free()

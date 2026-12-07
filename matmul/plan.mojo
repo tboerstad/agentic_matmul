@@ -39,7 +39,9 @@ def plan[dtype: DType](m: Int, n: Int, k: Int) -> Plan:
     comptime if dtype == DType.bfloat16:
         if work >= AMX_MIN_WORK and m % 32 == 0 and k % 32 == 0 and amx_usable():
             return Plan(Amx(num_physical_cores(), max(1, AMX_GROUP_BYTES // (k * 64))))
-    if k * n * size_of[Scalar[dtype]]() <= IN_PLACE_BYTES:
+    # A small bf16 B takes the copying regimes below, which widen it once
+    # outside the kernel.
+    if dtype == CDT and k * n * size_of[Scalar[dtype]]() <= IN_PLACE_BYTES:
         return Plan(Grid(workers, max(k, 1), 1, False))
     if m <= STREAM_M:
         return Plan(Grid(workers, STREAM_KC, 1, False))
@@ -64,6 +66,6 @@ def matmul[
     var p = plan[dtype](a.rows, b.cols, a.cols)
     comptime if dtype == DType.bfloat16:
         if p.isa[Amx]():
-            amx_gemm(c, a, b, p[Amx])
+            amx_gemm(c.view(), a.view(), b.view(), p[Amx])
             return
-    grid_gemm(c, a, b, p[Grid])
+    grid_gemm(c.view(), a.view(), b.view(), p[Grid])

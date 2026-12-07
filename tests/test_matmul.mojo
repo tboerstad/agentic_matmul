@@ -90,7 +90,7 @@ def every_tile_shape[dtype: DType]() raises:
             var b = filled[dtype](37, n, 13)
             for p in plans:
                 var c = Matrix[dtype](m, n, fill=99)
-                grid_gemm(c, a, b, p)
+                grid_gemm(c.view(), a.view(), b.view(), p)
                 verify(c, a, b, "grid kc=" + String(p.kc))
 
 
@@ -106,6 +106,7 @@ def regimes[dtype: DType]() raises:
     check_all[dtype](
         [(9, 770, 600), (13, 2048, 768), (96, 2048, 768), (130, 575, 1100), (256, 770, 1100)]
     )
+    check_all[dtype]([(9, 8200, 300), (96, 11007, 520)])
     # Large M: deep one-column slabs.
     check_all[dtype](
         [(257, 575, 1100), (300, 1100, 1100), (384, 770, 600), (513, 479, 2100), (512, 1024, 600)]
@@ -192,6 +193,9 @@ def test_plan_routes() raises:
     # AMX takes bf16 when M and K are multiples of 32 and the machine has it.
     assert_equal(plan[DType.bfloat16](96, 2048, 2048).isa[Amx](), amx_usable())
     assert_true(plan[DType.bfloat16](100, 2048, 2048).isa[Grid]())
+    # A small bf16 B is copied, which widens it outside the kernel.
+    assert_true(plan[DType.bfloat16](100, 100, 100)[Grid].pack_b)
+    assert_true(not plan[DType.float32](100, 100, 100)[Grid].pack_b)
     assert_true(plan[DType.float32](96, 2048, 2048).isa[Grid]())
 
 
