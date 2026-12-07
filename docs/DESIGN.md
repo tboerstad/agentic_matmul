@@ -782,7 +782,7 @@ explain the gap, both in the loop structure rather than the tile ops:
    L3-bound on A, which is why they stalled at ~24% of the tile peak.
 
 The fix is one restructuring. Each worker walks its j-tile range in
-**groups** (`_amx_group_tiles`: as many 32-column j-tiles as fit their
+**groups** (`_amx_group_tiles`, since renamed `_amx_geometry`: as many 32-column j-tiles as fit their
 packed B in 3/8 of the per-core L2, 6 at K=2048 on a 2 MB L2, 1 at
 K=11008). Per group it packs B **row-outer** (`_pack_vnni_group`: one visit
 per row pair reads the group's contiguous 6 x 64-byte span, so the TLB miss
@@ -831,6 +831,62 @@ The 10-epoch `bench/focus.mojo --dtype bf16` table (2-sigma, mean dispatch
 GFLOPS, same boot, before -> after) is in SOL.md idea 3: prefill 1077 ->
 1689, up-m512 1712 -> 2867, oddN 1614 -> 2787, sq2048 2347 -> 3342, M512-g
 1753 -> 2478, every AMX-routed shape a WIN and none lost outside noise.
+
+### Fourth pass: any M and K, tall-K blocks, a reusable workspace
+
+Measured on a 2.30 GHz AMX box (4 cores, 2 MB/core L2). On this VM
+everything outside L2 is slow: a tile stream from "L3" runs at 15% of the
+register-only tdpbf16ps rate (L2: 64%, L1: 92%), and the all-core read
+bandwidth is ~40 GB/s for L3 and DRAM alike. That makes cache traffic, page
+faults and thread wake-ups the costs to hunt, and a phase split of the
+kernel (variants that skip the K sweep, the pack, or the C store) confirmed
+it. Five changes came out of it, all in `matmul/amx.mojo`:
+
+1. **Any M and K.** The gate used to need m % 32 == k % 32 == 0, so sq300
+   or a 1000-cube ran on the AVX-512 f32 route at ~250 GFLOPS next to
+   neighbours at 1.5-2.5 TFLOPS. A partial last A block is now copied once
+   into a zero-padded 32-row block shared by the workers, the partial last
+   K step of each A block is copied into a padded 32x32 block (a 32-lane
+   load plus a select, element-wise only for the very last row of A), B
+   rows past K pack as zeros, and the C store keeps only the live rows. A
+   block with at most 16 live rows skips its lower tiles. The gate is now
+   m >= 8 above the tiny cutoff: against the AVX-512 routes the tiles ran
+   0.79-0.97x at M = 2..6 and 1.08-2.5x from M = 8 up.
+2. **Tall K in 2048-deep blocks.** With one K block the group shrinks as K
+   grows (one j-tile at K=11008), so A is re-streamed from L3 per j-tile
+   and the pack visits every B row once per j-tile for 64 bytes: on
+   dn-m512 the pack was 5.3 ms of 12.9. Past 3 j-tiles per group the K is
+   split into 2048-deep blocks, each run over a full 6-tile group and the
+   whole M (up to 2048 rows), with the f32 accumulators parked in a scratch
+   between K blocks. Running the whole M per K block matters: a 512-row M
+   block repacks B four times on a 2048-row shape and is no better than
+   the single K block, the 2048-row block wins by 1.3-1.4x.
+3. **Reusable workspace** (`matmul/workspace.mojo`). The per-call pack
+   buffers (3 MB at K=2048) came back from the allocator as untouched
+   pages: ~130 us of page faults per MB, on a GEMM that takes 2.5-5 ms.
+   One buffer now lives across calls, guarded by an atomic busy flag with a
+   private allocation as the fallback for a concurrent caller. The f64/f32
+   packed kernels were tried on the same workspace and measured neutral
+   (their GEMMs are 10-100x longer), so they keep their plain allocations.
+4. **Pack prefetch over the whole span.** The pack prefetched only the
+   first line of the row pair 8 rows ahead, and a group reads 6+ lines per
+   row. Prefetching every line of the span 16 rows ahead is +6-30% on
+   prefill and +7-10% on up-m512, neutral on the squares.
+5. **Serial below m*n*k = 2^23.** One core's tile unit runs ~1 TFLOPS
+   here, so sq128 is ~7 us of work against 10-20 us to wake the workers.
+
+Two ideas the earlier passes left open were measured and lose, so they are
+closed: **packing A** into contiguous tiles (the copy of A costs more than
+the sequential stream returns: 0.77x on sq2048 compute-only, and the
+strided `tileloadd` gather from L2 is already within ~10% of a contiguous
+L2 stream) and **L1-sized K blocks** (256 deep, one operand L1-resident:
+0.68x, because storing and reloading four accumulator tiles every 8 steps
+costs more than the residency returns; at 2048 deep the same store/load is
+a few percent).
+
+The before/after table (committed kernel and new kernel interleaved in one
+process) is in SOL.md idea 3: 1000-cube 8.6x, sq300 3.3x, sq128 2.3x,
+dn-m512 1.39x, prefill 1.19x, nothing lost outside noise.
 
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 

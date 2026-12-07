@@ -80,7 +80,7 @@ def main() raises:
     check[DType.bfloat16](257, 2048, 1100, 0.02)  # wide-N SHARED_A, k-panels
     check[DType.bfloat16](257, 512, 2048, 0.02)   # tall-K SHARED_A, M tail
     check[DType.bfloat16](512, 512, 2048, 0.02)   # tall-K big-KC panel
-    # AMX tile-kernel gate shapes (m % 32 == k % 32 == 0, any n): on an AMX
+    # AMX tile-kernel shapes (m >= 8, above the tiny cutoff): on an AMX
     # part these run tdpbf16ps; elsewhere they fall through to the AVX-512
     # routes above, so the same checks cover both machines.
     check[DType.bfloat16](64, 2064, 64, 0.02)   # AMX, 16-column N tail
@@ -91,9 +91,21 @@ def main() raises:
     check[DType.bfloat16](64, 9, 4096, 0.02)    # AMX, single partial panel
     check[DType.bfloat16](512, 11007, 128, 0.02)  # AMX, oddN-like wide
     # Group boundaries of the j-tile grouping (matmul/amx.mojo
-    # _amx_group_tiles): K=2048 packs 6 tiles per 768 KB group, so each
+    # _amx_geometry): K=2048 packs 6 tiles per 768 KB group, so each
     # worker's 86 tiles end in a short group with the partial 15-column
     # tail; K=4096 packs 3 per group over 7 tiles split across 4 workers.
     check[DType.bfloat16](64, 11007, 2048, 0.02)  # AMX, short last group + tail
     check[DType.bfloat16](32, 200, 4096, 0.02)    # AMX, 2-tile groups, 8-col tail
+    # Tall K (matmul/amx.mojo _amx_geometry): past K=4096 the kernel splits
+    # K into 2048-deep blocks and carries the f32 accumulators in a scratch.
+    check[DType.bfloat16](64, 200, 8192, 0.02)    # AMX, 4 K blocks, 8-col tail
+    check[DType.bfloat16](96, 70, 4128, 0.02)     # AMX, short last K block
+    check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks)
+    # Padded edges: M and K that are not multiples of 32 load their partial
+    # A block and partial K step from zero-padded copies.
+    check[DType.bfloat16](17, 100, 333, 0.02)     # AMX, one partial A block, odd K
+    check[DType.bfloat16](100, 100, 100, 0.02)    # AMX, serial, all three tails
+    check[DType.bfloat16](31, 2048, 65, 0.02)     # AMX, upper tile only + K tail of 1
+    check[DType.bfloat16](48, 70, 4127, 0.02)     # AMX, K blocks with odd K tail
+    check[DType.bfloat16](2081, 40, 4129, 0.02)   # AMX, M blocks + 1-row tail block
     print("all passed")
