@@ -10,7 +10,7 @@ Shape of the kernel:
 
   * N-parallel like the packed kernels: each worker owns a contiguous range
     of 32-column j-tiles and walks it in GROUPS of j-tiles sized to fit the
-    packed B group in about 3/8 of the per-core L2 (`_amx_group_tiles`).
+    packed B group in about 3/8 of the per-core L2 (`_amx_geometry`).
   * Per group the worker pair-interleaves B into the VNNI layout tdpbf16ps
     needs (packed row k2 holds the (b[2k2][j], b[2k2+1][j]) pairs, 64 bytes
     per row per 16-column panel). The pack is row-outer over the whole
@@ -24,12 +24,24 @@ Shape of the kernel:
     group and hits L2 for the rest of the group, instead of being re-streamed
     per j-tile.
   * Each 32x32 C block is a 2x2 grid of accumulator tiles (tmm0-3) that stays
-    in tile registers across the WHOLE K sweep: C is written exactly once, so
-    there is no per-K-panel C traffic at all. A is read straight from the
+    in tile registers across the K sweep. A is read straight from the
     row-major source by `tileloadd`'s strided row gather (no A pack), B rows
     stream from the L2-resident packed group.
-  * The f32 accumulator tiles are stored to a small scratch and narrowed to
-    the bf16 C once per block.
+  * Up to K=3072 (on a 2 MB L2) the K sweep is one block and C is written
+    exactly once. A taller K is split into 2048-deep K blocks so the group
+    keeps its size; the f32 accumulators park in a scratch between K blocks
+    (`_amx_geometry` has the measurements).
+  * The f32 accumulator tiles are stored to a scratch and narrowed to the
+    bf16 C once per block.
+  * Edges are zero-padded copies: a partial last A block (m % 32 rows) is
+    copied once into a padded 32-row block, the partial last K step (k % 32
+    columns) of each A block into a padded 32x32 block, and B rows past K
+    and columns past N pack as zeros. The tile FMAs then run unmasked on
+    every shape and the C store keeps only the live rows and columns.
+  * The pack buffers and scratch come from a reusable workspace
+    (`matmul/workspace.mojo`), and a small product (m*n*k < 2^23) runs on
+    the calling thread: at tile speeds the page faults of a fresh buffer and
+    the wake-up of the workers were both a visible share of the call.
 
 The grouping is the whole difference between the first version (one j-tile
 packed and swept at a time) and this one, and it is worth 1.4-1.7x on every
@@ -58,9 +70,8 @@ in `amx_bf16_usable()`. Each worker invocation runs `ldtilecfg` (all 8 tiles
 
 The dispatch gate (`amx_shape_ok` + `amx_bf16_usable`, both checked in
 dispatch.matmul_dispatch) keeps every other dtype and machine byte-identical:
-this path runs only for bf16 with m % 32 == k % 32 == 0 (any n; a partial
-trailing 16-column panel packs zero-padded and masks its C store) on a CPU
-that reports AMX-TILE + AMX-BF16 and grants the tile-data xstate.
+this path runs only for bf16 with at least 8 rows, above the tiny cutoff, on
+a CPU that reports AMX-TILE + AMX-BF16 and grants the tile-data xstate.
 
 Numerics: tdpbf16ps truncates the f32 products of each bf16 pair and adds
 them into the f32 accumulator per pair-step, which is not bit-identical to
@@ -72,11 +83,11 @@ compute path.
 from matmul.cpu_cache import cpuid, l2_cache_size
 from matmul.matrix import Matrix
 from matmul.tile import Tile
+from matmul.workspace import Scratch
 from std.algorithm.functional import parallelize
 from std.ffi import _Global, external_call
 from std.math import ceildiv
 from std.memory import stack_allocation
-from std.memory.unsafe_pointer import alloc
 from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import (
     llvm_intrinsic,
@@ -121,17 +132,17 @@ def amx_bf16_usable() -> Bool:
 
 @always_inline
 def amx_shape_ok(m: Int, n: Int, k: Int) -> Bool:
-    """The shape half of the AMX dispatch gate: above the tiny cutoff, whole
-    32-row M blocks, whole 32-deep K pair-steps. Any N works (a partial
-    trailing 16-column panel packs zero-padded and masks its C store), but M
-    and K remainders would read past the source A rows, so they stay on the
-    AVX-512 routes. Shared by matmul_dispatch and the benchmark's roofline
-    pick so the two can never disagree."""
-    return (
-        m * n * k >= (1 << 19)
-        and m % 32 == 0
-        and k % 32 == 0
-    )
+    """The shape half of the AMX dispatch gate: above the tiny cutoff and at
+    least 8 rows. Any M, N and K work: a partial trailing A block and a
+    partial trailing K step load from zero-padded copies, a partial trailing
+    16-column panel packs zero-padded, and the C store masks the dead rows
+    and columns. The kernel has to pack all of B whatever M is, and a few
+    rows cannot pay that back: against the AVX-512 routes it measured
+    0.79-0.97x at M = 2..6 on a 2048-square B and 1.08-2.5x from M = 8 up
+    (every shape tried), so M < 8 stays on the AVX-512 routes. Shared by
+    matmul_dispatch and the benchmark's roofline pick so the two can never
+    disagree."""
+    return m * n * k >= (1 << 19) and m >= _AMX_MIN_M
 
 
 # --- The tile ops, one comptime-numbered intrinsic each ---------------------
@@ -193,19 +204,99 @@ def _amx_release():
     llvm_intrinsic["llvm.x86.tilerelease", NoneType]()
 
 
-def _amx_group_tiles(k: Int) -> Int:
-    """How many 32-column j-tiles one worker packs and sweeps per group: as
-    many as fit their VNNI-packed B (k x 64 bytes per j-tile) in 3/8 of the
-    per-core L2, at least one. Swept on the Granite Rapids box (2 MB L2) at
-    384 KB .. 1.5 MB: 768 KB is best or within noise on every shape (prefill
-    1.56x, up-m512 1.70x, sq2048 1.56x, M512-g 1.49x vs the ungrouped
-    kernel); 512 KB gives back 5-15% on the large-M band, 1 MB+ gives back
-    5-20% on the small-M band where the whole A also wants to stay resident
-    next to the group. Falls back to 768 KB when L2 is undetectable. The
-    cpuid probe is memoized, so it costs one call per process."""
+comptime _AMX_KC_TALL = 2048
+comptime _AMX_MIN_M = 8
+
+
+def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
+    """Pick (K block depth, j-tiles per group, 32-row A blocks per M block)
+    for a K.
+
+    A group's VNNI-packed B is kc x 64 bytes per j-tile and has to stay in
+    the L2 while the M sweep re-reads it, so the group is as many j-tiles as
+    fit 3/8 of the per-core L2 (768 KB on a 2 MB L2: best or within noise on
+    every K <= 2048 shape, 512 KB gives back 5-15% on the large-M band, 1 MB+
+    gives back 5-20% on the small-M band).
+
+    While at least 4 j-tiles fit at the full K (K <= 3072 on a 2 MB L2) the
+    sweep runs the whole K in one block: the accumulator tiles never leave
+    the registers and B is packed once per group. A taller K shrinks the
+    group, down to one j-tile, and a small group re-streams all of A from L3
+    per group and makes the pack visit each B row once per group for a few
+    bytes (dn-m512, K=11008, one j-tile per group: the pack alone was 40% of
+    the runtime). Those shapes split K into 2048-deep blocks: each K block
+    runs over a full-size group and the whole M (up to 2048 rows), and the
+    f32 accumulators are carried between K blocks in a scratch (four tile
+    loads and stores per 64 K steps, a few percent). Measured against the
+    single K block: 1.4x on dn-m512, 1.3-1.4x on a 2048 x 2048 x 11008, and
+    +2-13% at K=4096 (three j-tiles per group).
+
+    Splitting K finer does not pay. An L1-sized K block (256 deep, so one
+    operand stays in L1) measured 0.68x the single block on a 2048-cube
+    compute-only run: storing and reloading the four accumulator tiles every
+    8 steps costs more than the L1 residency returns. Packing A into
+    contiguous tiles also lost (0.77x, the extra copy of A is not paid back:
+    `tileloadd`'s strided row gather from the L2-resident source is already
+    within ~10% of a contiguous L2 stream)."""
     var l2 = l2_cache_size()
     var budget = (3 * l2) // 8 if l2 > 0 else 768 * 1024
-    return max(1, budget // (k * 64))
+    var group = budget // (k * 64)
+    if group >= 4:
+        return (k, group, 1)
+    return (_AMX_KC_TALL, max(1, budget // (_AMX_KC_TALL * 64)), 64)
+
+
+def _amx_workers(m: Int, n: Int, k: Int) -> Int:
+    """How many threads to run a shape on: all cores, or the calling thread
+    alone for a small product. One core's tile unit runs about 1 TFLOPS in
+    this kernel, so a 128-cube GEMM is ~7 us of work while waking the
+    workers costs 10-20 us: serial ran it 2x faster (525 vs 262 GFLOPS). The
+    two tie at a 256-cube (m*n*k = 2^24) and the cores win from there, so
+    the cut sits one octave below the tie."""
+    if m * n * k < (1 << 23):
+        return 1
+    return num_physical_cores()
+
+
+@always_inline
+def _pack_vnni_pair[
+    dtype: DType, b_org: ImmutOrigin, bp_org: MutOrigin, ROWS: Int
+](
+    r0: UnsafePointer[Scalar[dtype], b_org],
+    r1: UnsafePointer[Scalar[dtype], b_org],
+    row: UnsafePointer[Scalar[dtype], bp_org],
+    tile_elems: Int,
+    cols: Int,
+):
+    """Write one packed row pair of a group: the 16-column panels of B rows
+    `r0` and `r1` pair-interleaved into packed row `row` of each panel.
+    ROWS says how many of the two source rows exist: 2 is the normal case, 1
+    pairs `r0` with zeros (the last row of an odd K), 0 writes a zero row
+    (the padding that rounds K up to a whole 32-deep step)."""
+    var half = tile_elems // 2
+    var full_panels = cols // 16
+    var tail = cols - 16 * full_panels
+    for p in range(full_panels):
+        var v0 = SIMD[dtype, 16](0)
+        var v1 = SIMD[dtype, 16](0)
+        comptime if ROWS >= 1:
+            v0 = (r0 + 16 * p).load[width=16]()
+        comptime if ROWS == 2:
+            v1 = (r1 + 16 * p).load[width=16]()
+        var dst = row + (p // 2) * tile_elems + (p % 2) * half
+        dst.store(offset=0, val=v0.interleave(v1))
+    if tail > 0:
+        var p = full_panels
+        var dst = row + (p // 2) * tile_elems + (p % 2) * half
+        for j in range(16):
+            dst[2 * j] = Scalar[dtype](0)
+            dst[2 * j + 1] = Scalar[dtype](0)
+        comptime if ROWS >= 1:
+            for j in range(tail):
+                dst[2 * j] = r0[16 * p + j]
+        comptime if ROWS == 2:
+            for j in range(tail):
+                dst[2 * j + 1] = r1[16 * p + j]
 
 
 @always_inline
@@ -216,19 +307,23 @@ def _pack_vnni_group[
     bp: UnsafePointer[Scalar[dtype], bp_org],
     j_base: Int,
     n: Int,
-    k: Int,
+    k0: Int,
+    kc: Int,
+    tile_elems: Int,
     tiles: Int,
 ):
-    """Pair-interleave `tiles` consecutive 32-column j-tiles of B (columns
-    j_base .. j_base + 32*tiles, clipped to n) into the VNNI layout, row-outer:
-    for each row pair (2k2, 2k2+1) walk the group's 16-column panels left to
-    right. Packed panel p of the group lives at bp + (p//2)*k*32 +
-    (p%2)*k*16, and its row k2 (64 bytes) holds the (b[2k2][j], b[2k2+1][j])
-    pairs; `interleave` on two 16-lane rows emits exactly that permutation.
-    A partial trailing panel (the last panel of a shape whose n is not a
-    multiple of 16) packs element-wise and zero-fills the dead columns, so
-    the tile FMA runs unmasked and the dead columns contribute nothing (the C
-    store masks them off).
+    """Pair-interleave the K block k0 .. k0+kc of `tiles` consecutive
+    32-column j-tiles of B (columns j_base .. j_base + 32*tiles, clipped to
+    n) into the VNNI layout, row-outer: for each row pair (2k2, 2k2+1) walk
+    the group's 16-column panels left to right. Packed panel p of the group
+    lives at bp + (p//2)*tile_elems + (p%2)*tile_elems/2, and its row k2 (64
+    bytes) holds the (b[2k2][j], b[2k2+1][j]) pairs; `interleave` on two
+    16-lane rows emits exactly that permutation.
+
+    `kc` is a whole number of 32-deep K steps and may run past the last B
+    row (K rounded up to 32): the rows that do not exist pack as zeros, and
+    so do the dead columns of a partial trailing panel, so the tile FMA runs
+    unmasked and the padding contributes nothing.
 
     Row-outer matters: each B row is n*2 bytes from the next, more than a
     4 KB page on the wide-N shapes, so a per-panel pack pays a TLB miss and
@@ -236,34 +331,33 @@ def _pack_vnni_group[
     reads its contiguous tiles*64-byte span in one pass and amortizes both
     over the group; that alone was +48% on prefill (M=96), where the pack is
     a large share of the runtime."""
-    var half = k * 16
-    var tile_elems = k * 32
     var cols = min(32 * tiles, n - j_base)
-    var full_panels = cols // 16
-    var tail = cols - 16 * full_panels
-    for k2 in range(k // 2):
-        var r0 = b.addr(2 * k2, j_base)
-        var r1 = b.addr(2 * k2 + 1, j_base)
-        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-            b.addr(2 * k2 + 8, j_base)
-        )
-        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-            b.addr(2 * k2 + 9, j_base)
-        )
-        for p in range(full_panels):
-            var v0 = (r0 + 16 * p).load[width=16]()
-            var v1 = (r1 + 16 * p).load[width=16]()
-            var dst = bp + (p // 2) * tile_elems + (p % 2) * half + k2 * 32
-            dst.store(offset=0, val=v0.interleave(v1))
-        if tail > 0:
-            var p = full_panels
-            var dst = bp + (p // 2) * tile_elems + (p % 2) * half + k2 * 32
-            for j in range(tail):
-                dst[2 * j] = r0[16 * p + j]
-                dst[2 * j + 1] = r1[16 * p + j]
-            for j in range(tail, 16):
-                dst[2 * j] = Scalar[dtype](0)
-                dst[2 * j + 1] = Scalar[dtype](0)
+    var real = min(kc, b.rows - k0)  # B rows that exist in this K block
+    for k2 in range(real // 2):
+        var r0 = b.addr(k0 + 2 * k2, j_base)
+        var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
+        # Prefetch the group's whole column span of the row pair 16 rows
+        # ahead (one prefetch per 64-byte line). The rows are too far apart
+        # for the hardware prefetcher to follow, and fetching only the first
+        # line of each row left the rest of the span to demand misses:
+        # covering the span is +6-30% on prefill and +7-10% on up-m512.
+        for o in range(0, cols, 32):
+            prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                b.addr(k0 + 2 * k2 + 16, j_base + o)
+            )
+            prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                b.addr(k0 + 2 * k2 + 17, j_base + o)
+            )
+        _pack_vnni_pair[ROWS=2](r0, r1, bp + k2 * 32, tile_elems, cols)
+    var k2 = real // 2
+    if real % 2 == 1:
+        var r0 = b.addr(k0 + real - 1, j_base)
+        _pack_vnni_pair[ROWS=1](r0, r0, bp + k2 * 32, tile_elems, cols)
+        k2 += 1
+    while k2 < kc // 2:
+        var r0 = b.addr(0, j_base)
+        _pack_vnni_pair[ROWS=0](r0, r0, bp + k2 * 32, tile_elems, cols)
+        k2 += 1
 
 
 @always_inline
@@ -274,20 +368,113 @@ def _amx_store_c_tile[
     scratch: UnsafePointer[Float32, s_org],
     i0: Int,
     j0: Int,
+    rows: Int,
     cols: Int,
 ):
     """Narrow one 16x16 f32 scratch tile into the bf16 C block at (i0, j0),
-    keeping only the first `cols` columns (the zero-padded rest of a partial
-    trailing panel): the single f32-to-bf16 rounding of the result."""
+    keeping only its first `rows` rows and `cols` columns (the rest is the
+    zero padding of a partial trailing A block or panel): the single
+    f32-to-bf16 rounding of the result."""
     if cols == 16:
-        for r in range(16):
+        for r in range(rows):
             var v = (scratch + r * 16).load[width=16]()
             c.addr(i0 + r, j0).store(offset=0, val=v.cast[dtype]())
     else:
-        for r in range(16):
+        for r in range(rows):
             var row = c.addr(i0 + r, j0)
             for j in range(cols):
                 row[j] = scratch[r * 16 + j].cast[dtype]()
+
+
+@always_inline
+def _amx_k_step[
+    dtype: DType, a_org: Origin, b_org: Origin
+](
+    a0: UnsafePointer[Scalar[dtype], a_org],
+    a_half: Int,
+    a_stride: Int,
+    b0: UnsafePointer[Scalar[dtype], b_org],
+    b_half: Int,
+    two_tall: Bool,
+    two_wide: Bool,
+):
+    """One 32-deep K step of a 32x32 C block: load the two 16x32 A tiles
+    (rows `a_stride` bytes apart, the lower tile `a_half` elements on) and
+    the two packed B panels (`b_half` elements apart), and accumulate the
+    2x2 grid of products into tmm0-3. A block with at most 16 live rows or
+    columns skips its dead half."""
+    _tile_load[4](a0, a_stride)
+    _tile_load[6](b0, 64)
+    _tile_dpbf16ps[0, 4, 6]()
+    if two_tall:
+        _tile_load[5](a0 + a_half, a_stride)
+        _tile_dpbf16ps[2, 5, 6]()
+    if two_wide:
+        _tile_load[7](b0 + b_half, 64)
+        _tile_dpbf16ps[1, 4, 7]()
+        if two_tall:
+            _tile_dpbf16ps[3, 5, 7]()
+
+
+def _amx_pad_a_tail[
+    dtype: DType, a_org: ImmutOrigin, d_org: MutOrigin
+](
+    a: Tile[dtype, a_org],
+    dst: UnsafePointer[Scalar[dtype], d_org],
+    kp: Int,
+):
+    """Copy the partial trailing A block (the last m % 32 rows) into a
+    zero-padded 32 x kp block, kp being K rounded up to 32, so its tiles
+    load like any other block's without reading past the end of A."""
+    var m = a.rows
+    var k = a.cols
+    var i0 = m - m % 32
+    for i in range(32 * kp):
+        dst[i] = Scalar[dtype](0)
+    for r in range(m - i0):
+        var src = a.addr(i0 + r, 0)
+        for p in range(k):
+            dst[r * kp + p] = src[p]
+
+
+@always_inline
+def _amx_pad_k_tail[
+    dtype: DType, a_org: ImmutOrigin, d_org: MutOrigin
+](
+    a: Tile[dtype, a_org],
+    dst: UnsafePointer[Scalar[dtype], d_org],
+    i0: Int,
+):
+    """Copy the partial trailing K step (the last k % 32 columns) of the 32
+    A rows from i0 into a zero-padded 32x32 block, tile rows 64 bytes apart.
+    A row is copied as a whole 32-lane vector while at least 32 elements
+    remain between its K tail and the end of A: the lanes past the row's end
+    are then the following rows, valid memory, and the select zeroes them.
+    Closer to the end of A the row is copied element-wise. With K >= 32 that
+    is only the last row; with K < 32 a 32-lane load spans several rows, so
+    it is the last ceil(32 / K) rows (the vector load there ran up to 60
+    bytes past the buffer and faulted an unoptimized build with A against a
+    guard page)."""
+    var k = a.cols
+    var k_rem = k % 32
+    var lanes = SIMD[DType.int16, 32](0)
+    comptime for i in range(32):
+        lanes[i] = Int16(i)
+    var live = lanes.lt(SIMD[DType.int16, 32](Int16(k_rem)))
+    for r in range(32):
+        var src = a.addr(i0 + r, k - k_rem)
+        # Elements of A from `src` to the end of its last row.
+        var left = (a.rows - 1 - (i0 + r)) * a.stride + k_rem
+        if left >= 32:
+            var v = src.load[width=32]()
+            (dst + r * 32).store(
+                offset=0, val=live.select(v, SIMD[dtype, 32](0))
+            )
+        else:
+            for p in range(32):
+                dst[r * 32 + p] = Scalar[dtype](0)
+            for p in range(k_rem):
+                dst[r * 32 + p] = src[p]
 
 
 def amx_bf16_gemm[
@@ -296,6 +483,25 @@ def amx_bf16_gemm[
     """C = A * B on the AMX tile units. Caller guarantees (via the dispatch
     gate) bf16 element type, `amx_shape_ok(m, n, k)`, and
     `amx_bf16_usable()`."""
+    var geo = _amx_geometry(a.cols)
+    amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
+
+
+def amx_bf16_gemm_geo[
+    dtype: DType
+](
+    mut c: Matrix[dtype],
+    a: Matrix[dtype],
+    b: Matrix[dtype],
+    kc_req: Int,
+    group_req: Int,
+    mbb_req: Int,
+    workers_req: Int = 0,
+):
+    """`amx_bf16_gemm` at an explicit geometry (see `_amx_geometry`): K
+    blocks of `kc_req` (a multiple of 32), groups of `group_req` j-tiles, M
+    blocks of `mbb_req` 32-row A blocks. Public so a tuning sweep can A/B
+    geometries in one process."""
     comptime assert dtype == DType.bfloat16, "AMX kernel is bf16-only"
     # On a target without the amx-tile feature the intrinsics below cannot be
     # instruction-selected; `amx_bf16_usable()` is comptime-False there, so
@@ -311,84 +517,161 @@ def amx_bf16_gemm[
     var k = a_view.cols
 
     var num_j_tiles = ceildiv(n, 32)
-    var num_workers = num_physical_cores()
-    var group = _amx_group_tiles(k)
+    var num_workers = workers_req
+    if num_workers == 0:
+        num_workers = _amx_workers(m, n, k)
+    var per = ceildiv(num_j_tiles, num_workers)
+    # K rounded up to whole 32-deep steps: the K blocks and the packed B
+    # cover the padded depth, and the one partial step (k % 32 columns) reads
+    # A from a zero-padded copy.
+    var kp = 32 * ceildiv(k, 32)
+    var k_rem = k % 32
+    var kc_len = min(32 * ceildiv(kc_req, 32), kp)
+    var num_kblocks = ceildiv(kp, kc_len)
+    # A in 32-row blocks. A partial last block (m % 32 rows) is copied once
+    # into a zero-padded block that every worker reads.
+    var mblocks = ceildiv(m, 32)
+    var m_rem = m % 32
+    var group = max(1, min(group_req, per))
+    # With a single K block the accumulators never leave the registers, so
+    # the M block only sizes the scratch: keep it at one A block.
+    var mbb = max(1, min(mbb_req, mblocks)) if num_kblocks > 1 else 1
 
-    # Per worker: a group of VNNI-packed j-tiles (each two 16-column panels
-    # of k/2 rows x 32 bf16) plus a 2x2-tile f32 scratch for the C narrowing.
-    var tile_elems = k * 32
+    # Per worker: one K block of a group of VNNI-packed j-tiles (each two
+    # 16-column panels of kc/2 rows x 32 bf16), the f32 accumulator tiles of
+    # one M block x group (a 2x2 grid of 1 KB tiles per 32x32 C block), and a
+    # 32x32 block for the padded K tail. Shared: the padded last A block.
+    # The scratch comes from the reusable workspace: a fresh allocation this
+    # size page-faults on every call.
+    var tile_elems = kc_len * 32
     var bp_per_worker = group * tile_elems
-    var bp_buf = alloc[Scalar[dtype]](num_workers * bp_per_worker)
-    var sc_per_worker = 32 * 32
-    var sc_buf = alloc[Float32](num_workers * sc_per_worker)
+    var sc_per_worker = mbb * group * 1024
+    var mt_elems = 32 * kp if m_rem > 0 else 0
+    var scratch = Scratch(
+        num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
+        + 2 * mt_elems
+    )
+    var bp_buf = scratch.ptr.bitcast[Scalar[dtype]]()
+    var kt_buf = bp_buf + num_workers * bp_per_worker
+    var mt_buf = kt_buf + num_workers * 1024
+    var sc_buf = (mt_buf + mt_elems).bitcast[Float32]()
+    if m_rem > 0:
+        _amx_pad_a_tail(a_view, mt_buf, kp)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut sc_buf, read m, read n, read k, read num_j_tiles, read num_workers, read group, read tile_elems, read bp_per_worker, read sc_per_worker}:
-        var per = ceildiv(num_j_tiles, num_workers)
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
         var jt0 = worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
         if jt0 >= num_j_tiles:
             return
 
         var bp = bp_buf + worker_id * bp_per_worker
+        var kt = kt_buf + worker_id * 1024
         var sc = sc_buf + worker_id * sc_per_worker
         var a_stride = k * 2  # bytes per A row
-        var half = k * 16  # bf16 elements per packed 16-column panel
+        var half = tile_elems // 2  # bf16 elements per packed 16-column panel
 
         _amx_configure()
 
         var jg = jt0
         while jg < jt1:
             var tiles = min(group, jt1 - jg)
-            _pack_vnni_group(b_view, bp, jg * 32, n, k, tiles)
+            for ic in range(0, mblocks, mbb):
+                var ic1 = min(ic + mbb, mblocks)
+                for kb in range(num_kblocks):
+                    var k0 = kb * kc_len
+                    var kc = min(kc_len, kp - k0)
+                    # A single K block is packed once per group and reused
+                    # by every M block; K blocks are repacked per M block.
+                    if num_kblocks > 1 or ic == 0:
+                        _pack_vnni_group(
+                            b_view, bp, jg * 32, n, k0, kc, tile_elems, tiles
+                        )
+                    var last = kb == num_kblocks - 1
+                    var steps = kc // 32
 
-            # M blocks outer, the group's j-tiles inner: the 32-row A block
-            # is fetched once per group and reused from L2 for every j-tile.
-            for i0 in range(0, m, 32):
-                for g in range(tiles):
-                    var j0 = (jg + g) * 32
-                    var rem = min(32, n - j0)
-                    var cols0 = min(16, rem)  # 1..16
-                    var cols1 = rem - cols0  # 0..16; > 0 means a second panel
-                    var two_wide = cols1 > 0
-                    var bpg = bp + g * tile_elems
+                    # A blocks outer, the group's j-tiles inner: the 32-row
+                    # A block is fetched once per group and reused from L2
+                    # for every j-tile.
+                    for ib in range(ic, ic1):
+                        var i0 = ib * 32
+                        var rows0 = min(16, m - i0)  # 1..16
+                        var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
+                        var two_tall = rows1 > 0
+                        var padded_block = m_rem > 0 and ib == mblocks - 1
+                        # Steps read straight from A; the K tail step (if
+                        # this K block holds it) comes from the padded copy.
+                        var src_steps = steps
+                        if last and k_rem > 0 and not padded_block:
+                            src_steps = steps - 1
+                            _amx_pad_k_tail(a_view, kt, i0)
 
-                    _tile_zero[0]()
-                    _tile_zero[2]()
-                    if two_wide:
-                        _tile_zero[1]()
-                        _tile_zero[3]()
+                        for g in range(tiles):
+                            var j0 = (jg + g) * 32
+                            var rem = min(32, n - j0)
+                            var cols0 = min(16, rem)  # 1..16
+                            var cols1 = rem - cols0  # > 0: a second panel
+                            var two_wide = cols1 > 0
+                            var bpg = bp + g * tile_elems
+                            var scg = sc + ((ib - ic) * group + g) * 1024
 
-                    # K sweep: 32 bf16 (16 pairs) per step; C tiles stay in
-                    # registers for the whole sweep.
-                    for p2 in range(0, k // 2, 16):
-                        var a0 = a_view.addr(i0, 2 * p2)
-                        var a1 = a_view.addr(i0 + 16, 2 * p2)
-                        var b0 = bpg + p2 * 32
-                        _tile_load[4](a0, a_stride)
-                        _tile_load[5](a1, a_stride)
-                        _tile_load[6](b0, 64)
-                        _tile_dpbf16ps[0, 4, 6]()
-                        _tile_dpbf16ps[2, 5, 6]()
-                        if two_wide:
-                            var b1 = bpg + half + p2 * 32
-                            _tile_load[7](b1, 64)
-                            _tile_dpbf16ps[1, 4, 7]()
-                            _tile_dpbf16ps[3, 5, 7]()
+                            if kb == 0:
+                                _tile_zero[0]()
+                                _tile_zero[1]()
+                                _tile_zero[2]()
+                                _tile_zero[3]()
+                            else:
+                                _tile_load[0](scg, 64)
+                                _tile_load[1](scg + 256, 64)
+                                _tile_load[2](scg + 512, 64)
+                                _tile_load[3](scg + 768, 64)
 
-                    # Store the f32 tiles once and narrow to bf16 C.
-                    _tile_store[0](sc, 64)
-                    _tile_store[2](sc + 512, 64)
-                    _amx_store_c_tile(c_view, sc, i0, j0, cols0)
-                    _amx_store_c_tile(c_view, sc + 512, i0 + 16, j0, cols0)
-                    if two_wide:
-                        _tile_store[1](sc + 256, 64)
-                        _tile_store[3](sc + 768, 64)
-                        _amx_store_c_tile(c_view, sc + 256, i0, j0 + 16, cols1)
-                        _amx_store_c_tile(c_view, sc + 768, i0 + 16, j0 + 16, cols1)
+                            # K sweep: 32 bf16 (16 pairs) per step; C tiles
+                            # stay in registers for the whole K block.
+                            if padded_block:
+                                for s in range(steps):
+                                    _amx_k_step(
+                                        mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                        bpg + s * 512, half, two_tall, two_wide,
+                                    )
+                            else:
+                                for s in range(src_steps):
+                                    _amx_k_step(
+                                        a_view.addr(i0, k0 + s * 32), 16 * k,
+                                        a_stride, bpg + s * 512, half,
+                                        two_tall, two_wide,
+                                    )
+                                if src_steps < steps:
+                                    _amx_k_step(
+                                        kt, 512, 64, bpg + src_steps * 512,
+                                        half, two_tall, two_wide,
+                                    )
+
+                            # Park the f32 tiles in the scratch; after the
+                            # last K block narrow them to the bf16 C.
+                            _tile_store[0](scg, 64)
+                            _tile_store[1](scg + 256, 64)
+                            _tile_store[2](scg + 512, 64)
+                            _tile_store[3](scg + 768, 64)
+                            if last:
+                                _amx_store_c_tile(
+                                    c_view, scg, i0, j0, rows0, cols0
+                                )
+                                _amx_store_c_tile(
+                                    c_view, scg + 256, i0, j0 + 16, rows0, cols1
+                                )
+                                _amx_store_c_tile(
+                                    c_view, scg + 512, i0 + 16, j0, rows1, cols0
+                                )
+                                _amx_store_c_tile(
+                                    c_view, scg + 768, i0 + 16, j0 + 16, rows1,
+                                    cols1,
+                                )
             jg += tiles
 
         _amx_release()
 
-    parallelize(worker, num_workers, num_workers)
-    bp_buf.free()
-    sc_buf.free()
+    if num_workers == 1:
+        worker(0)
+    else:
+        parallelize(worker, num_workers, num_workers)
+    scratch.release()

@@ -100,7 +100,7 @@ def print_sol_banner[dtype: DType](sol: MachineSol):
         print(
             "  AMX bf16 tile peak", Int(sol.amx_peak), "GFLOPS:",
             "the compute ceiling for shapes the bf16 dispatch routes to the",
-            "tdpbf16ps kernel (m % 32 == k % 32 == 0).",
+            "tdpbf16ps kernel (m >= 8, above the tiny cutoff).",
         )
     print(
         "  (%SOL = dispatch GFLOPS / roofline; roofline = min(FMA peak,"

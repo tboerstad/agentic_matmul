@@ -318,7 +318,7 @@ def matmul_dispatch[
     authoritative dispatch map; each regime's helper holds the tile picks and
     the per-branch rationale.
 
-        bf16 + AMX, M%32=K%32=0  amx_bf16_gemm  tdpbf16ps tile kernel
+        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
@@ -341,9 +341,9 @@ def matmul_dispatch[
     var k = a.cols
 
     # bf16 on an AMX part: the tdpbf16ps tile kernel (docs/SOL.md idea 3),
-    # gated to the tile geometry it handles (whole 32-row M blocks and 32-deep
-    # K pair-steps; any N) and to above the tiny cutoff. Every other dtype,
-    # machine, and shape falls through to the cascade unchanged.
+    # for any shape above the tiny cutoff with at least 8 rows (partial tiles
+    # are zero-padded). Every other dtype, machine, and shape falls through
+    # to the cascade unchanged.
     comptime if dtype == DType.bfloat16:
         if amx_shape_ok(m, n, k) and amx_bf16_usable():
             amx_bf16_gemm(c, a, b)

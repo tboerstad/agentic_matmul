@@ -106,7 +106,7 @@ Two headlines:
   lower to and emulated element-wise. Fixed since (idea 2 below, DONE): bf16
   now computes in f32 and every shape is a WIN or tie vs linalg. The bf16
   columns above are the historical broken numbers. On AMX parts (this
-  machine), bf16 shapes with M % 32 == K % 32 == 0 (any N) now dispatch to
+  machine), bf16 shapes with M >= 8 (any N and K) now dispatch to
   the tdpbf16ps tile kernel (idea 3 below, DONE) and run 1.1-2.4 TFLOPS,
   past even the f16 column's AVX-512 ceiling.
 
@@ -271,10 +271,46 @@ j-tile per group, so no grouping) gains only from the fixed pack prefetch.
 Nothing lost outside noise; the tiny shapes (sq128, sq300, decode) do not
 route to the tiles and are unchanged.
 
-Still open on the AMX path: the K-sweep itself streams 4 KB of A and B
-tiles from L2 per 64 cycles of tdpbf16ps, close to the L2 fill bandwidth,
-so the remaining 3x to the tile peak likely needs a packed A (contiguous
-1 KB tiles, prefetch-friendly) or K-blocking that keeps one operand in L1.
+A fourth pass (DESIGN.md "Fourth pass: any M and K, tall-K blocks, a
+reusable workspace") took the gate to every shape with M >= 8 (partial A
+blocks and K steps load from zero-padded copies), split a tall K into
+2048-deep blocks, moved the pack buffers to a reusable workspace, covered the
+whole group span with the pack prefetch, and runs tiny products on the
+calling thread. Measured on a 2.30 GHz AMX box (4 cores, 2 MB/core L2) with
+the committed kernel and the new one interleaved in one process, 8 epochs,
+mean of per-epoch peak GFLOPS and the new/old ratio:
+
+| Shape | before | after | new/old |
+|---|---|---|---|
+| 1000 x 1000 x 1000 | 264 | **2256** | 8.56 +/- 0.40 |
+| 100 x 2048 x 2048 | 367 | **1334** | 3.64 +/- 0.24 |
+| sq300 | 238 | **784** | 3.31 +/- 0.28 |
+| 77 x 777 x 7777 | 276 | **884** | 3.22 +/- 0.27 |
+| sq128 | 304 | **698** | 2.35 +/- 0.38 |
+| 16 x 11008 x 2048 | 184 | **426** | 2.33 +/- 0.13 |
+| dn-m512 (K=11008) | 1664 | **2308** | 1.39 +/- 0.07 |
+| prefill | 1206 | 1426 | 1.19 +/- 0.08 |
+| sq256 | 1072 | 1239 | 1.19 +/- 0.23 |
+| sq384 | 1735 | 2025 | 1.17 +/- 0.04 |
+| oddN | 2179 | 2453 | 1.13 +/- 0.03 |
+| sq320 | 1436 | 1607 | 1.12 +/- 0.01 |
+| M512-g (K=4096) | 1890 | 2041 | 1.08 +/- 0.03 |
+| sq512 | 1910 | 2052 | 1.08 +/- 0.10 |
+| sq1024, sq2048, up-m256, up-m512 | | | 1.03-1.05, inside noise |
+
+The shapes that were falling through to the AVX-512 routes move the most,
+and the tall K is the largest gain among the shapes that were already on
+the tiles. The f64 and f32 kernels are not touched by this pass.
+
+The same pass closed the open item recorded here before, "a packed A or
+K-blocking that keeps one operand in L1", as a measured dead end on this
+box: both lose (0.77x and 0.68x of the current sweep, compute only). A
+phase split of sq2048 shows where the time goes instead: K sweep 3.0 ms,
+C narrow and store 0.8 ms, B pack 0.6 ms. The sweep alone runs at 5.7
+TFLOPS against 6.8 TFLOPS for a pure L2-resident tile stream on four
+cores, so the remaining gap to the register-only tile peak is the L2 feed
+itself, and what is left to win is the C store (a non-temporal full-line
+store would drop the read-for-ownership) and the pack.
 
 ## 4. Take prefill from 76% to ~90% of SOL: C traffic and pack overlap — DEAD END (measured)
 

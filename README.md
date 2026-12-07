@@ -31,7 +31,7 @@ epochs (prefill 1 → 216 GFLOPS at 1.22× linalg, decode 2 → 42 at 3.9×; see
 docs/DESIGN.md "bf16: keep bf16 storage, compute in f32" and docs/SOL.md idea 2). On
 CPUs with Intel AMX (`amx_tile` + `amx_bf16`, e.g. Granite Rapids), bf16
 additionally dispatches to a `tdpbf16ps` tile kernel (`matmul/amx.mojo`, LLVM AMX
-intrinsics via `llvm_intrinsic`; docs/SOL.md idea 3) for shapes with M % 32 == K % 32 == 0 (any N):
+intrinsics via `llvm_intrinsic`; docs/SOL.md idea 3) for every shape with M >= 8 (partial tiles are zero-padded):
 2x2 f32 accumulator tiles stay in tile registers across the whole K sweep,
 A is read unpacked by `tileloadd`'s strided gather, and B is VNNI
 pair-interleaved per group of j-tiles (a row-outer pack sized to 3/8 of the
