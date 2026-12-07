@@ -1,0 +1,69 @@
+"""Picks how to run C = A * B for a shape, and runs it.
+
+`plan` is a pure function from a dtype and a shape to a `Plan`: a
+discriminated union with one case per kernel, each case carrying every number
+that kernel needs. The kernels hold no shape heuristics of their own, so this
+file is the whole routing policy. docs/DESIGN.md has the measurements behind
+each constant.
+"""
+
+from matmul.amx import Amx, amx_gemm, amx_usable
+from matmul.grid import Grid, grid_gemm
+from matmul.matrix import Matrix, compute_dtype
+from std.sys import num_physical_cores, size_of
+from std.utils import Variant
+
+comptime Plan = Variant[Grid, Amx]
+
+# Panel depths in K-steps. One grid column is four SIMD vectors, 256 bytes per
+# K-step in every dtype, so a depth is the same number of bytes in f32 and f64.
+comptime STREAM_KC = 32  # B read in place, 32 rows at a time
+comptime SMALL_M_KC = 512  # with 2-column slabs: 256 KB of packed B
+comptime DEEP_KC = 2048  # with 1-column slabs: 512 KB of packed B
+
+comptime STREAM_M = 8  # up to this many rows, stream B past C once
+comptime SMALL_M = 256  # up to this many rows, A's K-panel stays in L2 too
+comptime IN_PLACE_BYTES = 1 << 19  # a B this small stays in L2 where it is
+comptime SERIAL_BYTES = 1 << 22  # m*n*k*elem below this runs on one core
+comptime AMX_MIN_WORK = 1 << 19  # m*n*k below this is too small for tiles
+comptime AMX_GROUP_BYTES = 768 * 1024  # packed B swept per group of j-tiles
+
+
+def plan[dtype: DType](m: Int, n: Int, k: Int) -> Plan:
+    """How to compute an m x n product over k."""
+    comptime CDT = compute_dtype[dtype]()
+    var work = m * n * k
+    var workers = 1
+    if work * size_of[Scalar[CDT]]() >= SERIAL_BYTES:
+        workers = num_physical_cores()
+    comptime if dtype == DType.bfloat16:
+        if work >= AMX_MIN_WORK and m % 32 == 0 and k % 32 == 0 and amx_usable():
+            return Plan(Amx(num_physical_cores(), max(1, AMX_GROUP_BYTES // (k * 64))))
+    if k * n * size_of[Scalar[dtype]]() <= IN_PLACE_BYTES:
+        return Plan(Grid(workers, max(k, 1), 1, False))
+    if m <= STREAM_M:
+        return Plan(Grid(workers, STREAM_KC, 1, False))
+    if m <= SMALL_M:
+        return Plan(Grid(workers, min(k, SMALL_M_KC), 2, True))
+    return Plan(Grid(workers, min(k, DEEP_KC), 1, True))
+
+
+def matmul[
+    dtype: DType = DType.float64
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B."""
+    debug_assert(
+        a.cols == b.rows and c.rows == a.rows and c.cols == b.cols,
+        "matmul: shapes do not agree",
+    )
+    if a.cols == 0 or len(c.data) == 0:
+        # An empty sum. C is all zeros, or has no elements at all.
+        for i in range(len(c.data)):
+            c.data[i] = 0
+        return
+    var p = plan[dtype](a.rows, b.cols, a.cols)
+    comptime if dtype == DType.bfloat16:
+        if p.isa[Amx]():
+            amx_gemm(c, a, b, p[Amx])
+            return
+    grid_gemm(c, a, b, p[Grid])
