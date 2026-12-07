@@ -447,9 +447,14 @@ def _amx_pad_k_tail[
 ):
     """Copy the partial trailing K step (the last k % 32 columns) of the 32
     A rows from i0 into a zero-padded 32x32 block, tile rows 64 bytes apart.
-    Every row but the very last one of A is copied as a whole 32-lane vector
-    (the lanes past the row's end are the next row's start, valid memory,
-    and are zeroed by the select); the last row is copied element-wise."""
+    A row is copied as a whole 32-lane vector while at least 32 elements
+    remain between its K tail and the end of A: the lanes past the row's end
+    are then the following rows, valid memory, and the select zeroes them.
+    Closer to the end of A the row is copied element-wise. With K >= 32 that
+    is only the last row; with K < 32 a 32-lane load spans several rows, so
+    it is the last ceil(32 / K) rows (the vector load there ran up to 60
+    bytes past the buffer and faulted an unoptimized build with A against a
+    guard page)."""
     var k = a.cols
     var k_rem = k % 32
     var lanes = SIMD[DType.int16, 32](0)
@@ -458,7 +463,9 @@ def _amx_pad_k_tail[
     var live = lanes.lt(SIMD[DType.int16, 32](Int16(k_rem)))
     for r in range(32):
         var src = a.addr(i0 + r, k - k_rem)
-        if i0 + r < a.rows - 1:
+        # Elements of A from `src` to the end of its last row.
+        var left = (a.rows - 1 - (i0 + r)) * a.stride + k_rem
+        if left >= 32:
             var v = src.load[width=32]()
             (dst + r * 32).store(
                 offset=0, val=live.select(v, SIMD[dtype, 32](0))

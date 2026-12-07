@@ -108,4 +108,15 @@ def main() raises:
     check[DType.bfloat16](31, 2048, 65, 0.02)     # AMX, upper tile only + K tail of 1
     check[DType.bfloat16](48, 70, 4127, 0.02)     # AMX, K blocks with odd K tail
     check[DType.bfloat16](2081, 40, 4129, 0.02)   # AMX, M blocks + 1-row tail block
+    # K below 32: the whole K is one padded step, and the K tail copy
+    # (_amx_pad_k_tail) must stay inside A on its last ceil(32 / K) rows.
+    # M both a multiple of 32 and with a partial last A block.
+    check[DType.bfloat16](64, 8192, 1, 0.02)      # AMX, K=1, whole A blocks
+    check[DType.bfloat16](65, 8192, 1, 0.02)      # AMX, K=1, 1-row tail block
+    check[DType.bfloat16](64, 2048, 5, 0.02)      # AMX, K=5, whole A blocks
+    check[DType.bfloat16](65, 2048, 5, 0.02)      # AMX, K=5, 1-row tail block
+    check[DType.bfloat16](64, 4096, 8, 0.02)      # AMX, K=8, whole A blocks
+    check[DType.bfloat16](100, 4096, 8, 0.02)     # AMX, K=8, 4-row tail block
+    check[DType.bfloat16](64, 1024, 16, 0.02)     # AMX, K=16, whole A blocks
+    check[DType.bfloat16](95, 1024, 16, 0.02)     # AMX, K=16, 31-row tail block
     print("all passed")
