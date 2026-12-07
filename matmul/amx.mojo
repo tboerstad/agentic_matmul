@@ -499,9 +499,10 @@ def amx_bf16_gemm_geo[
     workers_req: Int = 0,
 ):
     """`amx_bf16_gemm` at an explicit geometry (see `_amx_geometry`): K
-    blocks of `kc_req` (a multiple of 32), groups of `group_req` j-tiles, M
-    blocks of `mbb_req` 32-row A blocks. Public so a tuning sweep can A/B
-    geometries in one process."""
+    blocks of `kc_req` (rounded up to a multiple of 32, at least 32), groups
+    of `group_req` j-tiles, M blocks of `mbb_req` 32-row A blocks, on
+    `workers_req` threads (0 or less picks the count from the shape). Public
+    so a tuning sweep can A/B geometries in one process."""
     comptime assert dtype == DType.bfloat16, "AMX kernel is bf16-only"
     # On a target without the amx-tile feature the intrinsics below cannot be
     # instruction-selected; `amx_bf16_usable()` is comptime-False there, so
@@ -518,7 +519,7 @@ def amx_bf16_gemm_geo[
 
     var num_j_tiles = ceildiv(n, 32)
     var num_workers = workers_req
-    if num_workers == 0:
+    if num_workers <= 0:
         num_workers = _amx_workers(m, n, k)
     var per = ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
@@ -526,7 +527,7 @@ def amx_bf16_gemm_geo[
     # A from a zero-padded copy.
     var kp = 32 * ceildiv(k, 32)
     var k_rem = k % 32
-    var kc_len = min(32 * ceildiv(kc_req, 32), kp)
+    var kc_len = min(32 * max(1, ceildiv(kc_req, 32)), kp)
     var num_kblocks = ceildiv(kp, kc_len)
     # A in 32-row blocks. A partial last block (m % 32 rows) is copied once
     # into a zero-padded block that every worker reads.

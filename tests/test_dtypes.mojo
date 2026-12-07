@@ -91,13 +91,18 @@ def main() raises:
     check[DType.bfloat16](64, 9, 4096, 0.02)    # AMX, single partial panel
     check[DType.bfloat16](512, 11007, 128, 0.02)  # AMX, oddN-like wide
     # Group boundaries of the j-tile grouping (matmul/amx.mojo
-    # _amx_geometry): K=2048 packs 6 tiles per 768 KB group, so each
-    # worker's 86 tiles end in a short group with the partial 15-column
-    # tail; K=4096 packs 3 per group over 7 tiles split across 4 workers.
+    # _amx_geometry, sizes for a 2 MB L2): K=2048 packs 6 tiles per 768 KB
+    # group, so each worker's 86 tiles end in a short group with the
+    # partial 15-column tail. K=3072 is the deepest single K block (4 tiles
+    # per group); 520 columns give each worker 5 tiles, one full group and
+    # a 1-tile group holding the 8-column tail.
     check[DType.bfloat16](64, 11007, 2048, 0.02)  # AMX, short last group + tail
-    check[DType.bfloat16](32, 200, 4096, 0.02)    # AMX, 2-tile groups, 8-col tail
-    # Tall K (matmul/amx.mojo _amx_geometry): past K=4096 the kernel splits
-    # K into 2048-deep blocks and carries the f32 accumulators in a scratch.
+    check[DType.bfloat16](64, 520, 3072, 0.02)    # AMX, deepest single K block
+    check[DType.bfloat16](64, 520, 3071, 0.02)    # AMX, same with a K tail
+    # Tall K (matmul/amx.mojo _amx_geometry): once fewer than 4 j-tiles fit
+    # at the full K (K > 3072 on a 2 MB L2) the kernel splits K into
+    # 2048-deep blocks and carries the f32 accumulators in a scratch.
+    check[DType.bfloat16](32, 200, 4096, 0.02)    # AMX, 2 K blocks, 8-col tail
     check[DType.bfloat16](64, 200, 8192, 0.02)    # AMX, 4 K blocks, 8-col tail
     check[DType.bfloat16](96, 70, 4128, 0.02)     # AMX, short last K block
     check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks)
