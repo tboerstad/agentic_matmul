@@ -28,7 +28,8 @@ comptime SMALL_M = 256  # up to this many rows, A's K-panel stays in L2 too
 comptime IN_PLACE_BYTES = 1 << 19  # a B this small stays in L2 where it is
 # Waking the thread pool costs 7 to 300 microseconds by host. Work below about
 # 45 microseconds of one core stays on the calling thread.
-comptime SERIAL_BYTES = 1 << 24  # m*n*k*elem below this runs on one core
+comptime SERIAL_BYTES = 1 << 24  # (m + B_READ_ROWS)*n*k*elem below this is serial
+comptime B_READ_ROWS = 6  # reading B once costs one core about 6 rows of FMAs
 comptime AMX_SERIAL_WORK = 1 << 25  # m*n*k below this runs AMX on one core
 comptime AMX_MIN_WORK = 1 << 14  # m*n*k below this is too small for tiles
 comptime AMX_GROUP_BYTES = 768 * 1024  # packed B swept per group of j-tiles
@@ -42,14 +43,15 @@ def plan[dtype: DType](m: Int, n: Int, k: Int) -> Plan:
         if work >= AMX_MIN_WORK and m % 32 == 0 and k % 32 == 0 and amx_usable():
             var cores = num_physical_cores() if work >= AMX_SERIAL_WORK else 1
             return Plan(Amx(cores, max(1, AMX_GROUP_BYTES // (k * 64))))
-    var parallel = work * size_of[Scalar[CDT]]() >= SERIAL_BYTES
-    var workers = num_physical_cores() if parallel else 1
+    var bytes = (m + B_READ_ROWS) * n * k * size_of[Scalar[CDT]]()
+    var workers = num_physical_cores() if bytes >= SERIAL_BYTES else 1
     # A small bf16 B takes the copying regimes below, which widen it once
     # outside the kernel.
     if dtype == CDT and k * n * size_of[Scalar[dtype]]() <= IN_PLACE_BYTES:
         return Plan(Grid(workers, max(k, 1), IN_PLACE_SLAB, False, False))
     if m == 1:
-        return Plan(Grid(workers, GEMV_KC, IN_PLACE_SLAB, False, False))
+        # Read-ahead pays for one row only where the kernel also widens B.
+        return Plan(Grid(workers, GEMV_KC, IN_PLACE_SLAB, False, dtype != CDT))
     if m <= STREAM_M:
         return Plan(Grid(workers, STREAM_KC, IN_PLACE_SLAB, False, True))
     if m <= SMALL_M:

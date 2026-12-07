@@ -190,15 +190,19 @@ def test_plan_routes() raises:
     var cores = num_physical_cores()
     var tiny = plan[DType.float64](8, 8, 8)[Grid]
     assert_true(tiny.workers == 1 and tiny.kc == 8 and not tiny.pack_b)
-    # Work under SERIAL_BYTES stays on the calling thread.
-    assert_equal(plan[DType.float64](127, 128, 128)[Grid].workers, 1)
+    # Work under SERIAL_BYTES stays on the calling thread. Reading B counts
+    # as 6 more rows, so one row goes parallel over a B of 2.4 MB.
+    assert_equal(plan[DType.float64](112, 112, 112)[Grid].workers, 1)
     assert_equal(plan[DType.float64](128, 128, 128)[Grid].workers, cores)
     assert_equal(plan[DType.float32](128, 128, 128)[Grid].workers, 1)
-    # One row reads B in place 16 rows at a time. Up to 16 rows read it 32 at
-    # a time, one tile ahead.
+    assert_equal(plan[DType.float64](1, 512, 512)[Grid].workers, 1)
+    assert_equal(plan[DType.float64](1, 1024, 512)[Grid].workers, cores)
+    # One row reads B in place 16 rows at a time, one tile ahead when the
+    # kernel widens it. Up to 16 rows read it 32 at a time, one tile ahead.
     var decode = plan[DType.float64](1, 11008, 2048)[Grid]
     assert_true(decode.workers == cores and decode.kc == 16)
     assert_true(not decode.pack_b and not decode.stream)
+    assert_true(plan[DType.bfloat16](1, 11008, 2048)[Grid].stream)
     var few = plan[DType.float64](16, 2048, 512)[Grid]
     assert_true(few.kc == 32 and few.stream and not few.pack_b)
     assert_true(plan[DType.float64](17, 2048, 512)[Grid].pack_b)
