@@ -17,6 +17,7 @@ follows.
 
 from matmul.tile import Tile
 from std.collections import InlineArray
+from std.sys import CompilationTarget
 from std.sys.intrinsics import prefetch, PrefetchOptions
 
 
@@ -24,15 +25,20 @@ from std.sys.intrinsics import prefetch, PrefetchOptions
 def compute_dtype[dtype: DType]() -> DType:
     """The dtype the kernels accumulate and FMA in for a given storage dtype.
 
-    Identity for every dtype except bf16. AVX-512 has no bf16 SIMD FMA (and
-    LLVM has nothing to lower one to), so a bf16 accumulator emulates
-    element-wise at 4-5 GFLOPS, a 20-60x loss vs linalg. bf16 therefore keeps
-    bf16 storage for A, B and C and computes in f32: the pack stages widen A
-    and B panels to f32 as they copy (packing already touches every element),
-    the no-pack and GEMV paths widen on load (a bf16 load plus a 16-bit shift
-    makes an f32), and C is narrowed back to bf16 once per register-tile
-    store. The ceiling becomes the f32 FMA peak. docs/SOL.md idea 2."""
-    return DType.float32 if dtype == DType.bfloat16 else dtype
+    bf16 always computes in f32 (AVX-512 has no bf16 SIMD FMA, so a bf16
+    accumulator emulates element-wise at 4-5 GFLOPS). f16 also computes in f32
+    on x86 targets without avx512fp16, since LLVM otherwise scalarizes f16 FMA
+    at ~0.2 GFLOPS while hardware F16C/AVX2 widens to f32 in registers. Targets
+    with native avx512fp16 keep f16 arithmetic at 2x f32 width. When storage
+    widens to f32, the pack stages upconvert as they copy, the no-pack and
+    GEMV paths widen on load, and C narrows back once per register-tile store.
+    The ceiling becomes the f32 FMA peak. docs/SOL.md idea 2."""
+    if dtype == DType.bfloat16:
+        return DType.float32
+    comptime if CompilationTarget.is_x86() and not CompilationTarget._has_feature["avx512fp16"]():
+        if dtype == DType.float16:
+            return DType.float32
+    return dtype
 
 
 struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](

@@ -6,7 +6,7 @@ from std.algorithm.functional import parallelize, vectorize
 from std.math import ceildiv
 from std.memory import memset_zero
 from std.memory.unsafe_pointer import alloc
-from std.sys import num_physical_cores, simd_width_of
+from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
 
 
@@ -27,9 +27,17 @@ def _decode_fma_chunk[
     lives in the compute dtype; A and B load in the storage dtype and widen
     (a no-op when the two match).
 
+    Stepping by one 64-byte cache line of B (at least NELTS) keeps prefetching
+    to once per cache line without a branch, avoiding redundant prefetch issue
+    on narrow types. `unroll_factor` holds 4*NELTS accumulators live per step.
+
     A top-level def so the inner closure can capture `p` and the pointers as
     function-scope bindings (a closure nested inside another closure cannot
     capture for/while-loop-body variables in current Mojo)."""
+    comptime LINE_ELEMS = 64 // size_of[Scalar[dtype]]()
+    comptime VEC_W = LINE_ELEMS if LINE_ELEMS > NELTS else NELTS
+    comptime UNROLL = (4 * NELTS) // VEC_W if (4 * NELTS) // VEC_W > 1 else 1
+
     def do_fma[width: Int](j: Int) {read ci, read ai, read b_col, read p, read n}:
         var acc = ci.load[width=width](offset=j)
         comptime for ku in range(KU):
@@ -44,7 +52,7 @@ def _decode_fma_chunk[
             var b_vec = (b_col + (p + ku) * n).load[width=width, invariant=True](offset=j).cast[cdtype]()
             acc = a_broadcast.fma(b_vec, acc)
         ci.store(offset=j, val=acc)
-    vectorize[NELTS, unroll_factor=4](chunk, do_fma)
+    vectorize[VEC_W, unroll_factor=UNROLL](chunk, do_fma)
 
 
 @always_inline
@@ -70,20 +78,21 @@ def decode_gemv[
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """J-parallel GEMV optimized for decode (small M, large K x N).
 
-    Each worker owns a disjoint column chunk of C and sweeps all K rows. The
-    per-k working set of B plus C columns fits L1, so B streams past exactly
-    once and no reduction is needed.
+    Each worker owns a disjoint column chunk of C and sweeps all K rows in
+    L1d-resident sub-blocks (16 KiB when the worker chunk exceeds 24 KiB) so
+    C stays L1-hot across K and B streams past once with no reduction.
 
-    When the compute dtype differs from storage (bf16), the accumulator rows
-    live in a compute-dtype staging buffer: accumulating straight into a bf16
-    C would round the partial sum to 8 mantissa bits every KU steps. B still
-    streams in bf16 (half the bytes of f32, the whole point for a
-    bandwidth-bound decode) and widens in registers; each C row is narrowed
-    once when its K-sweep finishes."""
+    When the compute dtype differs from storage (bf16, or f16 without native
+    avx512fp16), the accumulator rows live in a compute-dtype staging buffer:
+    accumulating straight into a narrow C would round the partial sum every KU
+    steps. B still streams at storage width (half the bytes of f32) and
+    widens in registers; each C row is narrowed once when its K-sweep
+    finishes."""
     comptime assert KU > 0, "KU must be positive"
     comptime assert dtype.is_floating_point(), "GEMV requires floating-point dtype"
     comptime CDT = compute_dtype[dtype]()
     comptime NELTS = simd_width_of[CDT]()
+    comptime C_ELEM = size_of[Scalar[CDT]]()
 
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -112,30 +121,35 @@ def decode_gemv[
         if chunk <= 0:
             return
 
-        var b_col = b_view.addr(0, j0)  # base pointer into worker's column chunk
+        var blk = (16384 // C_ELEM) if (chunk * C_ELEM > 24576) else chunk
         var k_main = (k // KU) * KU
 
         for i in range(m):
             var ai = a_view.row(i)
-            var p = 0
+            var jb = j0
+            while jb < j1:
+                var sub = min(blk, j1 - jb)
+                var b_col = b_view.addr(0, jb)
+                var p = 0
 
-            comptime if CDT != dtype:
-                var ci = c_stage + i * n + j0
-                while p < k_main:
-                    _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, chunk)
-                    p += KU
-                while p < k:
-                    _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, chunk)
-                    p += 1
-                _cast_chunk[dtype, CDT, NELTS](c_view.addr(i, j0), ci, chunk)
-            else:
-                var ci = c_view.addr(i, j0)
-                while p < k_main:
-                    _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, chunk)
-                    p += KU
-                while p < k:
-                    _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, chunk)
-                    p += 1
+                comptime if CDT != dtype:
+                    var ci = c_stage + i * n + jb
+                    while p < k_main:
+                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        p += KU
+                    while p < k:
+                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        p += 1
+                    _cast_chunk[dtype, CDT, NELTS](c_view.addr(i, jb), ci, sub)
+                else:
+                    var ci = c_view.addr(i, jb)
+                    while p < k_main:
+                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        p += KU
+                    while p < k:
+                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        p += 1
+                jb += sub
 
     parallelize(worker, nw, nw)
     c_stage.free()

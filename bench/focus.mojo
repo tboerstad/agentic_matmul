@@ -29,10 +29,12 @@
 #   --quick          one epoch, prints bare ratios with no stdev (old behavior;
 #                    fast edit-loop sanity check, NOT for judging a change)
 #   --dtype T        element type: f64 (default), f32, f16, or bf16. The whole
-#                    A/B/C path and both kernels run in T. f16 accumulates in
-#                    f16 and bf16 dispatch computes in f32 (storage stays bf16;
-#                    see microkernel.compute_dtype), so dispatch and linalg diverge
-#                    numerically; the ratio still measures throughput, not accuracy.
+#                    A/B/C path and both kernels run in T. bf16 dispatch computes
+#                    in f32 (storage stays bf16), and so does f16 on x86 without
+#                    avx512fp16; f16 accumulates in f16 where the target has native
+#                    f16 arithmetic (see microkernel.compute_dtype). Dispatch and
+#                    linalg therefore diverge numerically; the ratio still measures
+#                    throughput, not accuracy.
 from matmul import Matrix, matmul_dispatch
 from matmul.amx import amx_shape_ok
 from matmul.microkernel import compute_dtype

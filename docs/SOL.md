@@ -371,3 +371,39 @@ throughput vs f64 at the same bandwidth.
 - sq128-class few-µs shapes idle at ~51% of SOL on launch/sync overhead; a
   persistent worker pool (avoid per-call `parallelize` setup) is the known
   fix if anyone cares about that band.
+
+## 16-register x86 (AVX2) note
+
+Note: the table below was measured on a separate **2-core Intel Xeon
+Haswell-EP @ 2.30 GHz VM** (AVX2 + FMA + F16C, 256 KiB/core L2, 45 MiB L3,
+without AVX-512F or `avx512fp16`) and is separate from the 4-core AVX-512
+tables earlier in this file.
+
+Two updates fix SOL accuracy and `float16` headroom on 16-register x86 CPUs:
+
+1. `matmul/sol.mojo` uses `_CHAINS = 10` on 16-register x86 targets (`is_x86()
+   and not has_avx512f()`). The earlier 16-chain loop spilled YMM registers to
+   the stack and under-reported the true AVX2 ceiling by roughly 40%
+   (46 GFLOPS `f64` and 92 GFLOPS `f32` vs true measured dual-FMA peaks of
+   73-81 GFLOPS and 145-165 GFLOPS).
+2. `matmul/microkernel.mojo` widens `float16` to `float32` in `compute_dtype`
+   on x86 targets without `avx512fp16`. That raises the effective `f16`
+   ceiling from scalar emulation (~0.23 GFLOPS) to the `f32` FMA peak while
+   keeping native `avx512fp16` on parts that support it.
+
+10-epoch `bench/focus.mojo` standings on the 2-core 2.30 GHz AVX2 VM
+(measured same-process FMA peaks: `f64` 81 GFLOPS, `f32` 164 GFLOPS, `bf16`
+165 GFLOPS, `f16` 164 GFLOPS; all 16 shapes per dtype: **55 WIN, 9 tie,
+0 LOSE**):
+
+| Shape | f64 GFLOPS (%SOL) | f32 GFLOPS (%SOL) | bf16 GFLOPS (%SOL) | f16 GFLOPS (%SOL) |
+|---|---|---|---|---|
+| decode | 5 (116% bw) | 12 (117% bw) | 26 (87% bw) | 26 (77% bw) |
+| prefill | 57 (70%) | 118 (71%) | 109 (65%) | 126 (77%) |
+| sq512 | 68 (83%) | 144 (87%) | 115 (69%) | 133 (81%) |
+| sq1024 | 69 (85%) | 142 (86%) | 128 (77%) | 136 (82%) |
+| sq2048 | 66 (81%) | 142 (86%) | 129 (78%) | 132 (80%) |
+| up-m512 | 66 (80%) | 139 (84%) | 136 (82%) | 139 (84%) |
+| sq128 | 56 (68%) | 102 (62%) | 48 (29%) | 69 (42%) |
+| box512 | 69 (84%) | 139 (84%) | 99 (59%) | 117 (71%) |
+

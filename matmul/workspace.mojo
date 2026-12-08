@@ -9,11 +9,25 @@ faults are paid once per process.
 One caller at a time owns the buffer, tracked by an atomic busy flag. A call
 that finds it taken (a concurrent GEMM on another thread) gets a private
 allocation for that call, so correctness never depends on the cache.
+
+The kept buffer serves requests up to `_MAX_KEPT_BYTES`. A larger request
+(the full packed copy of a big A under SHARED_A, for example) also gets a
+private allocation that `release()` frees, so one huge GEMM cannot pin its
+pack buffers for the rest of the process.
 """
 
 from std.atomic import Atomic
 from std.ffi import _Global
 from std.memory.unsafe_pointer import alloc
+
+
+# The largest request the kept buffer serves, and so the most scratch the
+# process holds between calls (plus the 1 MB rounding). The largest pack on
+# the benchmark shapes is about 23 MB (the widened shared A of a 512 x 11008
+# f16/bf16 operand), so every measured shape reuses the buffer. A GEMM that
+# needs more than this allocates and frees per call, as the packed kernels
+# did before they used the workspace.
+comptime _MAX_KEPT_BYTES = 64 << 20
 
 
 struct _Workspace(Movable):
@@ -40,28 +54,30 @@ comptime _WORKSPACE = _Global["agentic_matmul_workspace", _make_workspace]
 
 struct Scratch:
     """A 64-byte-aligned scratch region for the duration of one GEMM call.
-    `release()` hands it back (or frees it when it was a private fallback)."""
+    `release()` hands it back (or frees it when it was a private allocation:
+    the workspace was busy, or the request was above `_MAX_KEPT_BYTES`)."""
 
     var ptr: UnsafePointer[UInt8, MutUntrackedOrigin]
     var shared: Bool
 
     def __init__(out self, bytes: Int):
         self.shared = False
-        try:
-            var ws = _WORKSPACE.get_or_create_ptr()
-            var expected = Int64(0)
-            if ws[].busy[].compare_exchange(expected, 1):
-                if ws[].cap < bytes:
-                    ws[].ptr.free()
-                    # Round up so near-equal sizes share one buffer.
-                    var cap = (bytes + (1 << 20)) & ~((1 << 20) - 1)
-                    ws[].ptr = alloc[UInt8](cap, alignment=64)
-                    ws[].cap = cap
-                self.ptr = ws[].ptr
-                self.shared = True
-                return
-        except:
-            pass
+        if bytes <= _MAX_KEPT_BYTES:
+            try:
+                var ws = _WORKSPACE.get_or_create_ptr()
+                var expected = Int64(0)
+                if ws[].busy[].compare_exchange(expected, 1):
+                    if ws[].cap < bytes:
+                        ws[].ptr.free()
+                        # Round up so near-equal sizes share one buffer.
+                        var cap = (bytes + (1 << 20)) & ~((1 << 20) - 1)
+                        ws[].ptr = alloc[UInt8](cap, alignment=64)
+                        ws[].cap = cap
+                    self.ptr = ws[].ptr
+                    self.shared = True
+                    return
+            except:
+                pass
         self.ptr = alloc[UInt8](bytes, alignment=64)
 
     def release(self):

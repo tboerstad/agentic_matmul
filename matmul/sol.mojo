@@ -39,13 +39,18 @@ from std.sys import CompilationTarget, num_physical_cores, simd_width_of
 from std.time import perf_counter_ns
 
 
-# 16 independent FMA chains hide the FMA latency (latency ~4-5 cycles, 2 issue
-# ports, so >=10 chains are needed to saturate both pipes). Matches sol_fma.c.
-comptime _CHAINS = 16
+# 16 independent FMA chains hide FMA latency on 32-register targets (AVX-512
+# and ARM NEON); 16-register x86 (AVX2/FMA) fits 10 accumulator chains plus the
+# two loop multipliers without spilling to the stack (10 still saturates dual
+# 5-cycle FMA pipes).
+comptime _CHAINS = 10 if (
+    CompilationTarget.is_x86() and not CompilationTarget.has_avx512f()
+) else 16
 
 
 def fma_peak_gflops[dtype: DType](iters: Int = 20_000_000) -> Float64:
-    """All-core AVX-512 FMA peak for `dtype`, in GFLOPS (the sum over cores).
+    """All-core SIMD FMA peak for `dtype`, in GFLOPS (the sum over cores), at
+    the target's full vector width (AVX-512, AVX2 or NEON).
 
     Runs `_CHAINS` register-resident SIMD accumulator chains per core, each an
     `acc = a * acc + b` recurrence the compiler cannot close (the trip count is
@@ -108,7 +113,7 @@ def amx_bf16_peak_gflops(iters: Int = 250_000) -> Float64:
     peak). Each core runs four independent tdpbf16ps accumulator chains
     (tmm0-3, fed from preloaded tmm4-7): four chains at ~16-cycle throughput
     cover the instruction's accumulation latency, the same reasoning as the
-    16 FMA chains above. One tile op is 16x16x32 MACs = 16384 flops. The
+    `_CHAINS` FMA chains above. One tile op is 16x16x32 MACs = 16384 flops. The
     source tiles hold small values so 250k accumulations stay far from
     overflow, and a stored tile feeds the sink so the loop stays live."""
     comptime if not CompilationTarget.has_intel_amx():
