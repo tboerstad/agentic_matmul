@@ -271,9 +271,12 @@ def pack_b_only_2d[
     Each worker packs into a private [k][NR] buffer the columns its contiguous
     tile range touches, reusing it across that column's row blocks, so B is
     packed once per worker-column with at most one shared boundary column
-    repacked per worker pair. Single K-panel only: the caller gates this to
-    k <= 2048 so each tile is one sweep over the whole K and C is stored once.
-    A reads from source unpacked. docs/DESIGN.md "Small-N square"."""
+    repacked per worker pair. Single K-panel: each tile is one sweep over the
+    whole K and C is stored once, at any K. The depth is the caller's cache
+    decision. Most routes gate it to k <= 2048; the 16-register small-box
+    route admits a deeper K because its L2 budget already bounds K*N (see
+    `_small_box` in dispatch.mojo). A reads from source unpacked.
+    docs/DESIGN.md "Small-N square"."""
     comptime CDT = compute_dtype[dtype]()
     comptime NELTS = simd_width_of[CDT]()
     comptime NR_VECS = NR // NELTS

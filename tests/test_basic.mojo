@@ -3,11 +3,12 @@
 # These shapes all land in the tiny serial branch, so they run in
 # milliseconds and make a fast smoke test. The exhaustive per-branch
 # coverage lives in test_dispatch.mojo (f64) and test_dtypes.mojo
-# (f32/bf16).
+# (f32/bf16/f16).
 #
 # Run from the repo root: mojo -I . tests/test_basic.mojo
 from matmul import Matrix, matmul_dispatch
-from std.testing import assert_almost_equal, TestSuite
+from matmul.workspace import Scratch, _MAX_KEPT_BYTES
+from std.testing import assert_almost_equal, assert_false, assert_true, TestSuite
 
 
 # A = [[0, 1], [2, 3]], B = [[5, 6], [7, 8]], expected C = [[7, 8], [31, 36]]
@@ -57,6 +58,30 @@ def test_float32() raises:
     assert_almost_equal(c[0, 1], 22.0)
     assert_almost_equal(c[1, 0], 43.0)
     assert_almost_equal(c[1, 1], 50.0)
+
+
+# The kept workspace buffer serves one caller at a time and only requests up
+# to its cap. A second caller, or a request above the cap, gets a private
+# allocation that release() frees, so a huge GEMM cannot pin its scratch.
+def test_scratch_workspace() raises:
+    var first = Scratch(4096)
+    var second = Scratch(4096)  # the workspace is taken: private
+    assert_true(first.shared)
+    assert_false(second.shared)
+    second.ptr[4095] = 1
+    second.release()
+    first.ptr[4095] = 1
+    first.release()
+
+    var big = Scratch(_MAX_KEPT_BYTES + 1)  # above the cap: private
+    assert_false(big.shared)
+    big.ptr[_MAX_KEPT_BYTES] = 1
+    big.release()
+
+    var again = Scratch(_MAX_KEPT_BYTES)  # at the cap: the kept buffer
+    assert_true(again.shared)
+    again.ptr[_MAX_KEPT_BYTES - 1] = 1
+    again.release()
 
 
 def main() raises:

@@ -75,14 +75,20 @@ def _prefill_16[
 
 @always_inline
 def _prefill_kc_16[
-    dtype: DType, TILE_N: Int, SHARED_A: Bool = False, PACK_A: Bool = True
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], kc: Int):
-    """Run `_prefill_16` at the comptime KC rung nearest `kc`."""
-    if kc >= 4096:
-        _prefill_16[dtype, 4096, TILE_N, SHARED_A, PACK_A](c, a, b)
-    elif kc >= 2048:
-        _prefill_16[dtype, 2048, TILE_N, SHARED_A, PACK_A](c, a, b)
-    elif kc >= 1024:
+    dtype: DType, TILE_N: Int, KC_CAP: Int, SHARED_A: Bool = False,
+    PACK_A: Bool = True,
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """Run `_prefill_16` at the deepest KC rung in {512, 1024, 2048} that is
+    at most min(K, KC_CAP), snapping down like `_prefill_kc`. KC_CAP is a
+    compile-time cap (1024 or 2048), so each caller instantiates only the
+    rungs it can reach."""
+    comptime assert KC_CAP == 1024 or KC_CAP == 2048, "KC_CAP is 1024 or 2048"
+    var k = a.cols
+    comptime if KC_CAP >= 2048:
+        if k >= 2048:
+            _prefill_16[dtype, 2048, TILE_N, SHARED_A, PACK_A](c, a, b)
+            return
+    if k >= 1024:
         _prefill_16[dtype, 1024, TILE_N, SHARED_A, PACK_A](c, a, b)
     else:
         _prefill_16[dtype, 512, TILE_N, SHARED_A, PACK_A](c, a, b)
@@ -168,7 +174,8 @@ def _small_batch[
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Small-batch decode (2 <= M <= 5): the packed micro-kernel with MR = M,
     so the packed B panel is streamed once and reused across all M rows (a
-    per-row GEMV would re-stream B, ~2x slower at M=4)."""
+    per-row GEMV would re-stream B, ~2x slower at M=4). 16-register x86 runs
+    it at MR x 2*NELTS with KU=4 (at most 10 accumulators)."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime if _IS_16_REG:
         comptime for MR in range(2, 6):
@@ -188,7 +195,8 @@ def _thin_n[
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Thin-N tall-M (N <= 8*NELTS, M >= 64): parallelize over M-row blocks
     (the packed kernel parallelizes only over N and starves the cores). Reads
-    A/B from source; a thin N stays cache-resident, so packing buys nothing."""
+    A/B from source; a thin N stays cache-resident, so packing buys nothing.
+    16-register x86 keeps to the 6x1 and 6x2 tiles (6x4 is 24 accumulators)."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     var n = c.cols
     comptime if _IS_16_REG:
@@ -230,7 +238,13 @@ def _small_box[
 
     The genuinely small clean-N boxes keep the no-pack M-parallel kernel:
     MR=6 (24 accumulators, deepest ILP) when it divides M with no tail, else
-    MR=4. docs/DESIGN.md "_nopack_gemm MR" and "Small-box f32 routing"."""
+    MR=4. docs/DESIGN.md "_nopack_gemm MR" and "Small-box f32 routing".
+
+    Everything above is the 32-register routing. On 16-register x86 the whole
+    band takes one route: the pack-B-only 2D grid at the 12-accumulator tile
+    (4 x 3*NELTS in f64, 6 x 2*NELTS in f32), and for the widened dtypes
+    (bf16, f16) the packed kernel with A widened once into a shared pack.
+    docs/DESIGN.md "16-register x86 (AVX2)"."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     comptime if _IS_16_REG:
@@ -238,6 +252,10 @@ def _small_box[
             # Widening A once into a shared pack avoids repeated per-load conversion.
             packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
         else:
+            # The 2D grid runs here at any K. The L2 budget bounds K*N, so a K
+            # past 2048 means a narrow N (at most 42 columns in f64 on a 2 MB
+            # L2), and on that band the grid measured 1.8-2.5x over the narrow
+            # packed tile at K = 2100-2400 (docs/DESIGN.md).
             comptime if NELTS == 4:
                 pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
             else:
@@ -278,7 +296,13 @@ def _square_ish[
     carries a real cost (boundary columns repacked, more masked tiles), so it
     is gated to a single C-stored-once K-panel (k <= 2048) and a makespan it
     cuts by at least 1/8. docs/DESIGN.md "Square-ish: pack-B-only /
-    TileK=K"."""
+    TileK=K".
+
+    On 16-register x86, N <= 384 with K <= 2048 takes the 2D grid at the
+    12-accumulator tile (widened dtypes: the packed 6 x 2*NELTS tile with a
+    shared widened A). Larger shapes take the packed 4 x 3*NELTS tile with
+    TILE_N = NR and KC = min(K, 1024) snapped to a rung, pack-B-only in
+    f64/f32 and shared-A for the widened dtypes."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     var m = a.rows
@@ -289,7 +313,7 @@ def _square_ish[
             if n <= 384 and k <= 2048:
                 packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
             else:
-                _prefill_kc_16[dtype, 3 * NELTS, True, True](c, a, b, min(k, 1024))
+                _prefill_kc_16[dtype, 3 * NELTS, 1024, True, True](c, a, b)
         else:
             if n <= 384 and k <= 2048:
                 comptime if NELTS == 4:
@@ -297,7 +321,7 @@ def _square_ish[
                 else:
                     pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
             else:
-                _prefill_kc_16[dtype, 3 * NELTS, False, False](c, a, b, min(k, 1024))
+                _prefill_kc_16[dtype, 3 * NELTS, 1024, False, False](c, a, b)
     else:
         var num_workers = num_physical_cores()
         var num_cols = ceildiv(n, 4 * NELTS)
@@ -322,7 +346,14 @@ def _wide_n[
     worker makespan (f32's doubled NR left N=11008 at 86 wide tiles, 21.5 per
     core, a ~2-3% straggler tax the f64 sweeps never saw) and a packed-B tile
     at half the L2 instead of all of it. docs/DESIGN.md "Wide-N heavy
-    band"."""
+    band".
+
+    On 16-register x86 the small L3-resident box takes the 2D grid at
+    4 x 3*NELTS (widened dtypes: the packed 6 x 2*NELTS tile). M <= 192 takes
+    the packed 4x3 tile reading A unpacked (widened: 6x2, A packed per
+    worker) at KC=512, on a wide TILE_N when N gives every core at least two
+    j-tiles and a narrow one otherwise. M > 192 takes 4x3 with TILE_N = NR
+    and KC = min(K, 2048) snapped to a rung."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     var m = a.rows
@@ -336,8 +367,18 @@ def _wide_n[
                 else:
                     packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, False, True](c, a, b)
             else:
+                # 4x3 in f64 and f32 alike. The other 2D-grid routes pick 6x2
+                # for f32. On this band 4x3 measured at least as fast (tie on
+                # four f32 shapes, 1.3x ahead at M=7). docs/DESIGN.md
+                # "16-register x86 (AVX2)".
                 pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
         elif m <= 192:
+            # The narrow TILE_N keeps at least two j-tiles per core when N is
+            # short of that on the wide one. Reaching the narrow rung needs
+            # N > 1024 (N >= K and K*N > 2^20), so it only runs from 3 cores
+            # up in f32, 5 in bf16/f16 and 6 in f64. Measured on 4 cores in
+            # f32 (tie or WIN vs the wide rung); the f64 and widened rungs
+            # are unmeasured. docs/DESIGN.md "16-register x86 (AVX2)".
             comptime if WIDEN:
                 if n >= 16 * NELTS * num_physical_cores() * 2:
                     packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 16 * NELTS](c, a, b)
@@ -349,7 +390,7 @@ def _wide_n[
                 else:
                     _prefill_16[dtype, 512, 6 * NELTS, False, False](c, a, b)
         else:
-            _prefill_kc_16[dtype, 3 * NELTS, WIDEN, WIDEN](c, a, b, min(k, 2048))
+            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN](c, a, b)
     else:
         if n >= 9 * 1024 and m <= 32:
             packed_gemm[dtype, 8, 3 * NELTS, 256, 2, 9 * NELTS](c, a, b)
@@ -385,7 +426,13 @@ def _tall_k[
     L3), so packing it is a full extra DRAM sweep, and reading it unpacked
     (strided column broadcasts, the square-ish treatment) frees the KC cap to
     return to the deeper C-stored-once panel. docs/DESIGN.md "Tall-K
-    large-M"."""
+    large-M".
+
+    On 16-register x86, M <= 192 takes the packed 4 x 3*NELTS tile at KC=512
+    (A read unpacked in f64/f32, packed per worker for the widened dtypes),
+    with TILE_N = 12*NELTS when N gives every core at least two j-tiles and
+    6*NELTS otherwise (the narrow rung measured tie or WIN vs the wide one on
+    4 cores). M > 192 takes the same heavy-band pick as wide-N."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     var m = a.rows
@@ -398,7 +445,7 @@ def _tall_k[
             else:
                 _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN](c, a, b)
         else:
-            _prefill_kc_16[dtype, 3 * NELTS, WIDEN, WIDEN](c, a, b, min(k, 2048))
+            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN](c, a, b)
     else:
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS](c, a, b)
@@ -422,9 +469,10 @@ def matmul_dispatch[
     dtype: DType = DType.float64
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Compute C = A * B, routed to the kernel + tile that measured fastest
-    for the shape on a 4-core AVX-512 Xeon (f64). This cascade is the
-    authoritative dispatch map; each regime's helper holds the tile picks and
-    the per-branch rationale.
+    for the shape. This cascade is the authoritative dispatch map; each
+    regime's helper holds the tile picks and the per-branch rationale. Every
+    target walks the same cascade of gates. The kernel column is the
+    32-register pick (AVX-512, NEON), tuned on a 4-core AVX-512 Xeon in f64:
 
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
@@ -438,6 +486,25 @@ def matmul_dispatch[
         wide-N  N>=K             _wide_n       packed 6x32 (pack-B-only 2D for
                                                small L3-resident box)
         tall-K  N<K              _tall_k       packed 6x32, cache-aware KC
+
+    16-register x86 (AVX2 without AVX-512F, `_IS_16_REG`) walks the same
+    gates with 12-accumulator tiles, because the 24-accumulator 6x4 tile
+    spills there. Tuned on a 2-core AVX2 Xeon:
+
+        M in 2..5       packed MR=M x 2*NELTS, KU=4
+        thin-N          no-pack 6x1 / 6x2
+        small box       pack-B-only 2D grid, 4x3 (f64) or 6x2 (f32),
+                        gated on B <= L2/3 only
+        narrow-N        2D grid when K<=2048 and M>=64, else packed 6x2
+        square-ish      2D grid when N<=384 and K<=2048, else packed 4x3
+        wide-N          2D grid 4x3 for the small L3-resident box, else
+                        packed 4x3 (KC=512 to M=192, min(K, 2048) above)
+        tall-K          packed 4x3 (KC=512 to M=192, min(K, 2048) above)
+
+    On the packed routes the widened dtypes (bf16, and f16 on x86 without
+    avx512fp16) pack A, so it is widened to f32 once. Each 2D-grid pick
+    above becomes the packed 6x2 tile for them, and so does the wide-N rung
+    to M=192.
 
     The N<=M and M>=N gates keep square-ish and the no-pack routes off every
     wide headline shape (the LLM up/down projections are N >> M), where those

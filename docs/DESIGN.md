@@ -964,8 +964,10 @@ Measured on a 2-core 2.30 GHz Intel Xeon Haswell-EP VM (KVM, 32 KiB L1d,
 256 KiB/core L2, 45 MiB shared L3, AVX2 + FMA + F16C, without AVX-512F, AMX,
 or AVX512-FP16).
 
-Five changes bring 16-register x86 and F16C targets up to speed while keeping
-every 32-register AVX-512, AMX, and NEON branch unchanged:
+Five changes bring 16-register x86 and F16C targets up to speed. The dispatch
+routes (item 4) are gated on `_IS_16_REG`, so the 32-register tile picks stay
+as they were. Items 2, 3 and 5 are ungated and reach other targets too; "Reach
+beyond 16-register x86" below lists what changes there and how it measured.
 
 1. `matmul/sol.mojo` (`_CHAINS = 10` on 16-register x86): 16 independent
    accumulators plus two loop multipliers exceed 16 YMM registers and spilled
@@ -979,8 +981,11 @@ every 32-register AVX-512, AMX, and NEON branch unchanged:
    `CompilationTarget.is_x86() and not CompilationTarget._has_feature["avx512fp16"]()`,
    preserving native `avx512fp16` arithmetic on Sapphire Rapids and newer parts
    (verified with `--emit=llvm` on `skylake-avx512` and `sapphirerapids`).
-   `tests/test_dtypes.mojo` adds 17 `float16` cases covering every dispatch
-   route (`max_rel <= 0.00076` vs naive `f64`).
+   `tests/test_dtypes.mojo` adds 21 `float16` cases covering every dispatch
+   route. Against the naive `f64` reference the f32-computed path reads
+   `max_rel <= 0.0008`; native `avx512fp16` accumulation rounds the
+   running sum at every K-step and reads up to 0.006, inside the 0.01
+   tolerance.
 3. `matmul/gemv.mojo`: `_decode_fma_chunk` steps `vectorize[VEC_W, unroll_factor=UNROLL]`
    by one 64-byte cache line (`VEC_W = max(LINE_ELEMS, NELTS)`,
    `UNROLL = max(1, (4 * NELTS) // VEC_W)`), issuing one prefetch per cache line
@@ -991,15 +996,20 @@ every 32-register AVX-512, AMX, and NEON branch unchanged:
    selects zero-spill 12-accumulator tiles on `_IS_16_REG` (`_prefill_16` with
    `4 x 3*NELTS` and `KU=4`, `_small_batch` with `MR x 2*NELTS` and `KU=4`,
    `_thin_n` with `6x1` / `6x2`, `pack_b_only_2d` `4x3k4` for `f64` and `6x2k4`
-   for `f32`, and `SHARED_A=True` for widened small boxes and squares).
+   for `f32` (the wide-N small box keeps `4x3k4` in both, see "Tile checks"
+   below), and `SHARED_A=True` for widened small boxes and squares).
    `_box_fits_l2` also checks `_box_l2_budget()` directly on `_IS_16_REG` so
    256 KiB L2 CPUs bypass the fixed 512 KiB gate.
 5. `matmul/packed.mojo`: `packed_gemm` (sizing buffers with `kc_eff = min(KC, k)`)
    and `pack_b_only_2d` allocate via reusable `Scratch` workspaces from
    `matmul/workspace.mojo`, and `_pack_a_panel` vectorizes `float16 -> float32`
    conversion in 8-wide chunks so LLVM emits vector `vcvtph2ps` instead of
-   scalar conversions (lifting `f16 sq128` from 48 to 69 GFLOPS and
-   `f16 box512` from 78 to 117 GFLOPS).
+   scalar conversions (same-process A/B in "Tile checks" below: 1.41x on
+   `f16 box512`, 1.10x on `f16 sq512`). The workspace keeps at most 64 MiB
+   between calls (`_MAX_KEPT_BYTES`). The largest pack on the benchmark shapes
+   is about 23 MB, so they all reuse it; a larger pack (the shared copy of a
+   big A) is allocated and freed per call, so one huge GEMM cannot pin its
+   scratch for the rest of the process.
 
 Authoritative 10-epoch x peak-of-12 `bench/focus.mojo` standings on the
 2-core 2.30 GHz Haswell-EP AVX2 VM (SOL FMA peaks: `f64` 81 GFLOPS,
@@ -1025,3 +1035,142 @@ benchmarks yield **55 WIN, 9 tie, 0 LOSE**):
 | sq300 | 72 / 1.080 WIN / 89% | 140 / 1.085 WIN / 85% | 94 / 2.815 WIN / 57% | 118 / 1.710 WIN / 72% |
 | sq320 | 69 / 1.007 tie / 84% | 143 / 1.095 tie / 87% | 100 / 2.841 WIN / 60% | 127 / 1.694 WIN / 77% |
 
+### Reach beyond 16-register x86
+
+Items 2, 3 and 5 carry no `_IS_16_REG` gate, so they change other targets too:
+
+- The f16 widening (item 2) applies to every x86 target without `avx512fp16`.
+  That includes the AVX-512 parts before Sapphire Rapids, where f16 now runs
+  the f32 kernels on the 32-register tiles. `tests/test_basic.mojo`,
+  `tests/test_dispatch.mojo` and `tests/test_dtypes.mojo` pass on a
+  `--target-cpu skylake-avx512` build. Its throughput on those parts is
+  unmeasured.
+- The GEMV step (item 3) is one cache line of the storage dtype. On AVX-512
+  that changes bf16 decode (and f16 decode without FP16) from 16 elements at
+  unroll 4 to 32 elements at unroll 2. f64, f32 and native f16 keep their
+  step, because a full vector already spans one cache line. On NEON every
+  dtype changes (f64 steps 8 elements at unroll 1, where it stepped 2 at
+  unroll 4). The 16 KiB sub-blocking applies on every target once a worker's
+  C chunk passes 24 KiB.
+- The `Scratch` workspace (item 5) serves `packed_gemm` and `pack_b_only_2d`
+  on every target.
+
+Same-process A/B of this branch against the previous kernels (`main` before
+this work), both compiled into one binary and interleaved, 10 epochs x
+peak-of-12, on a 4-core Intel Xeon @ 2.10 GHz KVM guest (AVX-512 with FP16 and
+AMX, native build). The ratio is previous time / new time, so above 1.0 the
+new kernels are faster. Outputs are bit-identical on all 16 shapes
+(max |new - previous| = 0.0):
+
+| Shape | dtype | M x N x K | new / previous | Verdict |
+|---|---|---|---|---|
+| decode | bf16 | 1 x 11008 x 2048 | 0.981 +/- 0.017 | tie |
+| decode, odd N | bf16 | 1 x 11007 x 2048 | 1.005 +/- 0.031 | tie |
+| decode, wide | bf16 | 1 x 32768 x 1024 | 1.178 +/- 0.092 | tie |
+| decode | f64 | 1 x 11008 x 2048 | 0.992 +/- 0.054 | tie |
+| decode | f64 | 1 x 16384 x 2048 | 1.020 +/- 0.021 | tie |
+| decode, wide | f64 | 1 x 32768 x 1024 | 1.023 +/- 0.012 | tie |
+| decode | f32 | 1 x 11008 x 2048 | 0.982 +/- 0.033 | tie |
+| decode, wide | f32 | 1 x 32768 x 1024 | 1.003 +/- 0.022 | tie |
+| decode | f16 | 1 x 11008 x 2048 | 0.981 +/- 0.037 | tie |
+| small batch | f64 | 4 x 11008 x 2048 | 0.998 +/- 0.018 | tie |
+| prefill | f64 | 96 x 11008 x 2048 | 1.015 +/- 0.043 | tie |
+| sq512 | f64 | 512 x 512 x 512 | 1.008 +/- 0.025 | tie |
+| sq300 | f32 | 300 x 300 x 300 | 1.003 +/- 0.011 | tie |
+| up-m512 | f64 | 512 x 11008 x 2048 | 1.017 +/- 0.119 | tie |
+| prefill | f16 | 96 x 11008 x 2048 | 0.986 +/- 0.028 | tie |
+| sq512 | f16 | 512 x 512 x 512 | 1.014 +/- 0.019 | tie |
+
+All 16 shapes tie at 2 sigma, so the ungated changes cost nothing measurable
+on this machine. The wide bf16 decode is the one shape the new GEMV step
+visibly moves (1.18 here, and 1.21 +/- 0.05 in an earlier run of the same
+A/B). This host has `avx512fp16`, so its f16 rows run native f16 arithmetic
+and cover the workspace and GEMV changes only. NEON is unbuilt and
+unmeasured.
+
+### Tile checks on an AVX2 build
+
+The standings above cannot exercise every 16-register pick. Two core-scaled
+TILE_N rungs need more than 2 cores, and every focus shape has M % 4 == 0, so
+the 4-row tile's M tail never runs. These picks were checked with a
+same-process A/B (two kernels interleaved, 10 epochs x peak-of-12, ratio mean
++/- stdev, 2-sigma verdict), built with `--target-cpu haswell` and run on a
+4-core Intel Xeon @ 2.10 GHz KVM guest (AVX-512 capable, 48 KiB L1d,
+2 MiB/core L2, 260 MiB L3). The build uses the same 16 YMM registers as the
+Haswell VM. The core count and cache sizes differ, so the verdicts check the
+tile logic, and absolute GFLOPS on a Haswell part will differ.
+
+Wide-N small box in f32 (`_wide_n`, K*N <= 2^20). The other 2D-grid routes
+pick `6x2` for f32; this one ships `4x3` for f64 and f32 alike:
+
+| Shape (M x N x K) | 6x2 / 4x3 | Verdict for 6x2 |
+|---|---|---|
+| 64 x 1024 x 512 | 0.938 +/- 0.099 | tie |
+| 128 x 1024 x 1024 | 0.923 +/- 0.043 | tie |
+| 200 x 700 x 512 | 0.968 +/- 0.060 | tie |
+| 96 x 2048 x 512 | 1.004 +/- 0.055 | tie |
+| 7 x 2048 x 512 | 0.759 +/- 0.029 | LOSE |
+
+Small box with K > 2048 (`_small_box` on a 2 MiB L2, where the L2/3 budget
+admits K up to about 2600 at a narrow N). The shipped 2D grid against the
+narrow packed tile these shapes would otherwise take:
+
+| Shape (M x N x K) | dtype | 2D grid / narrow packed | Verdict |
+|---|---|---|---|
+| 128 x 40 x 2100 | f64 | 1.773 +/- 0.322 | WIN |
+| 256 x 36 x 2400 | f64 | 2.421 +/- 0.547 | WIN |
+| 128 x 80 x 2100 | f32 | 2.500 +/- 0.081 | WIN |
+| 256 x 70 x 2400 | f32 | 2.532 +/- 0.232 | WIN |
+
+So this route calls `pack_b_only_2d` at any K. The budget bounds K*N, which
+makes a deep K a narrow N.
+
+Narrow TILE_N rungs for M <= 192, on shapes whose N is short of two wide
+j-tiles per core. The shipped narrow rung (`6*NELTS`) against the wide rung
+(`12*NELTS` in tall-K, `24*NELTS` in wide-N):
+
+| Route | dtype | Shape (M x N x K) | narrow / wide | Verdict |
+|---|---|---|---|---|
+| tall-K | f64 | 96 x 300 x 2048 | 1.028 +/- 0.022 | tie |
+| tall-K | f64 | 128 x 256 x 4096 | 1.332 +/- 0.024 | WIN |
+| tall-K | f64 | 64 x 360 x 1024 | 1.021 +/- 0.029 | tie |
+| tall-K | f32 | 96 x 300 x 2048 | 1.013 +/- 0.033 | tie |
+| tall-K | f32 | 96 x 512 x 2048 | 1.307 +/- 0.052 | WIN |
+| tall-K | f32 | 128 x 700 x 4096 | 1.005 +/- 0.013 | tie |
+| tall-K | f16 | 96 x 300 x 2048 | 1.006 +/- 0.016 | tie |
+| tall-K | f16 | 96 x 512 x 2048 | 1.274 +/- 0.028 | WIN |
+| tall-K | f16 | 128 x 700 x 4096 | 0.987 +/- 0.026 | tie |
+| wide-N | f32 | 96 x 1500 x 1500 | 1.011 +/- 0.042 | tie |
+| wide-N | f32 | 96 x 1280 x 1024 | 1.154 +/- 0.028 | WIN |
+| wide-N | f32 | 192 x 1400 x 1100 | 0.996 +/- 0.031 | tie |
+
+The wide-N narrow rung only runs when N > 1024 (N >= K and K*N > 2^20) is
+still short of two wide j-tiles per core. That takes 3 cores in f32, 5 in
+bf16/f16 and 6 in f64, so the f64 and widened wide-N narrow rungs are
+unmeasured.
+
+M tail of the 4-row tile (wide-N, M <= 192, f64, N = 11008, K = 2048). The
+`6x2` tile against the shipped `4x3`, same TILE_N and KC:
+
+| M | 6x2 / 4x3 | Verdict for 6x2 |
+|---|---|---|
+| 6 | 1.278 +/- 0.049 | WIN |
+| 7 | 0.775 +/- 0.012 | LOSE |
+| 10 | 0.907 +/- 0.033 | LOSE |
+| 96 | 0.938 +/- 0.029 | LOSE |
+| 98 | 0.919 +/- 0.028 | LOSE |
+
+`4x3` holds with and without an M tail. M = 6 is the exception: the 6-row
+tile fits it exactly, and the 4-row tile runs two of its six rows through the
+masked kernel. Open item: an M = 6 route on the `6x2` tile (the `_small_batch`
+idea one row further), to be judged on a real AVX2 part.
+
+f16 A-pack (item 5). The whole f16 dispatch with the 8-wide conversion
+against the same dispatch with the scalar conversion:
+
+| Shape | 8-wide / scalar | Verdict |
+|---|---|---|
+| sq128 | 1.245 +/- 0.314 | tie |
+| box512 (512 x 128 x 512) | 1.411 +/- 0.066 | WIN |
+| sq512 | 1.096 +/- 0.025 | WIN |
+| prefill (96 x 11008 x 2048) | 1.018 +/- 0.033 | tie |

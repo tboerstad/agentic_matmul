@@ -44,19 +44,26 @@ pass).
 
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and
-`6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`),
-leaving the 32-register AVX-512, AMX, and NEON paths unchanged. On x86 targets
-lacking `avx512fp16`, `compute_dtype` widens `float16` to `float32` (preserving
-native `avx512fp16` arithmetic where supported), paired with 8-wide vectorized
-`float16 -> float32` A-panel packing and reusable `Scratch` workspaces in
-`matmul/packed.mojo` (see `tests/test_dtypes.mojo` for 17 `float16` route
-tests). `matmul/gemv.mojo` steps by one 64-byte cache line
-(`VEC_W = max(64 / elem_bytes, NELTS)`) and sub-blocks large decode chunks to
-16 KiB L1d slices, while `matmul/sol.mojo` uses 10 FMA chains on 16-register
-x86 so `%SOL` denominators reflect the true dual-FMA hardware ceiling. Across
-10-epoch 2-sigma `bench/focus.mojo` runs on a 2-core 2.30 GHz Haswell-EP AVX2
-VM, dispatch achieves 55 WIN, 9 tie, and 0 losses across `f64`, `f32`,
-`bf16`, and `f16` (see `docs/DESIGN.md` and `docs/SOL.md`).
+`6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`).
+The 32-register AVX-512, AMX, and NEON targets keep their dispatch tile picks.
+Three supporting changes reach beyond 16-register x86. On every x86 target
+lacking `avx512fp16` (AVX2, and the AVX-512 parts before Sapphire Rapids),
+`compute_dtype` widens `float16` to `float32` (native `avx512fp16` arithmetic
+stays where supported), paired with 8-wide vectorized `float16 -> float32`
+A-panel packing (see `tests/test_dtypes.mojo` for 21 `float16` route tests).
+On every target, the packed kernels take their pack buffers from a reusable
+`Scratch` workspace (`matmul/workspace.mojo`; the kept buffer serves requests
+up to 64 MiB and a larger pack allocates per call), and `matmul/gemv.mojo`
+steps by one 64-byte cache line (`VEC_W = max(64 / elem_bytes, NELTS)`) and
+sub-blocks large decode chunks to 16 KiB L1d slices. On the 4-core AVX-512
+Xeon the new kernels return bit-identical output and tie the previous ones
+at 2 sigma on all 16 shapes measured (docs/DESIGN.md "Reach beyond
+16-register x86"). NEON is unbuilt and unmeasured. `matmul/sol.mojo` uses 10
+FMA chains on 16-register x86 so `%SOL` denominators reflect the true dual-FMA
+hardware ceiling. Across 10-epoch 2-sigma `bench/focus.mojo` runs on a 2-core
+2.30 GHz Haswell-EP AVX2 VM, dispatch achieves 55 WIN, 9 tie, and 0 losses
+across `f64`, `f32`, `bf16`, and `f16` (see `docs/DESIGN.md` and
+`docs/SOL.md`).
 
 See docs/SOL.md for the speed-of-light analysis (measured FMA peak and memory
 bandwidth ceilings, per-shape rooflines, % of SOL standings, and five

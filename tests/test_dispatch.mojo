@@ -107,7 +107,11 @@ def main() raises:
     check(191, 512, 2048)         # tall-K (N<K), just BELOW gate
     check(192, 512, 2048)         # tall-K, AT gate (SHARED_A on)
     check(257, 512, 2048)         # tall-K, SHARED_A, M tail + multi-k-panel
-    check(512, 512, 2048)         # tall-K, SHARED_A, cache-aware big-KC panel
+    check(512, 512, 2048)         # square-ish (N <= M), deep K
+    # Tall-K with a small M and an N short of two j-tiles per core: the
+    # 16-register cascade's narrow TILE_N rung (reached from 3 cores in f64).
+    check(96, 300, 2048)
+    check(97, 301, 2050)          # same, with M/N tails and a K-panel tail
     # Tiny total work (wMNK < 2^19) -> the serial _serial_gemm fast path.
     # Cover its edges: 1xK/Mx1/1x1 degenerate dims, N below NR (=16) so only
     # the N-remainder tail runs, N straddling NR, and fully odd dims that hit

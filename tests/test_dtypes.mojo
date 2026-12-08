@@ -1,4 +1,4 @@
-# Correctness check for the f32 and bf16 dispatch routes.
+# Correctness check for the f32, bf16 and f16 dispatch routes.
 #
 # test_dispatch.mojo runs float64 only, and the small-box gates are
 # byte-based, so the f32 routes differ from the f64 ones on the same shapes
@@ -7,7 +7,8 @@
 # actually produce: the no-pack keepers, the tail-heavy square-ish evictions,
 # and the 2D-grid picks. It also carries the bf16 route coverage, since bf16
 # rides the f32-shaped dispatch (it computes in f32; see compute_dtype in
-# matmul/microkernel.mojo). The reference is a float64 naive matmul over the
+# matmul/microkernel.mojo), and the f16 coverage, which rides it too on x86
+# without avx512fp16. The reference is a float64 naive matmul over the
 # same dtype-rounded inputs, with a relative tolerance scaled for the
 # lower-precision storage.
 #
@@ -56,6 +57,14 @@ def main() raises:
     var ks = [256, 288, 300, 320, 352, 512, 512, 999, 306]
     for s in range(len(ms)):
         check[DType.float32](ms[s], ns[s], ks[s], 1e-4)
+    # Routes the square band above never reaches, picked for the
+    # 16-register (AVX2) cascade: the small wide box on the 2D grid, and
+    # the small-M wide-N and tall-K picks on their narrow TILE_N rungs
+    # (wide-N's needs 3+ cores in f32).
+    check[DType.float32](64, 1024, 512, 1e-4)     # wide-N small box, 2D grid
+    check[DType.float32](7, 2048, 512, 1e-4)      # same, M tail on the 4x3 tile
+    check[DType.float32](96, 1500, 1500, 1e-4)    # wide-N small M, narrow TILE_N
+    check[DType.float32](96, 300, 2048, 1e-4)     # tall-K small M, narrow TILE_N
     # bf16 stores in bf16 and computes in f32 (docs/SOL.md idea 2): the packed
     # panels widen at pack time, the no-pack/GEMV paths widen on load, and C
     # rounds to bf16 once per tile store. The remaining error vs the f64
@@ -79,7 +88,7 @@ def main() raises:
     check[DType.bfloat16](96, 2048, 768, 0.02)  # wide-N packed prefill
     check[DType.bfloat16](257, 2048, 1100, 0.02)  # wide-N SHARED_A, k-panels
     check[DType.bfloat16](257, 512, 2048, 0.02)   # tall-K SHARED_A, M tail
-    check[DType.bfloat16](512, 512, 2048, 0.02)   # tall-K big-KC panel
+    check[DType.bfloat16](512, 512, 2048, 0.02)   # square-ish (N <= M), deep K
     # AMX tile-kernel shapes (m >= 8, above the tiny cutoff): on an AMX
     # part these run tdpbf16ps; elsewhere they fall through to the AVX-512
     # routes above, so the same checks cover both machines.
@@ -129,7 +138,10 @@ def main() raises:
     # (native f16 arithmetic on avx512fp16). Cover every dispatch route:
     # tiny serial, decode GEMV, small batch, thin-N, small box, narrow-N,
     # square-ish (incl. 2D grid), wide-N, and tall-K, with M/N/K remainders
-    # and multi-k-panel accumulation.
+    # and multi-k-panel accumulation. The f32-computed path lands near
+    # max_rel 0.0008. Native f16 accumulation rounds the running sum at
+    # every K-step and reads up to 0.006 on these shapes, so the tolerance
+    # is 0.01.
     check[DType.float16](33, 47, 51, 0.01)      # tiny serial (odd dims)
     check[DType.float16](1, 2048, 512, 0.01)    # decode GEMV, n % nw chunks
     check[DType.float16](1, 999, 777, 0.01)     # decode GEMV, odd n and k
@@ -146,5 +158,9 @@ def main() raises:
     check[DType.float16](96, 2048, 768, 0.01)   # wide-N packed prefill
     check[DType.float16](257, 2048, 1100, 0.01) # wide-N heavy, k-panels + M tail
     check[DType.float16](257, 512, 2048, 0.01)  # tall-K heavy, M tail + k-panels
-    check[DType.float16](512, 512, 2048, 0.01)  # tall-K big-KC panel
+    check[DType.float16](512, 512, 2048, 0.01)  # square-ish (N <= M), deep K
+    check[DType.float16](96, 512, 2048, 0.01)   # tall-K small M (A packed per worker)
+    check[DType.float16](97, 301, 2050, 0.01)   # tall-K small M, narrow TILE_N + tails
+    check[DType.float16](64, 1024, 512, 0.01)   # wide-N small box, per-worker A
+    check[DType.float16](200, 1024, 512, 0.01)  # wide-N small box, shared A
     print("all passed")
