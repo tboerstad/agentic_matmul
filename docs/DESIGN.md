@@ -957,3 +957,71 @@ fewer cores just leave read bandwidth idle), KU=16 0.97, doubled prefetch
 distance 0.98, KU=4 0.98. The kernel is at the wall this boot; the remaining
 open item from idea 5 is the harness-honesty half (a cold-B benchmark
 variant), plus fewer-byte formats (f16/bf16/int8 weights).
+
+## 16-register x86 (AVX2), f16 widening without avx512fp16, and GEMV/pack polish
+
+Measured on a 2-core 2.30 GHz Intel Xeon Haswell-EP VM (KVM, 32 KiB L1d,
+256 KiB/core L2, 45 MiB shared L3, AVX2 + FMA + F16C, without AVX-512F, AMX,
+or AVX512-FP16).
+
+Five changes bring 16-register x86 and F16C targets up to speed while keeping
+every 32-register AVX-512, AMX, and NEON branch unchanged:
+
+1. `matmul/sol.mojo` (`_CHAINS = 10` on 16-register x86): 16 independent
+   accumulators plus two loop multipliers exceed 16 YMM registers and spilled
+   to the stack, under-reporting AVX2 FMA peaks at 46 GFLOPS (`f64`) and
+   92 GFLOPS (`f32`). Using 10 accumulator chains compiles with zero spills
+   while saturating dual 5-cycle FMA pipes, raising the measured ceiling to the
+   true 73-81 GFLOPS (`f64`) and 145-165 GFLOPS (`f32`).
+2. `matmul/microkernel.mojo` (`compute_dtype` for `float16`): LLVM scalarizes
+   `float16` FMA on x86 targets lacking `avx512fp16` (~0.23 GFLOPS on AVX2).
+   `compute_dtype` now returns `DType.float32` for `DType.float16` when
+   `CompilationTarget.is_x86() and not CompilationTarget._has_feature["avx512fp16"]()`,
+   preserving native `avx512fp16` arithmetic on Sapphire Rapids and newer parts
+   (verified with `--emit=llvm` on `skylake-avx512` and `sapphirerapids`).
+   `tests/test_dtypes.mojo` adds 17 `float16` cases covering every dispatch
+   route (`max_rel <= 0.00076` vs naive `f64`).
+3. `matmul/gemv.mojo`: `_decode_fma_chunk` steps `vectorize[VEC_W, unroll_factor=UNROLL]`
+   by one 64-byte cache line (`VEC_W = max(LINE_ELEMS, NELTS)`,
+   `UNROLL = max(1, (4 * NELTS) // VEC_W)`), issuing one prefetch per cache line
+   on narrow types. `decode_gemv` sub-blocks worker column chunks to 16 KiB
+   when `chunk * C_ELEM > 24576` so C accumulators stay L1d-hot across K.
+4. `matmul/dispatch.mojo` (`_IS_16_REG` dispatch routes): 24-accumulator `6x4`
+   tiles emitted 78 stack spills per 48 FMAs on 16-register AVX2. Dispatch now
+   selects zero-spill 12-accumulator tiles on `_IS_16_REG` (`_prefill_16` with
+   `4 x 3*NELTS` and `KU=4`, `_small_batch` with `MR x 2*NELTS` and `KU=4`,
+   `_thin_n` with `6x1` / `6x2`, `pack_b_only_2d` `4x3k4` for `f64` and `6x2k4`
+   for `f32`, and `SHARED_A=True` for widened small boxes and squares).
+   `_box_fits_l2` also checks `_box_l2_budget()` directly on `_IS_16_REG` so
+   256 KiB L2 CPUs bypass the fixed 512 KiB gate.
+5. `matmul/packed.mojo`: `packed_gemm` (sizing buffers with `kc_eff = min(KC, k)`)
+   and `pack_b_only_2d` allocate via reusable `Scratch` workspaces from
+   `matmul/workspace.mojo`, and `_pack_a_panel` vectorizes `float16 -> float32`
+   conversion in 8-wide chunks so LLVM emits vector `vcvtph2ps` instead of
+   scalar conversions (lifting `f16 sq128` from 48 to 69 GFLOPS and
+   `f16 box512` from 78 to 117 GFLOPS).
+
+Authoritative 10-epoch x peak-of-12 `bench/focus.mojo` standings on the
+2-core 2.30 GHz Haswell-EP AVX2 VM (SOL FMA peaks: `f64` 81 GFLOPS,
+`f32` 164 GFLOPS, `bf16` 165 GFLOPS, `f16` 164 GFLOPS; all 64 shape-dtype
+benchmarks yield **55 WIN, 9 tie, 0 LOSE**):
+
+| Shape | f64 (disp / ratio / %SOL) | f32 (disp / ratio / %SOL) | bf16 (disp / ratio / %SOL) | f16 (disp / ratio / %SOL) |
+|---|---|---|---|---|
+| decode | 5 / 3.468 WIN / 116% bw | 12 / 3.476 WIN / 117% bw | 26 / 6.060 WIN / 87% bw | 26 / 3.832 WIN / 77% bw |
+| prefill | 57 / 1.275 WIN / 70% | 118 / 1.175 WIN / 71% | 109 / 2.531 WIN / 65% | 126 / 1.575 WIN / 77% |
+| sq512 | 68 / 1.014 tie / 83% | 144 / 1.010 tie / 87% | 115 / 2.585 WIN / 69% | 133 / 1.496 WIN / 81% |
+| sq1024 | 69 / 1.027 WIN / 85% | 142 / 1.009 tie / 86% | 128 / 2.803 WIN / 77% | 136 / 1.523 WIN / 82% |
+| sq2048 | 66 / 1.126 WIN / 81% | 142 / 1.030 WIN / 86% | 129 / 2.744 WIN / 78% | 132 / 1.464 WIN / 80% |
+| M512-g | 66 / 1.048 WIN / 80% | 138 / 1.043 WIN / 83% | 134 / 2.898 WIN / 81% | 136 / 1.577 WIN / 82% |
+| up-m256 | 60 / 1.050 WIN / 74% | 129 / 1.035 WIN / 78% | 127 / 2.759 WIN / 76% | 133 / 1.537 WIN / 81% |
+| up-m512 | 66 / 1.045 WIN / 80% | 139 / 1.034 WIN / 84% | 136 / 2.895 WIN / 82% | 139 / 1.579 WIN / 84% |
+| dn-m512 | 68 / 1.050 WIN / 83% | 138 / 1.026 WIN / 84% | 133 / 2.802 WIN / 80% | 132 / 1.522 WIN / 80% |
+| sq128 | 56 / 1.113 WIN / 68% | 102 / 1.118 WIN / 62% | 48 / 1.686 WIN / 29% | 69 / 1.132 WIN / 42% |
+| sq256 | 70 / 1.039 tie / 86% | 143 / 1.043 WIN / 87% | 85 / 2.581 WIN / 51% | 120 / 1.609 WIN / 73% |
+| sq384 | 71 / 1.008 tie / 87% | 150 / 1.065 WIN / 91% | 110 / 2.462 WIN / 66% | 129 / 1.424 WIN / 78% |
+| box512 | 69 / 0.988 tie / 84% | 139 / 1.015 tie / 84% | 99 / 2.653 WIN / 59% | 117 / 1.522 WIN / 71% |
+| oddN | 66 / 1.048 WIN / 80% | 138 / 1.035 WIN / 83% | 135 / 2.887 WIN / 81% | 140 / 1.585 WIN / 85% |
+| sq300 | 72 / 1.080 WIN / 89% | 140 / 1.085 WIN / 85% | 94 / 2.815 WIN / 57% | 118 / 1.710 WIN / 72% |
+| sq320 | 69 / 1.007 tie / 84% | 143 / 1.095 tie / 87% | 100 / 2.841 WIN / 60% | 127 / 1.694 WIN / 77% |
+

@@ -16,10 +16,10 @@ from matmul.microkernel import (
     partial_n_microkernel,
 )
 from matmul.tile import Tile
+from matmul.workspace import Scratch
 from std.algorithm.functional import parallelize
 from std.math import ceildiv
-from std.memory.unsafe_pointer import alloc
-from std.sys import num_physical_cores, simd_width_of
+from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
 
 
@@ -36,11 +36,25 @@ def _pack_a_panel[
 ):
     """Pack MR rows of A (top-left (i0, pc), kc deep) as [k][MR], so each
     K-step's MR A scalars are contiguous. The pack widens to the compute
-    dtype in the same touch (bf16 source, f32 panel; a no-op cast when
-    they match)."""
-    for pk in range(kc):
-        comptime for mr in range(MR):
-            dst[pk * MR + mr] = a.row(i0 + mr)[pc + pk].cast[pdtype]()
+    dtype in the same touch (a no-op cast when they match). For float16
+    widening to float32, converting 8 elements per row lets LLVM emit one
+    vector conversion instead of one per scalar."""
+    comptime if dtype == DType.float16 and pdtype != dtype:
+        var pk = 0
+        while pk + 8 <= kc:
+            comptime for mr in range(MR):
+                var v = a.row(i0 + mr).load[width=8](offset=pc + pk).cast[pdtype]()
+                comptime for e in range(8):
+                    dst[(pk + e) * MR + mr] = v[e]
+            pk += 8
+        while pk < kc:
+            comptime for mr in range(MR):
+                dst[pk * MR + mr] = a.row(i0 + mr)[pc + pk].cast[pdtype]()
+            pk += 1
+    else:
+        for pk in range(kc):
+            comptime for mr in range(MR):
+                dst[pk * MR + mr] = a.row(i0 + mr)[pc + pk].cast[pdtype]()
 
 
 @always_inline
@@ -122,20 +136,23 @@ def packed_gemm[
     var num_full_panels = m // MR
     var num_workers = num_physical_cores()
 
-    var bp_per_worker = ceildiv(TILE_N, NR) * KC * NR + KU * NR
-    var bp_buf = alloc[Scalar[CDT]](num_workers * bp_per_worker)
+    var kc_eff = min(KC, k)
+    var bp_per_worker = ceildiv(TILE_N, NR) * kc_eff * NR + KU * NR
+    var bp_bytes = (num_workers * bp_per_worker * size_of[Scalar[CDT]]() + 63) & ~63
 
     var ap_per_worker: Int = 0
-    var ap_total: Int = 1  # min size-1 alloc when PACK_A is off (A read unpacked)
+    var ap_elems: Int = 1  # min size-1 slice when PACK_A is off (A read unpacked)
     comptime if PACK_A:
         if SHARED_A:
             # One shared copy of packed A, laid out [i-panel][k][MR].
             # ap_per_worker = 0 so every worker indexes the same buffer.
-            ap_total = ceildiv(m, MR) * MR * k
+            ap_elems = ceildiv(m, MR) * MR * k
         else:
-            ap_per_worker = ceildiv(m, MR) * MR * KC
-            ap_total = num_workers * ap_per_worker
-    var ap_buf = alloc[Scalar[CDT]](ap_total)
+            ap_per_worker = ceildiv(m, MR) * MR * kc_eff
+            ap_elems = num_workers * ap_per_worker
+    var scratch = Scratch(bp_bytes + ap_elems * size_of[Scalar[CDT]]())
+    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
+    var ap_buf = (scratch.ptr + bp_bytes).bitcast[Scalar[CDT]]()
 
     comptime if PACK_A:
         if SHARED_A:
@@ -235,8 +252,7 @@ def packed_gemm[
                         )
 
     parallelize(worker, num_workers, num_workers)
-    bp_buf.free()
-    ap_buf.free()
+    scratch.release()
 
 
 @always_inline
@@ -276,7 +292,8 @@ def pack_b_only_2d[
 
     # One private [k][NR] column buffer per worker (B packed lazily as the
     # worker crosses into each column it owns).
-    var bp_buf = alloc[Scalar[CDT]](num_workers * k * NR)
+    var scratch = Scratch(num_workers * k * NR * size_of[Scalar[CDT]]())
+    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, read m, read n, read k, read num_cols, read num_i_panels, read num_workers, read total_tiles}:
         var per = ceildiv(total_tiles, num_workers)
@@ -322,4 +339,4 @@ def pack_b_only_2d[
                 )
 
     parallelize(worker, num_workers, num_workers)
-    bp_buf.free()
+    scratch.release()

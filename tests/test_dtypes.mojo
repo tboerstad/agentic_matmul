@@ -124,4 +124,27 @@ def main() raises:
     check[DType.bfloat16](100, 4096, 8, 0.02)     # AMX, K=8, 4-row tail block
     check[DType.bfloat16](64, 1024, 16, 0.02)     # AMX, K=16, whole A blocks
     check[DType.bfloat16](95, 1024, 16, 0.02)     # AMX, K=16, 31-row tail block
+
+    # float16 storage: computes in f32 on x86 targets without avx512fp16
+    # (native f16 arithmetic on avx512fp16). Cover every dispatch route:
+    # tiny serial, decode GEMV, small batch, thin-N, small box, narrow-N,
+    # square-ish (incl. 2D grid), wide-N, and tall-K, with M/N/K remainders
+    # and multi-k-panel accumulation.
+    check[DType.float16](33, 47, 51, 0.01)      # tiny serial (odd dims)
+    check[DType.float16](1, 2048, 512, 0.01)    # decode GEMV, n % nw chunks
+    check[DType.float16](1, 999, 777, 0.01)     # decode GEMV, odd n and k
+    check[DType.float16](4, 2048, 512, 0.01)    # small batch (MR = M = 4)
+    check[DType.float16](128, 16, 512, 0.01)    # thin-N M-parallel no-pack
+    check[DType.float16](128, 50, 512, 0.01)    # thin-N with scalar N tail
+    check[DType.float16](128, 128, 128, 0.01)   # small box
+    check[DType.float16](256, 128, 512, 0.01)   # narrow-N / tall box
+    check[DType.float16](300, 300, 300, 0.01)   # square-ish, M/N tails
+    check[DType.float16](320, 320, 320, 0.01)   # square-ish, clean columns
+    check[DType.float16](64, 100, 300, 0.01)    # narrow-N (n % NR)
+    check[DType.float16](512, 480, 512, 0.01)   # square-ish
+    check[DType.float16](513, 479, 600, 0.01)   # square-ish, M+N tails
+    check[DType.float16](96, 2048, 768, 0.01)   # wide-N packed prefill
+    check[DType.float16](257, 2048, 1100, 0.01) # wide-N heavy, k-panels + M tail
+    check[DType.float16](257, 512, 2048, 0.01)  # tall-K heavy, M tail + k-panels
+    check[DType.float16](512, 512, 2048, 0.01)  # tall-K big-KC panel
     print("all passed")

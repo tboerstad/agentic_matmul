@@ -39,9 +39,13 @@ from std.sys import CompilationTarget, num_physical_cores, simd_width_of
 from std.time import perf_counter_ns
 
 
-# 16 independent FMA chains hide the FMA latency (latency ~4-5 cycles, 2 issue
-# ports, so >=10 chains are needed to saturate both pipes). Matches sol_fma.c.
-comptime _CHAINS = 16
+# 16 independent FMA chains hide FMA latency on 32-register targets (AVX-512
+# and ARM NEON); 16-register x86 (AVX2/FMA) fits 10 accumulator chains plus the
+# two loop multipliers without spilling to the stack (10 still saturates dual
+# 5-cycle FMA pipes).
+comptime _CHAINS = 10 if (
+    CompilationTarget.is_x86() and not CompilationTarget.has_avx512f()
+) else 16
 
 
 def fma_peak_gflops[dtype: DType](iters: Int = 20_000_000) -> Float64:
