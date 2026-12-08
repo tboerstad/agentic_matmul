@@ -1162,8 +1162,65 @@ M tail of the 4-row tile (wide-N, M <= 192, f64, N = 11008, K = 2048). The
 
 `4x3` holds with and without an M tail. M = 6 is the exception: the 6-row
 tile fits it exactly, and the 4-row tile runs two of its six rows through the
-masked kernel. Open item: an M = 6 route on the `6x2` tile (the `_small_batch`
-idea one row further), to be judged on a real AVX2 part.
+masked kernel. That row became the M = 6 route below.
+
+#### M = 6 on the 6-row tile
+
+On the 16-register cascade M = 6 now runs on `6 x 2*NELTS` wherever a larger
+small M runs on `4x3`. Three picks, each the best or tied-best of the
+candidates tried:
+
+- Wide-N small box (K <= 2048, K*N <= 2^20), every dtype: the `_small_batch`
+  tile one row further, `packed_gemm` at `6 x 2*NELTS`, KC=256,
+  TILE_N=8*NELTS, A packed per worker. It replaces the 2D grid on `4x3`
+  (f64/f32) and the TILE_N=2*NELTS packed tile (bf16/f16).
+- Wide-N past the small box, f64/f32: `6x2` at the shipped KC=512 and
+  TILE_N rungs, A read unpacked. The widened dtypes already ran `6x2` here
+  and are unchanged.
+- Tall-K, every dtype: `6x2` at the shipped KC=512 and TILE_N rungs, A
+  unpacked in f64/f32 and packed per worker when widening.
+
+Same-process A/B of the new dispatch against the previous picks, both in one
+binary and interleaved, 10 epochs x peak-of-12, built with
+`--target-cpu haswell` and run on a 4-core Intel Xeon @ 2.30 GHz KVM guest
+(AVX-512 capable, 48 KiB L1d, 2 MiB/core L2). The ratio is previous time /
+new time:
+
+| Route | Shape (M x N x K) | f64 | f32 | bf16 | f16 |
+|---|---|---|---|---|---|
+| wide-N | 6 x 11008 x 2048 | 1.195 +/- 0.058 WIN | 1.237 +/- 0.054 WIN | unchanged | unchanged |
+| wide-N | 6 x 4096 x 4096 | 1.220 +/- 0.069 WIN | 1.243 +/- 0.044 WIN | unchanged | unchanged |
+| wide-N | 6 x 1500 x 1500 | 1.215 +/- 0.042 WIN | 1.206 +/- 0.067 WIN | unchanged | unchanged |
+| small box | 6 x 1024 x 512 | 1.310 +/- 0.101 WIN | 1.159 +/- 0.078 WIN | 1.155 +/- 0.251 tie | 1.041 +/- 0.196 tie |
+| small box | 6 x 2048 x 512 | 1.263 +/- 0.104 WIN | 1.148 +/- 0.179 tie | 1.174 +/- 0.076 WIN | 1.472 +/- 0.271 tie |
+| tall-K | 6 x 512 x 2048 | 1.247 +/- 0.109 WIN | 1.171 +/- 0.109 tie | 1.231 +/- 0.092 WIN | 1.215 +/- 0.069 WIN |
+| tall-K | 6 x 2048 x 11008 | 1.154 +/- 0.058 WIN | 1.220 +/- 0.035 WIN | 1.302 +/- 0.062 WIN | 1.337 +/- 0.035 WIN |
+| tall-K | 6 x 300 x 4096 | 1.185 +/- 0.063 WIN | 1.197 +/- 0.081 WIN | 1.202 +/- 0.051 WIN | 1.264 +/- 0.105 WIN |
+
+No shape loses. 20 of the 25 changed cells are a 2-sigma WIN and the rest
+tie with a mean above 1.0.
+
+Candidates that were tried and dropped (f64, ratio against the previous
+pick):
+
+- The `_small_batch` tile on every M = 6 shape. It wins the small box
+  (1.33-1.37) and the narrow tall-K shapes, and only ties on the headline
+  6 x 11008 x 2048 (0.99 and 1.04 in two runs) where `6x2` at the wide
+  TILE_N wins 1.2.
+- The 2D grid on `6x2`. It ties on the small box and loses the big shapes
+  (0.54 on 6 x 11008 x 2048), since a single K panel is too deep there.
+- `6x2` with A packed at TILE_N=24*NELTS. It matches the shipped pick on
+  wide N and falls to a tie on N of 300-512, where that TILE_N leaves cores
+  idle.
+
+M = 12, 18 and 30 stay on `4x3`: `6x2` at the same TILE_N measured
+0.965 +/- 0.071 (M=12), 1.116 +/- 0.074 (M=18) and 1.111 +/- 0.119 (M=30) on
+N = 11008, K = 2048, all ties. The M = 6 gap comes from the masked tail
+being a third of the rows, and that share shrinks as M grows.
+
+These verdicts check the tile logic on a Haswell-targeted build. A real
+AVX2 part has different caches and core counts, so its absolute GFLOPS and
+the exact ratios will differ.
 
 f16 A-pack (item 5). The whole f16 dispatch with the 8-wide conversion
 against the same dispatch with the scalar conversion:

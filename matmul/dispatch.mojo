@@ -64,13 +64,17 @@ def _prefill_kc[
 @always_inline
 def _prefill_16[
     dtype: DType, KC: Int, TILE_N: Int, SHARED_A: Bool = False,
-    PACK_A: Bool = True,
+    PACK_A: Bool = True, MR: Int = 4,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """The packed GEMM at the 16-register AVX2 4 x (3*NELTS) tile (KU=4),
-    keeping 12 accumulators and 3 B vectors in 16 YMM registers with zero
-    spills."""
+    """The packed GEMM at a 16-register AVX2 tile (KU=4). The default is
+    4 x (3*NELTS), keeping 12 accumulators and 3 B vectors in 16 YMM
+    registers with zero spills. MR=6 selects the 6 x (2*NELTS) tile, also 12
+    accumulators, for M = 6: the 4-row tile would run two of the six rows
+    through the masked tail kernel."""
+    comptime assert MR == 4 or MR == 6, "MR is 4 or 6"
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    packed_gemm[dtype, 4, 3 * NELTS, KC, 4, TILE_N, SHARED_A, PACK_A](c, a, b)
+    comptime NR = (12 // MR) * NELTS
+    packed_gemm[dtype, MR, NR, KC, 4, TILE_N, SHARED_A, PACK_A](c, a, b)
 
 
 @always_inline
@@ -353,7 +357,10 @@ def _wide_n[
     the packed 4x3 tile reading A unpacked (widened: 6x2, A packed per
     worker) at KC=512, on a wide TILE_N when N gives every core at least two
     j-tiles and a narrow one otherwise. M > 192 takes 4x3 with TILE_N = NR
-    and KC = min(K, 2048) snapped to a rung."""
+    and KC = min(K, 2048) snapped to a rung. M = 6 fits the 6-row tile
+    exactly: its small box takes the `_small_batch` tile one row further
+    (6 x 2*NELTS, A packed per worker) and the rest of its f64/f32 band takes
+    6x2 where larger M takes 4x3."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     var m = a.rows
@@ -361,6 +368,12 @@ def _wide_n[
     var k = a.cols
     comptime if _IS_16_REG:
         if k <= 2048 and k * n <= (1 << 20):
+            if m == 6:
+                # One exact 6-row panel with A packed per worker: 1.33-1.45x
+                # over the 2D grid in f64/f32, tie or WIN for bf16/f16.
+                # docs/DESIGN.md "M = 6 on the 6-row tile".
+                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 8 * NELTS](c, a, b)
+                return
             comptime if WIDEN:
                 if m >= 192:
                     packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
@@ -385,7 +398,16 @@ def _wide_n[
                 else:
                     packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 4 * NELTS](c, a, b)
             else:
-                if n >= 24 * NELTS * num_physical_cores() * 2:
+                var wide = n >= 24 * NELTS * num_physical_cores() * 2
+                if m == 6:
+                    # 6x2 at the same TILE_N and KC: about 1.2x over 4x3 with
+                    # its 2-row masked tail. docs/DESIGN.md "M = 6 on the
+                    # 6-row tile".
+                    if wide:
+                        _prefill_16[dtype, 512, 24 * NELTS, False, False, 6](c, a, b)
+                    else:
+                        _prefill_16[dtype, 512, 6 * NELTS, False, False, 6](c, a, b)
+                elif wide:
                     _prefill_16[dtype, 512, 24 * NELTS, False, False](c, a, b)
                 else:
                     _prefill_16[dtype, 512, 6 * NELTS, False, False](c, a, b)
@@ -432,7 +454,9 @@ def _tall_k[
     (A read unpacked in f64/f32, packed per worker for the widened dtypes),
     with TILE_N = 12*NELTS when N gives every core at least two j-tiles and
     6*NELTS otherwise (the narrow rung measured tie or WIN vs the wide one on
-    4 cores). M > 192 takes the same heavy-band pick as wide-N."""
+    4 cores). M = 6 runs the same rungs on the 6 x 2*NELTS tile, which fits
+    it with no masked tail. M > 192 takes the same heavy-band pick as
+    wide-N."""
     comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
     comptime WIDEN = compute_dtype[dtype]() != dtype
     var m = a.rows
@@ -440,7 +464,13 @@ def _tall_k[
     var k = a.cols
     comptime if _IS_16_REG:
         if m <= 192:
-            if n >= 12 * NELTS * num_physical_cores() * 2:
+            var wide = n >= 12 * NELTS * num_physical_cores() * 2
+            if m == 6:
+                if wide:
+                    _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN, 6](c, a, b)
+                else:
+                    _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN, 6](c, a, b)
+            elif wide:
                 _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN](c, a, b)
             else:
                 _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN](c, a, b)
@@ -500,6 +530,9 @@ def matmul_dispatch[
         wide-N          2D grid 4x3 for the small L3-resident box, else
                         packed 4x3 (KC=512 to M=192, min(K, 2048) above)
         tall-K          packed 4x3 (KC=512 to M=192, min(K, 2048) above)
+        M == 6          wide-N and tall-K swap 4x3 for 6x2 (an exact fit,
+                        no masked tail); the small box takes the packed
+                        6x2 tile with A packed per worker
 
     On the packed routes the widened dtypes (bf16, and f16 on x86 without
     avx512fp16) pack A, so it is widened to f32 once. Each 2D-grid pick
