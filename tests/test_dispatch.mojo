@@ -112,6 +112,15 @@ def main() raises:
     # 16-register cascade's narrow TILE_N rung (reached from 3 cores in f64).
     check(96, 300, 2048)
     check(97, 301, 2050)          # same, with M/N tails and a K-panel tail
+    # M = 6 on the 16-register cascade: the 6-row tile on the wide-N small
+    # box, the wide-N and tall-K small-M rungs (wide and narrow TILE_N), with
+    # N tails and K-panel tails.
+    check(6, 1024, 512)           # wide-N small box
+    check(6, 1027, 300)           # same, N tail + K-panel tail
+    check(6, 4096, 2048)          # wide-N, wide TILE_N rung
+    check(6, 1101, 1100)          # wide-N, N tail + K-panel tail
+    check(6, 512, 2048)           # tall-K
+    check(6, 301, 2050)           # tall-K, narrow TILE_N, N and K tails
     # Tiny total work (wMNK < 2^19) -> the serial _serial_gemm fast path.
     # Cover its edges: 1xK/Mx1/1x1 degenerate dims, N below NR (=16) so only
     # the N-remainder tail runs, N straddling NR, and fully odd dims that hit

@@ -65,6 +65,12 @@ def main() raises:
     check[DType.float32](7, 2048, 512, 1e-4)      # same, M tail on the 4x3 tile
     check[DType.float32](96, 1500, 1500, 1e-4)    # wide-N small M, narrow TILE_N
     check[DType.float32](96, 300, 2048, 1e-4)     # tall-K small M, narrow TILE_N
+    # M = 6 on the 16-register cascade (the 6-row tile, no masked tail).
+    check[DType.float32](6, 2048, 512, 1e-4)      # wide-N small box
+    check[DType.float32](6, 4099, 1100, 1e-4)     # wide-N, N and K-panel tails
+    check[DType.float32](6, 301, 2050, 1e-4)      # tall-K, N and K-panel tails
+    check[DType.bfloat16](6, 2048, 512, 0.02)     # wide-N small box, widened
+    check[DType.bfloat16](6, 301, 2050, 0.02)     # tall-K, widened packed A
     # bf16 stores in bf16 and computes in f32 (docs/SOL.md idea 2): the packed
     # panels widen at pack time, the no-pack/GEMV paths widen on load, and C
     # rounds to bf16 once per tile store. The remaining error vs the f64
@@ -163,4 +169,6 @@ def main() raises:
     check[DType.float16](97, 301, 2050, 0.01)   # tall-K small M, narrow TILE_N + tails
     check[DType.float16](64, 1024, 512, 0.01)   # wide-N small box, per-worker A
     check[DType.float16](200, 1024, 512, 0.01)  # wide-N small box, shared A
+    check[DType.float16](6, 2048, 512, 0.01)    # M = 6 wide-N small box
+    check[DType.float16](6, 301, 2050, 0.01)    # M = 6 tall-K, N and K tails
     print("all passed")
