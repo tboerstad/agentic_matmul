@@ -1197,7 +1197,7 @@ new time:
 | tall-K | 6 x 2048 x 11008 | 1.154 +/- 0.058 WIN | 1.220 +/- 0.035 WIN | 1.302 +/- 0.062 WIN | 1.337 +/- 0.035 WIN |
 | tall-K | 6 x 300 x 4096 | 1.185 +/- 0.063 WIN | 1.197 +/- 0.081 WIN | 1.202 +/- 0.051 WIN | 1.264 +/- 0.105 WIN |
 
-No shape loses. 20 of the 25 changed cells are a 2-sigma WIN and the rest
+No shape loses. 21 of the 26 changed cells are a 2-sigma WIN and the rest
 tie with a mean above 1.0.
 
 Candidates that were tried and dropped (f64, ratio against the previous
