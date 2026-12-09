@@ -344,9 +344,13 @@ def _wide_n[
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Wide-N (N >= K, up-proj-like): the N-balanced 6x32 tile (TILE_N=8*NELTS).
     The older 8x24 tile only for very wide N with tiny M. Small M packs A per
-    worker; past the M~192 crossover SHARED_A with a cache-aware KC
-    (L2-resident packed-B tile) on the finer TILE_N=4*NELTS, the same
-    heavy-band tile the tall-K branch uses: 2x more j-tiles for a tighter
+    worker; past the M~192 crossover pack-B-only (SHARED_A for the widened
+    dtypes) with a cache-aware KC (L2-resident packed-B tile) on the finer
+    TILE_N=4*NELTS, the same heavy-band tile the tall-K branch uses. Once A
+    outgrows the L2 and streams from L3, the micro-kernel ran 5-9% slower per
+    core on a packed A panel than on A read from source (2.30 GHz Xeon; a
+    wash on Machine A). docs/DESIGN.md "Wide-N heavy band, second pass".
+    The finer tile gives 2x more j-tiles for a tighter
     worker makespan (f32's doubled NR left N=11008 at 86 wide tiles, 21.5 per
     core, a ~2-3% straggler tax the f64 sweeps never saw) and a packed-B tile
     at half the L2 instead of all of it. docs/DESIGN.md "Wide-N heavy
@@ -428,9 +432,12 @@ def _wide_n[
         elif m <= 192:
             _prefill[dtype, 256, 8 * NELTS](c, a, b)
         else:
-            # m > 192: SHARED_A + a single C-stored-once k-panel (KC = min(K, cap)
-            # at the detected L2, see _l2_resident_kc) on the finer heavy-band tile.
-            _prefill_kc[dtype, 4 * NELTS, True](
+            # m > 192: a single C-stored-once k-panel (KC = min(K, cap) at the
+            # detected L2, see _l2_resident_kc) on the finer heavy-band tile.
+            # f64 and f32 pack only B and read A from source, like the square-ish
+            # and tall-K heavy bands. The widened dtypes keep the shared A pack,
+            # so A is widened to f32 once.
+            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN](
                 c, a, b, _l2_resident_kc[dtype](4 * NELTS, k)
             )
 

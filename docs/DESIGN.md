@@ -20,8 +20,11 @@ wash; the default keeps it). On a big SQUARE, A is as large as B/C and the 4×
 re-pack is a real cost (sq2048: ~134 MB of redundant pack traffic/call).
 `SHARED_A` packs A once up front (parallelized over i-panels) into a single
 buffer keyed `[i-panel][k][MR]`; it halves the packed-A footprint and removes
-the redundant packing. Enabled from the square-ish branch (and large-M
-wide/tall), so every byte-for-byte headline path is preserved.
+the redundant packing. The large-M bands have since moved to pack-B-only (A
+read from source); `SHARED_A` remains on the wide-N band for the widened
+dtypes (bf16, and f16 without avx512fp16), where the pack also widens A to
+f32 once, and on some 16-register routes. See "Wide-N heavy band, second
+pass".
 
 ## `KU=2` (not 4) on the 6×32 tile
 
@@ -131,7 +134,7 @@ C-stored-once panel, the same the wide rungs use.
 
 ## `_l2_resident_kc`: a single C-stored-once panel (KC = min(K, 2048))
 
-The large-M **wide-N / tall-K** band (the `_wide_n` / `_tall_k` `m > 192` SHARED_A
+The large-M **wide-N / tall-K** band (the `_wide_n` / `_tall_k` `m > 192`
 branches) takes its KC from `_l2_resident_kc`. This used to size the packed-B tile
 (TILE_N x KC) at *half* the per-core L2 (the BLIS rule) — KC=1024 on a 1 MB/core
 L2, KC=2048 on a 2 MB/core L2 — and the `_wide_n` `m <= 288` rung was a hardcoded
@@ -306,8 +309,41 @@ the half-L2 rule below.
 In full `bench/focus.mojo` (10 epochs, 2σ) `dn-m512` goes **0.956 ± 0.011 LOSE →
 1.002 ± 0.006 tie** (dead parity with linalg), and no other f64 shape moves
 outside its band. The wide-N band measured a wash under the same treatment
-(up-m512 0.998×, oddN 0.996×) and keeps SHARED_A. Bit-identical
+on Machine A (up-m512 0.998×, oddN 0.996×) and kept SHARED_A until a later
+box showed a real gap (next section). Bit-identical
 (`test_dispatch` max_err 0.0, including tall-K M=257 N=575 K=1100).
+
+## Wide-N heavy band, second pass: pack-B-only
+
+On a 2.30 GHz 4-core AVX-512 Xeon (2 MB/core L2, 504 MB reported L3, KVM)
+the f64 wide-N `m > 192` band was the only consistent f64 deficit vs linalg
+(M512-g, up-m256, up-m512, oddN at 0.88-0.96 across three 10-epoch runs),
+while f32 sat at parity. `cpu_cache` reads this box correctly (L2 2 MB, so
+KC=2048 and TILE_N=32 as on Machine B). What the measurements showed:
+
+- KC and TILE_N leave the gap in place. Pack-B-only KC=4096 on M512-g (a single
+  1 MB panel) ran 0.969x ± 0.009 vs KC=2048; TILE_N=64 tied TILE_N=32.
+- The B pack is 7-13% of a call (single thread: 21 of 288 ms at up-m512, 20
+  of 155 ms at up-m256) at the same rate for any TILE_N, and the `SHARED_A`
+  pre-pack itself is under 1 ms. Neither explains the gap.
+- The micro-kernel is slower on packed A. Compute-only on one core (B
+  already packed, paired over 40 reps) took 1.09-1.12x as long on a packed A
+  panel as on A read from source at M=512, K=2048 (A is 8 MB and streams
+  from L3), and 0.97x at M=48 (A fits L2). The inner loops are the same
+  instruction mix (24 FMAs, 4 B loads and 6 broadcasts per K-step), so the
+  difference is on the memory side: one contiguous A stream vs MR row
+  streams.
+
+So the f64/f32 rung now reads A from source (`SHARED_A=False, PACK_A=False`),
+the treatment the square-ish and tall-K heavy bands already use; KC and
+TILE_N are unchanged. The widened dtypes keep `SHARED_A`. Paired interleaved
+A/B on that box (20 epochs × peak-of-8, new/old per epoch, ± standard
+error): f64 M512-g 1.076 ± 0.017, up-m256 1.066 ± 0.013, up-m512 1.082 ±
+0.015, oddN 1.078 ± 0.015, which took all four to 1.01-1.04 vs linalg. A
+second run, with the box's memory side contended (every shape about 20%
+slower), gave 1.042, 1.026, 1.000 and 1.035. f32 (14 epochs) 1.01-1.04, no
+loss. Machine A measured this change as a wash (previous section); Machine B
+has not re-measured it. Bit-identical (`test_dispatch` max_err 0.0).
 
 ## Half-L2 packed-B tile (the f32 KC=4096 cliff)
 

@@ -197,8 +197,8 @@ it (see the comment in `matmul_dispatch` for the authoritative table):
   KC are selected per regime — narrow NR=16 for `N ≤ 192` (so a small N still
   splits into ≥ num_workers j-tiles), 8×24 only for very-wide-N small-M (Qwen
   up-proj small batch), 6×32 elsewhere; KC scaled up where the L2 allows it.
-  For `M ≥ 192` this branch also packs A **once** (`SHARED_A`, see Dead ends)
-  instead of once per N-worker — a +3–10% win across the whole large-M band.
+  For `M ≥ 192` the heavy bands pack only B and read A from source (the
+  wide-N band keeps `SHARED_A` for the widened dtypes); see docs/DESIGN.md.
 
 Tunable parameters (tile MR×NR, KC, KU) are hardware-specific — see notes below.
 
