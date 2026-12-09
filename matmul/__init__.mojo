@@ -8,6 +8,7 @@ operates on. Everything else is internal layering:
   * `gemv.mojo`         the M = 1 decode GEMV
   * `nopack.mojo`       serial and M-parallel kernels that skip packing
   * `amx.mojo`          the Intel AMX bf16 tile kernel
+  * `fork_join.mojo`    the low-overhead launcher for the small no-pack/2D-grid GEMMs
   * `dispatch.mojo`     shape gates, cache heuristics, per-regime tile picks
   * `matrix.mojo` / `tile.mojo`  the data types the kernels speak in
   * `cpu_cache.mojo`    cpuid cache-size detection (memoized)

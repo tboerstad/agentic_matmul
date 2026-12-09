@@ -4,10 +4,11 @@ Both read A and B straight from source. For a tiny or cache-resident shape
 the data already fits L1/L2, so explicit packing buys nothing and the packed
 kernel's packing + thread-launch overhead would dominate. Both are the same
 per-block routine, `_nopack_rows`; only the driver differs (a plain loop vs
-`parallelize`), so they are bit-identical to each other and to the packed
+`fork_join`), so they are bit-identical to each other and to the packed
 paths.
 """
 
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import (
     RegisterTile,
@@ -16,7 +17,7 @@ from matmul.microkernel import (
     load_b_row,
 )
 from matmul.tile import Tile
-from std.algorithm.functional import parallelize, vectorize
+from std.algorithm.functional import vectorize
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
 
@@ -130,18 +131,24 @@ def nopack_gemm[
         problem is cache-resident.
 
     Every core owns a band of C's rows and sweeps the full N, reading A/B
-    straight from source."""
+    straight from source. The workers start through `fork_join`, whose
+    launch is about 5 us cheaper than `parallelize` (see fork_join.mojo):
+    sq128 went from 21 to 15 us in f64."""
     comptime CDT = compute_dtype[dtype]()
     comptime NELTS = simd_width_of[CDT]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
     var m = a_view.rows
+    var num_workers = num_physical_cores()
+    var num_blocks = ceildiv(m, MR)
+    var per = ceildiv(num_blocks, num_workers)
 
-    def worker(blk: Int) {read c_view, read a_view, read b_view, read m}:
-        var i = blk * MR
-        _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
-            c_view, a_view, b_view, i, min(MR, m - i)
-        )
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read num_blocks, read per}:
+        for blk in range(worker_id * per, min(num_blocks, (worker_id + 1) * per)):
+            var i = blk * MR
+            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                c_view, a_view, b_view, i, min(MR, m - i)
+            )
 
-    parallelize(worker, ceildiv(m, MR), num_physical_cores())
+    fork_join(worker, num_workers)

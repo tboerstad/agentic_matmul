@@ -8,6 +8,7 @@ splits the cores unevenly: it packs only B and distributes a 2D
 `dispatch.mojo` decides which shapes run which driver.
 """
 
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import (
     compute_dtype,
@@ -341,5 +342,5 @@ def pack_b_only_2d[
                     rows, cols, True,
                 )
 
-    parallelize(worker, num_workers, num_workers)
+    fork_join(worker, num_workers)
     scratch.release()
