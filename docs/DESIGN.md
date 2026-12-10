@@ -1035,7 +1035,7 @@ with identical work. Timestamps inside the kernel showed every worker
 starting within 1-2 us, but one worker per call often taking twice as long
 as the others on equal work: the call waits for its straggler. A worker
 that just woke from idle runs slowly, and oneDNN hides this with OpenMP's
-spinning workers. `fork_join_spin` (matmul/fork_join.mojo) keeps the AMX
+spinning workers. `fork_join_spin` (matmul/fork_join.mojo, since folded into `fork_join`) keeps the AMX
 helpers spinning for 0.5 ms after their last item, and the caller claims
 items too.
 
@@ -1081,6 +1081,45 @@ Kernel alone: 320x300x320 33 -> 25 us, sq300 45 -> 32 us. With aligned
 rows the N split stays ahead (sq320 19 vs 24 us). Alternating processes, 4
 rounds: sq300 1.30x, every other focus shape 0.96-1.09x.
 
+
+### Fifth pass: one spinning pool for every kernel
+
+The spinning launcher became `fork_join` itself, so the packed, no-pack,
+GEMV and AMX drivers all share one pool. A helper is compiled for one
+closure type, so each job carries a tag for its closure type (the address
+of a per-type pool, named by the linkage name of a per-type function), and
+a spinning helper that sees a live job of another type leaves at once: its
+runtime thread is awake and picks up the new caller's helpers. Calls that
+overlap (two user threads) take the plain TaskGroup path.
+
+Alternating separate processes, 4 rounds (bf16 10), against the AMX-only
+spin pool: f64 sq128 1.65x, sq300 1.50x, sq320 1.42x, sq256-sq384 and box512
+1.20-1.22x; f32 sq128 2.38x, sq300 1.39x, sq256-sq384 and box512 1.23-1.24x;
+f16 (AVX-512 FP16 on this host) sq128 1.87x, sq256 1.59x; decode 1.10-1.26x
+in bf16/f16; the large shapes 0.98-1.04x in every dtype. Same boot, f32
+against MKL and PyTorch: within 0.97-1.12x of the better of the two on every
+focus shape but decode (0.90x), and sq128 went from 0.58x to 1.12x.
+
+Merged with the third-pass review (stand-down): `release_spin_pools()` and
+the yield epoch now live in the shared pool, and helpers are capped at one
+per other core. `matmul_dispatch` no longer calls it, since all its routes
+go through `fork_join`, where a job of another closure type already sends
+spinners away and one of the same type reuses them; releasing there threw
+away that reuse. A helper now takes its epoch when it is spawned, not when
+it starts: a helper that started late used to miss the release and spin
+the full 0.5 ms (a 4 x 20 us `parallelize` right after a pool call: 553 us
+without release, 79 us with it).
+
+Found in that merge: under the JIT (`mojo file.mojo`) any script that
+ended within 0.5 ms of a threaded matmul segfaulted at exit,
+examples/demo.mojo included. When `main` returns, the driver unmaps the
+JIT code while the runtime threads still run it, and a spinning or
+not-yet-started helper then jumps into unmapped memory. So under the JIT
+`fork_join` always takes the plain path, which waits for its tasks; compiled
+binaries (`mojo build`) and shared libraries keep the pool. The launcher
+detects the JIT with `dladdr`, which finds no loaded object for JIT memory.
+Benchmark the pool with built binaries: `mojo file.mojo` measures the plain
+launcher.
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:

@@ -89,7 +89,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, fork_join_spin
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -368,7 +368,7 @@ def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     Rapids that doubled 320x300x320 (18 -> 33-38 us) and made sq300 1.5x
     slower than sq320. Splitting M gives each worker whole rows (a 32-row
     block spans N * 64 bytes, so block boundaries are line-aligned relative to
-C's base, exactly so when C itself is 64-byte aligned), at the price of
+    C's base, exactly so when C itself is 64-byte aligned), at the price of
     every worker packing all of B. So split M only when C rows are
     misaligned, each worker gets at least one A block, and B is small (packed
     per worker in at most a quarter of the L2): 320x300x320 33 -> 25 us,
@@ -826,11 +826,5 @@ def amx_bf16_gemm_geo[
 
         _amx_release()
 
-    # The spinning launcher keeps the workers warm between back-to-back
-    # calls (see fork_join_spin). Each dtype has its own pool because a pool
-    # serves exactly one worker closure type.
-    comptime if dtype == DType.bfloat16:
-        fork_join_spin[type_of(worker), "agentic_matmul_spin_amx_bf16"](worker, num_workers)
-    else:
-        fork_join_spin[type_of(worker), "agentic_matmul_spin_amx_f16"](worker, num_workers)
+    fork_join(worker, num_workers)
     scratch.release()

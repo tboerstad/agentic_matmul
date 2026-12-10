@@ -10,7 +10,6 @@ behind every pick live in README.md and docs/DESIGN.md.
 
 from matmul.amx import amx_bf16_gemm, amx_shape_ok_for, amx_usable
 from matmul.cpu_cache import l2_cache_size
-from matmul.fork_join import release_spin_pools
 from matmul.gemv import decode_gemv
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
@@ -567,11 +566,6 @@ def matmul_dispatch[
         if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
             return
-
-    # The parallel routes below need the runtime's worker threads; free any
-    # still spinning after an AMX call (matmul/fork_join.mojo).
-    if m * n * k >= (1 << 19):
-        release_spin_pools()
 
     if m * n * k < (1 << 19):
         serial_gemm[dtype, 6, 2](c, a, b)

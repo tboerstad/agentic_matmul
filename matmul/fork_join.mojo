@@ -1,49 +1,99 @@
-"""A fork-join launcher for the few-microsecond GEMMs.
+"""The fork-join launcher every multi-threaded GEMM driver uses.
 
-`std.algorithm.functional.parallelize` costs about 5-10 us per call on a
-4-core 2.30 GHz KVM Xeon: in an sq128 run interleaved with linalg, every
-worker (the calling thread included) started its first item about 5.5 us
-after the call. A 128-cube GEMM is 13 us of compute per core in f64 and 6 us
-in f32, so that launch was 40-55% of the call.
+`fork_join(func, n)` runs `func(i)` once for every i in [0, n) and returns
+when all of them have finished, the same contract as
+`parallelize(func, n, n)`. Several indices may run on one thread.
 
-`fork_join` spawns the other workers as runtime tasks and runs worker 0 on
-the calling thread straight away, so the caller starts computing at once and
-the spawned tasks start about 1 us later in a back-to-back loop. On that box
-the sq128 call went from 21 to 15 us in f64 and from 14 to 8.6 us in f32.
-`packed_gemm` launches through it too: there `parallelize` also returned 3-10
-us after the last worker finished, and the switch measured 4-10% on the
-0.1-1 ms boxes (f64 sq384, sq512, 512x128x512) with the multi-ms squares and
-wide/tall shapes unchanged.
+History. `parallelize` cost 5-10 us per call on a 4-core KVM Xeon, 40-55% of
+an sq128 GEMM, so the first `fork_join` spawned runtime tasks and ran index
+0 on the caller (sq128 f64 21 -> 15 us). Then the AMX kernel showed the next
+cost: between back-to-back calls the runtime's worker threads go idle, and on
+a KVM guest a worker that just went idle starts late or runs slowly, so the
+call waits on its slowest worker (sq512 bf16 ranged 77-533 us for identical
+work). oneDNN hides that with OpenMP's spinning workers (KMP_BLOCKTIME).
 
-It has the same contract as `parallelize(func, num_workers, num_workers)`:
-`func(i)` runs once for every i in [0, num_workers) and the call returns
-when all of them have finished.
+So the launcher is now a small spin-then-sleep pool shared by every kernel:
+
+  * Helpers are runtime tasks that, after their last item, spin for
+    _SPIN_NS (0.5 ms) waiting for the next call, then leave. A back-to-back
+    call finds them running.
+  * Work goes out by index through one atomic claim word. The caller claims
+    indices too, so a late helper never holds up a call: the caller and the
+    running helpers take its share, and the call never waits for a thread
+    that has not started.
+  * A helper is compiled for one closure type, so every job carries a tag
+    for its closure type. A spinning helper that sees a live job of another
+    type leaves at once, freeing its runtime thread (which is awake) for the
+    helpers the new caller spawns. Kernels that alternate closure types (the
+    pack pass and the GEMM of the shared-A packed path) therefore hand the
+    awake threads over instead of queueing behind spinners.
+  * One call runs through the pool at a time. A call made while another is
+    in flight (two user threads issuing GEMMs) takes the plain path: tasks
+    in a TaskGroup, index 0 on the caller. Calling fork_join from inside a
+    worker is not supported (it can deadlock once every runtime thread waits
+    on a nested group); no kernel does.
+  * At most one helper per other core, so the spinners never outnumber the
+    cores.
+
+The cost is up to 0.5 ms of spinning on the helper cores after each call.
+While they spin, helpers hold runtime worker threads, so parallel work
+launched outside this launcher in that window (`parallelize`, or another
+library's tasks) would queue behind them: a 4 x 20 us `fork_join` straight
+after a spinning pool took 83 us against 28 us with the helpers gone.
+`release_spin_pools()` asks every idle helper to leave at once; code that
+starts its own parallel work right after a matmul should call it first.
+Calls through `fork_join` need no such step: a job of another closure type
+already sends the spinners away, and one of the same type reuses them.
+
+Under the JIT (`mojo file.mojo`, `mojo run`) every call takes the plain
+path, which waits for all its tasks. When the program's `main` returns, the
+driver unmaps the JIT-compiled code while the runtime's threads are still
+running, so a helper still spinning in it, or spawned but not yet started,
+crashes the process (a segfault at exit for any script that ends within
+0.5 ms of a matmul, examples/demo.mojo among them). Code compiled with
+`mojo build`, or loaded from a shared library, lives in a mapped file that
+stays until the process ends, so it uses the pool. The launcher tells the
+two apart with `dladdr`, which finds no loaded object for JIT memory.
 """
 
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
 from std.memory.unsafe_pointer import alloc
+from std.reflection import get_linkage_name
 from std.runtime.asyncrt import TaskGroup
 from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import llvm_intrinsic
 from std.time import perf_counter_ns
 
 
+comptime _SPIN_NS = 500_000
+comptime _IDX_BITS = 20
+comptime _IDX_MASK = (1 << _IDX_BITS) - 1
+# The yield epoch's cell of `_Shared`, on its own cache line, away from the
+# claim word that every call hammers.
+comptime _EPOCH = 8
+# The live call's closure address, next to the claim word.
+comptime _ARG = 4
+
+
+# --- The plain launcher (the fallback for overlapping calls) ----------------
+
+
 async def _run_task[FuncType: def(Int) -> None](
     func: UnsafePointer[FuncType, ImmutAnyOrigin], i: Int
 ):
     """One spawned worker. It reaches the closure through a pointer into the
-    caller's frame, which stays alive until `fork_join` has waited on every
+    caller's frame, which stays alive until the caller has waited on every
     task."""
     func[](i)
 
 
-def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
-    """Run `func(i)` for every i in [0, num_workers): workers 1 and up as
-    runtime tasks, worker 0 on the calling thread, then wait for all of them."""
-    if num_workers <= 1:
-        func(0)
-        return
+def _fork_join_plain[FuncType: def(Int) -> None](
+    func: FuncType, num_workers: Int
+):
+    """Workers 1 and up as runtime tasks, worker 0 on the calling thread,
+    then wait for all of them."""
+    # Free the runtime threads idle helpers hold, for the tasks below.
     release_spin_pools()
     var func_ptr = UnsafePointer(to=func).as_unsafe_any_origin().as_immutable()
     var tg = TaskGroup()
@@ -53,140 +103,92 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     tg.wait()
 
 
-# --- A spinning variant for the sub-millisecond tile GEMMs -----------------
-#
-# The AMX tile kernel finishes a 512-cube in about 70-100 us. Between two such
-# calls the runtime's worker threads go idle, and on a KVM guest a worker that
-# went idle can start the next call late or run it slowly, so the call waits
-# for the slowest worker: back to back, sq512 bf16 timed anywhere from 77 to
-# 533 us with byte-identical work. oneDNN avoids this with OpenMP's spinning
-# workers (KMP_BLOCKTIME, 200 ms by default).
-#
-# `fork_join_spin` keeps its helpers alive by spinning for _SPIN_NS (0.5 ms)
-# after their last piece of work, so a back-to-back call finds them running.
-# Work goes out by index through one atomic claim word, and the caller claims
-# indices too: if a helper is late, the caller and the helpers that are
-# running do its share, and the call never waits for a thread that has not
-# started. A helper that stays idle past _SPIN_NS leaves; the next call
-# spawns fresh ones.
-#
-# Contract, same as `fork_join`: func(i) runs exactly once for every i in
-# [0, num_workers), possibly several on one thread, and the call returns when
-# all have finished. A pool serves one closure type, named by `name`, and one
-# call at a time; a second thread that finds the pool busy falls back to
-# `fork_join`.
-#
-# Spinning helpers are runtime tasks, so while they spin they hold the
-# runtime's worker threads: anything else launched in that window (a
-# `fork_join`, `parallelize`, the other dtype's pool) would queue behind them
-# for up to _SPIN_NS (measured: a 4 x 20 us fork_join took ~535 us straight
-# after a spin call vs ~235 us without). To avoid that, a global "yield
-# epoch" counts requests to stand down. `release_spin_pools()` bumps it
-# whenever a helper is live; `fork_join` and `matmul_dispatch`'s non-AMX
-# routes call it, and so does every `fork_join_spin` call (for the other
-# pools). Idle helpers whose pool did not make the latest bump leave at once.
-# The remaining cost is up to 0.5 ms of spinning on otherwise idle cores
-# after an AMX call; code outside this package that launches its own
-# parallel work right after an AMX matmul should call `release_spin_pools()`
-# first.
+# --- The shared pool --------------------------------------------------------
 
 
-comptime _SPIN_NS = 500_000
-comptime _IDX_BITS = 20
-
-
-struct _Epoch(Movable):
-    """The process-wide stand-down state. cells[0] is the yield epoch,
-    cells[1] the number of live helpers across all pools."""
+struct _Shared(Movable):
+    """State every caller and helper shares. cells[0] is the claim word (job
+    generation << 40 | item count << 20 | next item), cells[1] the finished
+    item count, cells[2] the call lock, cells[3] the closure-type tag of the
+    live job, and cells[_ARG] the address of the live call's closure, which
+    lives in the caller's frame (a helper reads it only while it holds a
+    claimed item of that call, so the frame is alive). On the next cache
+    line, cells[_EPOCH] is the yield epoch (bumped by `release_spin_pools`).
+    The cells are heap memory that is never freed, so a helper may use them
+    after the runtime has gone. `spin_ns` is how long an idle helper waits
+    for the next job; it is 0 under the JIT, where the pool is not used (see
+    the module docstring)."""
 
     var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-
-    def __init__(out self):
-        var c = alloc[Int64](2)
-        c[0] = 0
-        c[1] = 0
-        self.cells = c.bitcast[Atomic[DType.int64]]()
-
-
-def _make_epoch() -> _Epoch:
-    return _Epoch()
-
-
-comptime _EPOCH = _Global["agentic_matmul_spin_epoch", _make_epoch]
-
-
-def release_spin_pools():
-    """Ask every idle spinning helper (see `fork_join_spin`) to leave now, so
-    the runtime's worker threads are free for other parallel work. Cheap
-    when no helper is live: one global lookup and one load."""
-    try:
-        var ep = _EPOCH.get_or_create_ptr()[].cells
-        if ep[1].load() > 0:
-            _ = ep[0].fetch_add(1)
-    except:
-        pass
-
-
-struct _SpinState(Movable):
-    """One pool's shared state. cells[0] is the claim word (job generation
-    << 40 | item count << 20 | next item), cells[1] the finished item count,
-    cells[2] the live helper count, cells[3] the call lock, and cells[4] the
-    yield epoch this pool last set (its helpers leave once the global epoch
-    moves past it). `arg` points
-    at the current call's closure, which lives in the caller's frame and is
-    only read by a helper that holds a claimed item of that call."""
-
-    var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-    var argp: UnsafePointer[
-        UnsafePointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
-    ]
-    var tg: UnsafePointer[TaskGroup, MutUntrackedOrigin]
     var gen: Int64
-    var pooled: Bool
+    var spin_ns: UInt
 
     def __init__(out self):
-        var c = alloc[Int64](8, alignment=64)
-        for i in range(8):
+        self.spin_ns = UInt(_SPIN_NS) if _in_mapped_object() else 0
+        var c = alloc[Int64](16, alignment=64)
+        for i in range(16):
             c[i] = 0
         self.cells = c.bitcast[Atomic[DType.int64]]()
-        # The current call's closure address, in a heap cell that is never
-        # freed: helpers get this pointer (and `cells`) as task arguments
-        # and never read the _Global storage itself, which the runtime may
-        # tear down at exit while a spawned helper has not started yet.
-        # On its own cache line: the claim word next to it is spun on.
-        self.argp = alloc[UnsafePointer[UInt8, MutUntrackedOrigin]](
-            8, alignment=64
-        )
-        self.argp[] = alloc[UInt8](1)  # a placeholder until the first call
-        self.pooled = _in_mapped_object()
-        # TaskGroup cannot move, so it is built in place on the heap. It is
-        # only waited on once every helper has left, to reap them.
-        var t = alloc[TaskGroup](1)
-        __get_address_as_uninit_lvalue(t._mlir_value) = TaskGroup()
-        self.tg = t
         self.gen = 0
 
 
 def _in_mapped_object() -> Bool:
     """Whether this module's static data lies in a loaded executable or
-    shared library (compiled code) rather than in JIT memory. Under the JIT
-    (`mojo file.mojo`) the driver unmaps the compiled code when `main`
-    returns while runtime threads may still run it, so a helper spinning
-    there, or spawned and not yet started, would crash the process at exit;
-    there the pool is not used. `dladdr` finds no loaded object for JIT
-    memory."""
-    comptime probe = "agentic_matmul_fork_join_probe"
+    shared library (compiled code) rather than in JIT memory."""
+    var probe = "agentic_matmul_fork_join_probe"
     var info = alloc[Int](4)  # Dl_info: four pointer-sized fields
     var found = external_call["dladdr", Int32](probe.unsafe_ptr(), info)
     info.free()
     return found != 0
 
 
-def _make_state() -> _SpinState:
-    return _SpinState()
+def _make_shared() -> _Shared:
+    return _Shared()
 
 
-comptime _POOLS[name: StringLiteral] = _Global[name, _make_state]
+comptime _SHARED = _Global["agentic_matmul_fork_join_pool", _make_shared]
+
+
+def release_spin_pools():
+    """Ask every idle spinning helper to leave now, so the runtime's worker
+    threads are free for parallel work launched outside `fork_join`. Costs
+    one global lookup and one atomic add."""
+    try:
+        _ = _SHARED.get_or_create_ptr()[].cells[_EPOCH].fetch_add(1)
+    except:
+        pass
+
+
+struct _TypePool(Movable):
+    """Per closure type: the count of its live helpers and the TaskGroup they
+    were spawned in (built in place, since a TaskGroup cannot move; it is only
+    waited on once every helper has left, to reap them)."""
+
+    var live: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
+    var tg: UnsafePointer[TaskGroup, MutUntrackedOrigin]
+
+    def __init__(out self):
+        var c = alloc[Int64](1)
+        c[0] = 0
+        self.live = c.bitcast[Atomic[DType.int64]]()
+        var t = alloc[TaskGroup](1)
+        __get_address_as_uninit_lvalue(t._mlir_value) = TaskGroup()
+        self.tg = t
+
+
+def _make_type_pool() -> _TypePool:
+    return _TypePool()
+
+
+def _type_tag_fn[FuncType: def(Int) -> None]():
+    """Never called: its linkage name is unique per closure type, and names
+    the type's pool."""
+    pass
+
+
+comptime _TYPE_POOL[FuncType: def(Int) -> None] = _Global[
+    get_linkage_name[_type_tag_fn[FuncType]](), _make_type_pool
+]
 
 
 @always_inline
@@ -204,8 +206,8 @@ def _try_claim(
     while True:
         var c = cells[0].load()
         var g = c >> 40
-        var n = Int((c >> _IDX_BITS) & ((1 << _IDX_BITS) - 1))
-        var i = Int(c & ((1 << _IDX_BITS) - 1))
+        var n = Int((c >> _IDX_BITS) & _IDX_MASK)
+        var i = Int(c & _IDX_MASK)
         if (gen >= 0 and g != gen) or i >= n:
             return -1
         var expected = c
@@ -213,99 +215,133 @@ def _try_claim(
             return i
 
 
-async def _helper[
-    FuncType: def(Int) -> None
-](
+async def _helper[FuncType: def(Int) -> None](
     cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
-    argp: UnsafePointer[
-        UnsafePointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
-    ],
-    ep: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    live: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    tag: Int64,
+    spawn_epoch: Int64,
+    spin_ns: UInt,
 ):
-    # Only heap cells that are never freed: see _SpinState.argp.
+    """One spinning helper. It touches only heap memory passed in (never a
+    `_Global`): a helper can start after `main` has returned and the
+    runtime has freed its globals."""
     var idle_start = perf_counter_ns()
+    # The yield epoch at spawn (a helper can start after a release it must
+    # still obey). It is never refreshed: any later bump sends the helper
+    # away at its next idle moment, including one issued while it worked.
+    var epoch = spawn_epoch
+    var polls = 0
     while True:
-        var i = _try_claim(cells, -1)
-        if i >= 0:
-            argp[].bitcast[FuncType]()[](i)
-            _ = cells[1].fetch_add(1)
-            idle_start = perf_counter_ns()
+        var c = cells[0].load()
+        var open = Int(c & _IDX_MASK) < Int((c >> _IDX_BITS) & _IDX_MASK)
+        if open:
+            # Loads are ordered: the tag read here is at least as new as `c`,
+            # and the caller writes the tag before it publishes the job.
+            if cells[3].load() != tag:
+                break  # another closure type's job: hand the thread over
+            var expected = c
+            if cells[0].compare_exchange(expected, c + 1):
+                var arg = Int(cells[_ARG].load())
+                UnsafePointer[FuncType, MutUntrackedOrigin](
+                    unsafe_from_address=arg
+                )[](Int(c & _IDX_MASK))
+                _ = cells[1].fetch_add(1)
+                idle_start = perf_counter_ns()
+                polls = 0
             continue
-        if (
-            perf_counter_ns() - idle_start > _SPIN_NS
-            or ep[0].load() > cells[4].load()
-        ):
-            # Leaving is always safe: the caller claims every item that no
-            # helper takes.
-            _ = cells[2].fetch_sub(1)
-            _ = ep[1].fetch_sub(1)
-            return
+        if cells[_EPOCH].load() != epoch:
+            break
+        polls += 1
+        if polls & 63 == 0 and perf_counter_ns() - idle_start > spin_ns:
+            break
         _pause()
+    # Leaving is always safe: the caller claims every item no helper takes.
+    _ = live[].fetch_sub(1)
 
 
-def fork_join_spin[
-    FuncType: def(Int) -> None, name: StringLiteral
-](func: FuncType, num_workers: Int):
-    """Run `func(i)` for every i in [0, num_workers) on the pool `name` and
-    wait for all of them. See the section comment above."""
+@always_inline
+def _spawn_helpers[FuncType: def(Int) -> None](
+    tp: UnsafePointer[_TypePool, MutUntrackedOrigin],
+    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    tag: Int64,
+    spin_ns: UInt,
+    max_helpers: Int,
+):
+    """Spawn helpers of this closure type until `max_helpers` are live."""
+    var live = Int(tp[].live[].load())
+    while live < max_helpers:
+        _ = tp[].live[].fetch_add(1)
+        tp[].tg[].create_task(
+            _helper[FuncType](
+                cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns
+            )
+        )
+        live += 1
+
+
+def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
+    """Run `func(i)` for every i in [0, num_workers) and wait for all of
+    them. See the module docstring."""
     if num_workers <= 1:
         func(0)
         return
-    if num_workers >= (1 << _IDX_BITS):
-        fork_join(func, num_workers)
+    if num_workers > _IDX_MASK:
+        _fork_join_plain(func, num_workers)
         return
-    var st: UnsafePointer[_SpinState, MutUntrackedOrigin]
-    var ep: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
+    var sh: UnsafePointer[_Shared, MutUntrackedOrigin]
+    var tp: UnsafePointer[_TypePool, MutUntrackedOrigin]
     try:
-        st = _POOLS[name].get_or_create_ptr()
-        ep = _EPOCH.get_or_create_ptr()[].cells
+        sh = _SHARED.get_or_create_ptr()
+        tp = _TYPE_POOL[FuncType].get_or_create_ptr()
     except:
-        fork_join(func, num_workers)
+        _fork_join_plain(func, num_workers)
         return
-    if not st[].pooled:
-        fork_join(func, num_workers)
+    var spin_ns = sh[].spin_ns
+    if spin_ns == 0:
+        _fork_join_plain(func, num_workers)
         return
-    var cells = st[].cells
+    var cells = sh[].cells
     var free = Int64(0)
-    if not cells[3].compare_exchange(free, 1):
-        fork_join(func, num_workers)
+    if not cells[2].compare_exchange(free, 1):
+        _fork_join_plain(func, num_workers)
         return
-    # Stand down the other pools' idle helpers but not this pool's: raise
-    # this pool's mark above the epoch before bumping it.
-    cells[4].store(ep[0].load() + 1)
-    cells[4].store(ep[0].fetch_add(1) + 1)
-    st[].gen += 1
-    var gen = st[].gen & ((1 << 23) - 1)
-    st[].argp[] = UnsafePointer[UInt8, MutUntrackedOrigin](
-        unsafe_from_address=Int(UnsafePointer(to=func))
-    )
+    var tag = Int64(Int(tp))
+    # Reap this type's finished helpers before the job starts, so the wait
+    # does not hold up a published job.
+    if tp[].live[].load() == 0:
+        tp[].tg[].wait()
+        # A TaskGroup keeps a record of every finished task until it is
+        # destroyed (~250 B per respawning call), so start a fresh one.
+        tp[].tg.destroy_pointee()
+        __get_address_as_uninit_lvalue(tp[].tg._mlir_value) = TaskGroup()
+    sh[].gen += 1
+    var gen = sh[].gen & ((1 << 23) - 1)
+    cells[_ARG].store(Int64(Int(UnsafePointer(to=func))))
     cells[1].store(0)
-    # Publishing the claim word starts the job; `arg` is written before it.
+    cells[3].store(tag)
+    # Publishing the claim word starts the job; the closure and the tag come
+    # first.
     cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
-    var live = Int(cells[2].load())
-    if live == 0:
-        # Every helper has left: reap them, then start a fresh group. A
-        # TaskGroup keeps its finished tasks' records until destroyed, so a
-        # long-lived one grew ~250 B per respawning call.
-        st[].tg[].wait()
-        st[].tg.destroy_pointee()
-        __get_address_as_uninit_lvalue(st[].tg._mlir_value) = TaskGroup()
     # Never more spinning helpers than the other cores.
     var max_helpers = min(num_workers, num_physical_cores()) - 1
-    while live < max_helpers:
-        _ = cells[2].fetch_add(1)
-        _ = ep[1].fetch_add(1)
-        st[].tg[].create_task(
-            _helper[FuncType](cells, st[].argp, ep)
-        )
-        live += 1
+    _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     var mine = 0
+    var topped_up = False
     while True:
         var i = _try_claim(cells, gen)
         if i < 0:
             break
         func(i)
         mine += 1
+        if not topped_up:
+            # A helper that timed out just as the job was published was
+            # counted live above but will not run it; replace it, or the
+            # caller may run every item alone. Done even when no items
+            # remain: the replacement then spins for the next call, which
+            # measured 4-16% faster on bf16 sq128-sq320 than topping up only
+            # while items remain.
+            topped_up = True
+            _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     while Int(cells[1].load()) + mine < num_workers:
         _pause()
-    cells[3].store(0)
+    cells[2].store(0)

@@ -441,4 +441,6 @@ bash sol/run.sh                          # measure this machine's SOL (FMA peak 
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
+mojo build -I . -o /tmp/tfj tests/test_fork_join.mojo && /tmp/tfj  # the spin pool (compiled code only)
+bash tests/test_fork_join_exit.sh        # no crash when main returns right after a threaded call
 ```
