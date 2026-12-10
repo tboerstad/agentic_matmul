@@ -226,8 +226,9 @@ async def _helper[FuncType: def(Int) -> None](
     `_Global`): a helper can start after `main` has returned and the
     runtime has freed its globals."""
     var idle_start = perf_counter_ns()
-    # The yield epoch this helper has seen, from its spawn (a helper can start
-    # after a release it must still obey); a later bump sends it away.
+    # The yield epoch at spawn (a helper can start after a release it must
+    # still obey). It is never refreshed: any later bump sends the helper
+    # away at its next idle moment, including one issued while it worked.
     var epoch = spawn_epoch
     var polls = 0
     while True:
@@ -240,10 +241,6 @@ async def _helper[FuncType: def(Int) -> None](
                 break  # another closure type's job: hand the thread over
             var expected = c
             if cells[0].compare_exchange(expected, c + 1):
-                # Read the epoch before reporting the item done: once the
-                # count is in, the caller may return and release the pool,
-                # and that bump must not be taken as already seen.
-                epoch = cells[_EPOCH].load()
                 var arg = Int(cells[_ARG].load())
                 UnsafePointer[FuncType, MutUntrackedOrigin](
                     unsafe_from_address=arg
@@ -313,6 +310,10 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     # does not hold up a published job.
     if tp[].live[].load() == 0:
         tp[].tg[].wait()
+        # A TaskGroup keeps a record of every finished task until it is
+        # destroyed (~250 B per respawning call), so start a fresh one.
+        tp[].tg.destroy_pointee()
+        __get_address_as_uninit_lvalue(tp[].tg._mlir_value) = TaskGroup()
     sh[].gen += 1
     var gen = sh[].gen & ((1 << 23) - 1)
     cells[_ARG].store(Int64(Int(UnsafePointer(to=func))))
@@ -334,8 +335,11 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
         mine += 1
         if not topped_up:
             # A helper that timed out just as the job was published was
-            # counted live above but will not run it; replace it while
-            # items remain, or the caller runs them all alone.
+            # counted live above but will not run it; replace it, or the
+            # caller may run every item alone. Done even when no items
+            # remain: the replacement then spins for the next call, which
+            # measured 4-16% faster on bf16 sq128-sq320 than topping up only
+            # while items remain.
             topped_up = True
             _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     while Int(cells[1].load()) + mine < num_workers:
