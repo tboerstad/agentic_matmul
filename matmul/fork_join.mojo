@@ -21,7 +21,7 @@ when all of them have finished.
 """
 
 from std.atomic import Atomic
-from std.ffi import _Global
+from std.ffi import _Global, external_call
 from std.memory.unsafe_pointer import alloc
 from std.runtime.asyncrt import TaskGroup
 from std.sys import CompilationTarget, num_physical_cores
@@ -137,22 +137,46 @@ struct _SpinState(Movable):
     only read by a helper that holds a claimed item of that call."""
 
     var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-    var arg: UnsafePointer[UInt8, MutUntrackedOrigin]
+    var argp: UnsafePointer[
+        UnsafePointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
+    ]
     var tg: UnsafePointer[TaskGroup, MutUntrackedOrigin]
     var gen: Int64
+    var pooled: Bool
 
     def __init__(out self):
         var c = alloc[Int64](5)
         for i in range(5):
             c[i] = 0
         self.cells = c.bitcast[Atomic[DType.int64]]()
-        self.arg = alloc[UInt8](1)  # a placeholder until the first call
+        # The current call's closure address, in a heap cell that is never
+        # freed: helpers get this pointer (and `cells`) as task arguments
+        # and never read the _Global storage itself, which the runtime may
+        # tear down at exit while a spawned helper has not started yet.
+        self.argp = alloc[UnsafePointer[UInt8, MutUntrackedOrigin]](1)
+        self.argp[] = alloc[UInt8](1)  # a placeholder until the first call
+        self.pooled = _in_mapped_object()
         # TaskGroup cannot move, so it is built in place on the heap. It is
         # only waited on once every helper has left, to reap them.
         var t = alloc[TaskGroup](1)
         __get_address_as_uninit_lvalue(t._mlir_value) = TaskGroup()
         self.tg = t
         self.gen = 0
+
+
+def _in_mapped_object() -> Bool:
+    """Whether this module's static data lies in a loaded executable or
+    shared library (compiled code) rather than in JIT memory. Under the JIT
+    (`mojo file.mojo`) the driver unmaps the compiled code when `main`
+    returns while runtime threads may still run it, so a helper spinning
+    there, or spawned and not yet started, would crash the process at exit;
+    there the pool is not used. `dladdr` finds no loaded object for JIT
+    memory."""
+    comptime probe = "agentic_matmul_fork_join_probe"
+    var info = alloc[Int](4)  # Dl_info: four pointer-sized fields
+    var found = external_call["dladdr", Int32](probe.unsafe_ptr(), info)
+    info.free()
+    return found != 0
 
 
 def _make_state() -> _SpinState:
@@ -189,15 +213,18 @@ def _try_claim(
 async def _helper[
     FuncType: def(Int) -> None
 ](
-    st: UnsafePointer[_SpinState, MutUntrackedOrigin],
+    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    argp: UnsafePointer[
+        UnsafePointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
+    ],
     ep: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
 ):
-    var cells = st[].cells
+    # Only heap cells that are never freed: see _SpinState.argp.
     var idle_start = perf_counter_ns()
     while True:
         var i = _try_claim(cells, -1)
         if i >= 0:
-            st[].arg.bitcast[FuncType]()[](i)
+            argp[].bitcast[FuncType]()[](i)
             _ = cells[1].fetch_add(1)
             idle_start = perf_counter_ns()
             continue
@@ -232,6 +259,9 @@ def fork_join_spin[
     except:
         fork_join(func, num_workers)
         return
+    if not st[].pooled:
+        fork_join(func, num_workers)
+        return
     var cells = st[].cells
     var free = Int64(0)
     if not cells[3].compare_exchange(free, 1):
@@ -243,7 +273,7 @@ def fork_join_spin[
     cells[4].store(ep[0].fetch_add(1) + 1)
     st[].gen += 1
     var gen = st[].gen & ((1 << 23) - 1)
-    st[].arg = UnsafePointer[UInt8, MutUntrackedOrigin](
+    st[].argp[] = UnsafePointer[UInt8, MutUntrackedOrigin](
         unsafe_from_address=Int(UnsafePointer(to=func))
     )
     cells[1].store(0)
@@ -257,7 +287,9 @@ def fork_join_spin[
     while live < max_helpers:
         _ = cells[2].fetch_add(1)
         _ = ep[1].fetch_add(1)
-        st[].tg[].create_task(_helper[FuncType](st, ep))
+        st[].tg[].create_task(
+            _helper[FuncType](cells, st[].argp, ep)
+        )
         live += 1
     var mine = 0
     while True:
