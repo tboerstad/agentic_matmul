@@ -24,7 +24,7 @@ from std.atomic import Atomic
 from std.ffi import _Global
 from std.memory.unsafe_pointer import alloc
 from std.runtime.asyncrt import TaskGroup
-from std.sys import CompilationTarget
+from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import llvm_intrinsic
 from std.time import perf_counter_ns
 
@@ -44,6 +44,7 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     if num_workers <= 1:
         func(0)
         return
+    release_spin_pools()
     var func_ptr = UnsafePointer(to=func).as_unsafe_any_origin().as_immutable()
     var tg = TaskGroup()
     for i in range(1, num_workers):
@@ -73,18 +74,65 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
 # [0, num_workers), possibly several on one thread, and the call returns when
 # all have finished. A pool serves one closure type, named by `name`, and one
 # call at a time; a second thread that finds the pool busy falls back to
-# `fork_join`. The cost is up to 0.5 ms of spinning on the helper cores after
-# each call.
+# `fork_join`.
+#
+# Spinning helpers are runtime tasks, so while they spin they hold the
+# runtime's worker threads: anything else launched in that window (a
+# `fork_join`, `parallelize`, the other dtype's pool) would queue behind them
+# for up to _SPIN_NS (measured: a 4 x 20 us fork_join took ~535 us straight
+# after a spin call vs ~235 us without). To avoid that, a global "yield
+# epoch" counts requests to stand down. `release_spin_pools()` bumps it
+# whenever a helper is live; `fork_join` and `matmul_dispatch`'s non-AMX
+# routes call it, and so does every `fork_join_spin` call (for the other
+# pools). Idle helpers whose pool did not make the latest bump leave at once.
+# The remaining cost is up to 0.5 ms of spinning on otherwise idle cores
+# after an AMX call; code outside this package that launches its own
+# parallel work right after an AMX matmul should call `release_spin_pools()`
+# first.
 
 
 comptime _SPIN_NS = 500_000
 comptime _IDX_BITS = 20
 
 
+struct _Epoch(Movable):
+    """The process-wide stand-down state. cells[0] is the yield epoch,
+    cells[1] the number of live helpers across all pools."""
+
+    var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
+
+    def __init__(out self):
+        var c = alloc[Int64](2)
+        c[0] = 0
+        c[1] = 0
+        self.cells = c.bitcast[Atomic[DType.int64]]()
+
+
+def _make_epoch() -> _Epoch:
+    return _Epoch()
+
+
+comptime _EPOCH = _Global["agentic_matmul_spin_epoch", _make_epoch]
+
+
+def release_spin_pools():
+    """Ask every idle spinning helper (see `fork_join_spin`) to leave now, so
+    the runtime's worker threads are free for other parallel work. Cheap
+    when no helper is live: one global lookup and one load."""
+    try:
+        var ep = _EPOCH.get_or_create_ptr()[].cells
+        if ep[1].load() > 0:
+            _ = ep[0].fetch_add(1)
+    except:
+        pass
+
+
 struct _SpinState(Movable):
     """One pool's shared state. cells[0] is the claim word (job generation
     << 40 | item count << 20 | next item), cells[1] the finished item count,
-    cells[2] the live helper count, and cells[3] the call lock. `arg` points
+    cells[2] the live helper count, cells[3] the call lock, and cells[4] the
+    yield epoch this pool last set (its helpers leave once the global epoch
+    moves past it). `arg` points
     at the current call's closure, which lives in the caller's frame and is
     only read by a helper that holds a claimed item of that call."""
 
@@ -94,8 +142,8 @@ struct _SpinState(Movable):
     var gen: Int64
 
     def __init__(out self):
-        var c = alloc[Int64](4)
-        for i in range(4):
+        var c = alloc[Int64](5)
+        for i in range(5):
             c[i] = 0
         self.cells = c.bitcast[Atomic[DType.int64]]()
         self.arg = alloc[UInt8](1)  # a placeholder until the first call
@@ -140,7 +188,10 @@ def _try_claim(
 
 async def _helper[
     FuncType: def(Int) -> None
-](st: UnsafePointer[_SpinState, MutUntrackedOrigin]):
+](
+    st: UnsafePointer[_SpinState, MutUntrackedOrigin],
+    ep: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+):
     var cells = st[].cells
     var idle_start = perf_counter_ns()
     while True:
@@ -150,10 +201,14 @@ async def _helper[
             _ = cells[1].fetch_add(1)
             idle_start = perf_counter_ns()
             continue
-        if perf_counter_ns() - idle_start > _SPIN_NS:
+        if (
+            perf_counter_ns() - idle_start > _SPIN_NS
+            or ep[0].load() > cells[4].load()
+        ):
             # Leaving is always safe: the caller claims every item that no
             # helper takes.
             _ = cells[2].fetch_sub(1)
+            _ = ep[1].fetch_sub(1)
             return
         _pause()
 
@@ -166,9 +221,14 @@ def fork_join_spin[
     if num_workers <= 1:
         func(0)
         return
+    if num_workers >= (1 << _IDX_BITS):
+        fork_join(func, num_workers)
+        return
     var st: UnsafePointer[_SpinState, MutUntrackedOrigin]
+    var ep: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
     try:
         st = _POOLS[name].get_or_create_ptr()
+        ep = _EPOCH.get_or_create_ptr()[].cells
     except:
         fork_join(func, num_workers)
         return
@@ -177,6 +237,10 @@ def fork_join_spin[
     if not cells[3].compare_exchange(free, 1):
         fork_join(func, num_workers)
         return
+    # Stand down the other pools' idle helpers but not this pool's: raise
+    # this pool's mark above the epoch before bumping it.
+    cells[4].store(ep[0].load() + 1)
+    cells[4].store(ep[0].fetch_add(1) + 1)
     st[].gen += 1
     var gen = st[].gen & ((1 << 23) - 1)
     st[].arg = UnsafePointer[UInt8, MutUntrackedOrigin](
@@ -188,9 +252,12 @@ def fork_join_spin[
     var live = Int(cells[2].load())
     if live == 0:
         st[].tg[].wait()
-    while live < num_workers - 1:
+    # Never more spinning helpers than the other cores.
+    var max_helpers = min(num_workers, num_physical_cores()) - 1
+    while live < max_helpers:
         _ = cells[2].fetch_add(1)
-        st[].tg[].create_task(_helper[FuncType](st))
+        _ = ep[1].fetch_add(1)
+        st[].tg[].create_task(_helper[FuncType](st, ep))
         live += 1
     var mine = 0
     while True:
