@@ -367,7 +367,8 @@ def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     row: the line ping-pongs between their caches. On a 4-core Emerald
     Rapids that doubled 320x300x320 (18 -> 33-38 us) and made sq300 1.5x
     slower than sq320. Splitting M gives each worker whole rows (a 32-row
-    block of C ends on a line boundary whenever 32 rows do), at the price of
+    block spans N * 64 bytes, so block boundaries are line-aligned relative to
+C's base, exactly so when C itself is 64-byte aligned), at the price of
     every worker packing all of B. So split M only when C rows are
     misaligned, each worker gets at least one A block, and B is small (packed
     per worker in at most a quarter of the L2): 320x300x320 33 -> 25 us,
@@ -668,10 +669,8 @@ def amx_bf16_gemm_geo[
     var num_workers = workers_req
     if num_workers <= 0:
         num_workers = _amx_workers(m, n, k)
-    var mblocks0 = ceildiv(m, 32)
     var split_m = num_workers > 1 and _amx_split_m(m, n, k, num_workers)
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
-    var mper = ceildiv(mblocks0, num_workers) if split_m else mblocks0
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
     # A from a zero-padded copy.
@@ -709,11 +708,12 @@ def amx_bf16_gemm_geo[
     if m_rem > 0:
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read mper, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
         var jt0 = 0 if split_m else worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
-        var mb0 = worker_id * mper if split_m else 0
-        var mb1 = min(mb0 + mper, mblocks)
+        # Balanced row-block ranges: no worker more than one block ahead.
+        var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
+        var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
         if jt0 >= num_j_tiles or mb0 >= mblocks:
             return
 

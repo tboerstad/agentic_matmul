@@ -144,7 +144,8 @@ def main() raises:
     # lines and a small B, so the workers take row blocks instead of columns.
     check[DType.bfloat16](320, 300, 320, 0.02)    # AMX, M split, N tail
     check[DType.bfloat16](260, 250, 600, 0.02)    # AMX, M split, all tails
-    check[DType.bfloat16](1000, 1000, 100, 0.02)  # AMX, M split, uneven blocks
+    check[DType.bfloat16](1000, 1000, 100, 0.02)  # AMX, M split, 32 blocks
+    check[DType.bfloat16](160, 1000, 100, 0.02)   # AMX, M split, 5 blocks on 2 workers
     # K below 32: the whole K is one padded step, and the K tail copy
     # (_amx_pad_k_tail) must stay inside A on its last ceil(32 / K) rows.
     # M both a multiple of 32 and with a partial last A block.
