@@ -1120,6 +1120,7 @@ binaries (`mojo build`) and shared libraries keep the pool. The launcher
 detects the JIT with `dladdr`, which finds no loaded object for JIT memory.
 Benchmark the pool with built binaries: `mojo file.mojo` measures the plain
 launcher.
+
 ### Sixth pass: sticky items
 
 Until now any thread could claim any item, so a given worker index landed on

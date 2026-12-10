@@ -69,6 +69,11 @@ def main() raises:
         check_once(1 + rep % 9, 5000, False)
     for _ in range(200):
         check_once(4, 2000, True)
+    # Around the sticky-claim limit (40 items) and far past it, with work
+    # long enough that helpers take their preferred items.
+    for rep in range(600):
+        for n in [39, 40, 41, 64, 200]:
+            check_once(n, 1000 if rep % 2 == 0 else 0, False)
     # Closure types and stand-down requests interleaved: results stay exact.
     for rep in range(3000):
         check_once(4, 3000, False)

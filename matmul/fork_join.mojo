@@ -257,7 +257,7 @@ async def _helper[FuncType: def(Int) -> None](
             if g != pref_gen:
                 # First look at this job: take this helper's own item.
                 pref_gen = g
-                if slot < n and _claim_bit(cells, g, slot):
+                if n <= _STICKY_MAX and slot < n and _claim_bit(cells, g, slot):
                     item = slot
             if item < 0:
                 var expected = c
@@ -295,6 +295,8 @@ def _claim_bit(
     one bit per claimed item). False when the item is taken or the job is
     gone; the generation check keeps a late claim from marking an item of
     the next job."""
+    if i >= _STICKY_MAX:
+        return False  # past the mask: its bit would land in the generation
     var bit = Int64(1) << Int64(i)
     while True:
         var m = cells[_MASK].load()
@@ -318,6 +320,9 @@ def _spawn_helpers[FuncType: def(Int) -> None](
     while live < max_helpers:
         _ = tp[].live[].fetch_add(1)
         # Helper slots 1, 2, ... prefer items 1, 2, ...; the caller takes 0.
+        # A respawn takes slot live + 1, which can repeat a live helper's
+        # slot after an out-of-order exit; the repeat only loses the
+        # preference (one of the two claims fails), never correctness.
         tp[].tg[].create_task(
             _helper[FuncType](
                 cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns, live + 1
