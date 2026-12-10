@@ -1025,6 +1025,28 @@ losses in the single-core range (0.67-0.81x below 2^23) and at K=64.
 Verified on 195 shapes against main, 10 epochs: f16 84 WIN, 0 LOSE,
 median 1.49x; bf16 0 LOSE.
 
+### Third pass: a spinning worker pool (`fork_join_spin`)
+
+Back to back on a KVM guest, sq512 bf16 timed anywhere from 77 to 533 us
+with identical work. Timestamps inside the kernel showed every worker
+starting within 1-2 us, but one worker per call often taking twice as long
+as the others on equal work: the call waits for its straggler. A worker
+that just woke from idle runs slowly, and oneDNN hides this with OpenMP's
+spinning workers. `fork_join_spin` (matmul/fork_join.mojo) keeps the AMX
+helpers spinning for 0.5 ms after their last item, and the caller claims
+items too.
+
+Splitting the work finer (2 or 4 items per thread, claimed dynamically) was
+tried on top. It helped the wide-N shapes (up-m256 +15%) and cost the
+squares 10-30%, so one item per thread stays.
+
+Fair A/B against main on Emerald Rapids (each side 40 back-to-back calls,
+3 ms idle between sides, 10 epochs), median new/main: sq512 1.18x,
+sq256 1.64x, sq300 1.67x, sq320 1.73x, box512 1.47x, 256x256x128 2.03x,
+large shapes 1.00-1.06x, f32 control 0.95-1.01x. Same boot against PyTorch
+2.15 / oneDNN bf16: ahead on 14 of 16 focus shapes, sq300 0.96x and prefill
+0.99x level.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:

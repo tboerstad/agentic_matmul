@@ -89,7 +89,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, fork_join_spin
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -797,5 +797,11 @@ def amx_bf16_gemm_geo[
 
         _amx_release()
 
-    fork_join(worker, num_workers)
+    # The spinning launcher keeps the workers warm between back-to-back
+    # calls (see fork_join_spin). Each dtype has its own pool because a pool
+    # serves exactly one worker closure type.
+    comptime if dtype == DType.bfloat16:
+        fork_join_spin[type_of(worker), "agentic_matmul_spin_amx_bf16"](worker, num_workers)
+    else:
+        fork_join_spin[type_of(worker), "agentic_matmul_spin_amx_f16"](worker, num_workers)
     scratch.release()
