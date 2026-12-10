@@ -43,10 +43,13 @@ the 2.10 GHz 4-core Granite Rapids box; the j-tile grouping alone was
 pass).
 
 On parts with AMX-FP16 (Granite Rapids) f16 runs the same tile kernel with
-`tdpfp16ps`, for M >= 64, K >= 128 and N >= 512 (or N >= 256 with K >= 1024):
-2.0-2.5x the AVX-512 FP16 path on the large shapes (sq2048 ~3.3 TFLOPS), level
-with PyTorch/oneDNN there. Smaller f16 shapes keep the AVX-512 FP16 routes,
-which beat the tile kernel below that gate (docs/DESIGN.md "AMX fp16").
+`tdpfp16ps`, for M >= 64, K >= 128, N >= 128 and M*N*K >= 2^23: 2.0-2.5x the
+AVX-512 FP16 path on the large shapes (sq2048 ~3.3 TFLOPS, level with
+PyTorch/oneDNN) and 1.3-2.3x on the small squares (sq256 to sq512, box512).
+Smaller, thinner or shallower f16 shapes keep the AVX-512 FP16 routes, which
+beat the tile kernel there (docs/DESIGN.md "AMX fp16"). The tile kernel
+launches its workers through `fork_join`, and runs a product under 2^25 on
+two cores.
 
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and

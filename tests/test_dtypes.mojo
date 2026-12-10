@@ -168,7 +168,7 @@ def main() raises:
     check[DType.float16](128, 50, 512, 0.01)    # thin-N with scalar N tail
     check[DType.float16](128, 128, 128, 0.01)   # small box
     check[DType.float16](256, 128, 512, 0.01)   # narrow-N / tall box
-    check[DType.float16](300, 300, 300, 0.01)   # square-ish, M/N tails
+    check[DType.float16](300, 300, 300, f16_amx_tol(300))   # square-ish, M/N tails
     check[DType.float16](320, 320, 320, 0.01)   # square-ish, clean columns
     check[DType.float16](64, 100, 300, 0.01)    # narrow-N (n % NR)
     check[DType.float16](512, 480, 512, 0.01)   # square-ish
@@ -185,17 +185,18 @@ def main() raises:
     check[DType.float16](6, 301, 2050, 0.01)    # M = 6 tall-K, N and K tails
     # AMX-FP16 tile-kernel shapes (tdpfp16ps, same kernel and edge
     # handling as bf16 above, behind the stricter f16 gate in
-    # matmul/amx.mojo amx_f16_shape_ok: M >= 64, K >= 128, N >= 512 or
-    # N >= 256 with K >= 1024). On a part without AMX-FP16 they run the
+    # matmul/amx.mojo amx_f16_shape_ok: M >= 64, K >= 128, N >= 128,
+    # M*N*K >= 2^23). On a part without AMX-FP16 they run the
     # AVX-512 routes and still must pass. The gate checks keep the labels
     # honest; the print says which route this machine actually tested.
     print("f16 AMX tile path active on this machine:", amx_usable[DType.float16]())
     for s in [(64, 2064, 128), (64, 2063, 128), (64, 271, 1024), (96, 2048, 2048),
               (64, 11007, 2048), (64, 520, 3071), (64, 520, 8192), (2081, 300, 4129),
-              (65, 1000, 333), (95, 2048, 129), (300, 300, 1100), (64, 2048, 2048)]:
+              (65, 1000, 333), (95, 2048, 129), (300, 300, 1100), (64, 2048, 2048),
+              (256, 256, 512), (256, 256, 496), (300, 300, 300), (129, 130, 517)]:
         if not amx_f16_shape_ok(s[0], s[1], s[2]):
             raise Error("f16 AMX test shape is outside the gate")
-    for s in [(63, 2048, 2048), (1024, 2048, 96), (256, 256, 512)]:
+    for s in [(63, 2048, 2048), (1024, 2048, 96), (64, 64, 4096), (64, 256, 256)]:
         if amx_f16_shape_ok(s[0], s[1], s[2]):
             raise Error("f16 outside-gate test shape is inside the gate")
     check[DType.float16](64, 2064, 128, f16_amx_tol(128))   # AMX, 16-column N tail
@@ -213,5 +214,11 @@ def main() raises:
     # Just outside the f16 gate: these keep the AVX-512 FP16 routes.
     check[DType.float16](63, 2048, 2048, 0.01)  # M below 64
     check[DType.float16](1024, 2048, 96, 0.01)  # K below 128
-    check[DType.float16](256, 256, 512, 0.01)   # N=256 with shallow K
+    check[DType.float16](64, 64, 4096, 0.07)    # N below 128 (native f16 sum, deep K)
+    check[DType.float16](64, 256, 256, 0.01)    # product below 2^23
+    # Small threaded shapes (2 workers from 2^23 to below 2^25) with every tail.
+    check[DType.float16](256, 256, 496, f16_amx_tol(496))   # AMX, 2 workers, top of the range
+    check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2^25 exactly: first 4-worker product
+    check[DType.float16](300, 300, 300, f16_amx_tol(300))   # AMX, 2 workers, all tails
+    check[DType.float16](129, 130, 517, f16_amx_tol(517))   # AMX, 2 workers, odd tails
     print("all passed")
