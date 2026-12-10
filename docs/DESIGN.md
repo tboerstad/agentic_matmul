@@ -1040,12 +1040,17 @@ Splitting the work finer (2 or 4 items per thread, claimed dynamically) was
 tried on top. It helped the wide-N shapes (up-m256 +15%) and cost the
 squares 10-30%, so one item per thread stays.
 
-Fair A/B against main on Emerald Rapids (each side 40 back-to-back calls,
-3 ms idle between sides, 10 epochs), median new/main: sq512 1.18x,
-sq256 1.64x, sq300 1.67x, sq320 1.73x, box512 1.47x, 256x256x128 2.03x,
-large shapes 1.00-1.06x, f32 control 0.95-1.01x. Same boot against PyTorch
-2.15 / oneDNN bf16: ahead on 14 of 16 focus shapes, sq300 0.96x and prefill
-0.99x level.
+Measured by alternating separate processes (back-to-back timing as in
+bench/competitors.py, the previous kernel and this one interleaved, 4
+rounds, median), new/old: sq256 1.43x, box512 1.40x, sq384 1.32x, sq1024
+1.31x, sq512 1.27x, sq320 1.19x, sq300 1.16x, the large shapes 1.03-1.08x,
+dn-m512 0.99x. Same boot against PyTorch 2.15 / oneDNN bf16: ahead on 14 of
+16 focus shapes, sq300 0.96x and prefill 0.99x level.
+
+An in-process A/B (both kernels in one binary, blocks of back-to-back
+calls) does not work for this launcher: with two spinning pools in one
+process it favored whichever side was labeled new by 1.3-1.9x on identical
+code. Judge launcher changes across processes.
 
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
