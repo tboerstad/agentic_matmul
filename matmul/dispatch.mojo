@@ -240,9 +240,11 @@ def _small_box[
     partial-panel microkernel keeps the remainder at full register-tile
     throughput.
 
-    The genuinely small clean-N boxes keep the no-pack M-parallel kernel:
-    MR=6 (24 accumulators, deepest ILP) when it divides M with no tail, else
-    MR=4. docs/DESIGN.md "_nopack_gemm MR" and "Small-box f32 routing".
+    The genuinely small clean-N boxes keep the no-pack M-parallel kernel at
+    MR=6 (24 accumulators, deepest ILP) for every M: its row-band tail runs
+    on a register tile of the leftover height, so an M that 6 does not
+    divide no longer needs the 16-accumulator MR=4 tile. docs/DESIGN.md
+    "_nopack_gemm MR" and "Small-box f32 routing".
 
     Everything above is the 32-register routing. On 16-register x86 the whole
     band takes one route: the pack-B-only 2D grid at the 12-accumulator tile
@@ -265,7 +267,6 @@ def _small_box[
             else:
                 pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
     else:
-        var m = a.rows
         var n = c.cols
         var k = a.cols
         # Compute-dtype bytes, like _box_fits_l2, so bf16 routes as f32 here too.
@@ -275,10 +276,8 @@ def _small_box[
             _square_ish(c, a, b)
         elif n_rem * 8 >= n:
             _square_ish(c, a, b)
-        elif m % 6 == 0:
-            nopack_gemm[dtype, 6, 4](c, a, b)
         else:
-            nopack_gemm[dtype, 4, 4](c, a, b)
+            nopack_gemm[dtype, 6, 4](c, a, b)
 
 
 @always_inline

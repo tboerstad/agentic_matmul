@@ -91,6 +91,9 @@ boxes were the worst shapes in the whole sweep at peak):
 | 256x128x512 | 4 | 0.95-0.97 | 1.08-1.09 | 4 |
 | 512x256x256 | 2 | 0.90-0.91 | 0.91-0.93 | 4 |
 
+(Superseded: the no-pack tail now runs on a tile of the leftover height, so
+the route takes MR=6 at every M. See "Small cache-resident boxes" below.)
+
 The `M % 6` rule picks the faster tile in every measured box: MR=6 keeps the
 two M%6==0 squares (more ILP, no tail either way), MR=4 lifts the rest by
 removing the slow one-row tail. sq256 was the single worst shape in the robust
@@ -595,6 +598,57 @@ Bit-identical: same FMA order per element, the zero columns contribute
 nothing (`test_dispatch` max_err 0.0 across remainder widths, including the
 N=519..575 sweep that exercises every masked-column width on the square-ish
 branch).
+
+## Small cache-resident boxes: launcher and leftover tiles
+
+The 0.1-1 ms boxes (sq256..sq512, 512x128x512, sq300, sq320) were split into
+launch, pack and compute per worker on the 4-core 2.30 GHz Xeon (timestamps
+inside the worker closures). In the best reps a worker computed at the
+single-thread rate (f64 ~90 GFLOPS per core, f32 ~170-185), the B pack took
+3-8% of a worker's time, and the rest was the launcher: under `parallelize`
+the workers started 6-20 us after the call and the caller returned 3-10 us
+after the last one finished. Single-thread, the work itself matches MKL's
+single-thread dgemm/sgemm within a few % on these shapes, so the gap to MKL
+at 4 threads is in launching and joining the workers (MKL keeps its threads
+spinning between calls; this package does not spin).
+
+Four changes, all bit-identical:
+
+1. `packed_gemm` launches through `fork_join` (both the worker launch and the
+   SHARED_A pre-pack). It was the last driver on `parallelize`.
+2. `partial_n_microkernel` runs a tile only as wide as the vectors the live
+   columns touch: f64 sq300's 12-wide last column runs 2 of 4 vectors, f32
+   sq300's 44-wide one 3 of 4. `pack_b_only_2d` splits its grid by that
+   vector work, so the worker owning the narrow column takes more tiles.
+3. `masked_microkernel` (the M-remainder tile) runs a tile of exactly the
+   leftover height, so a 2-row tail costs 2 rows of FMAs where it cost MR.
+4. `nopack_gemm` gives each core ceildiv(M, cores) rows and ends the band on
+   a tile of the leftover height, so the small box takes MR=6 at every M
+   (the MR=4 fallback of "_nopack_gemm MR" above existed only because the
+   tail ran one row at a time). The block helper stays out of line: inlining
+   it slowed the ragged-N tail rows of 50x50x50 by about 5%.
+
+Single-core total work (taskset to one CPU, all workers time-sliced, which
+isolates the work from the launch), new / old, 10 epochs: f64 sq300 1.046,
+sq256 1.015, sq128 1.074, 128x512x256 1.029; f32 sq256 1.088, sq300 1.046,
+sq320 1.022; f64 sq384/sq320/box512 and f32 sq512/box512 within 1%.
+
+Paired interleaved A/B on 4 cores vs the previous commit (old/new in one
+process, per-epoch peak over 30 reps, mean +/- standard error over 30
+epochs; this VM swung 30% in absolute GFLOPS during the session):
+
+| Shape | f64 | f32 |
+|---|---|---|
+| sq256 | 1.066 +/- 0.023 | 1.053 +/- 0.019 |
+| sq384 | 1.075 +/- 0.017 | 0.996 +/- 0.017 |
+| 512x128x512 | 1.148 +/- 0.021 | 0.973 +/- 0.024 |
+| sq300 | 1.062 +/- 0.026 | 1.070 +/- 0.033 |
+| sq320 | 0.998 +/- 0.020 | 0.992 +/- 0.016 |
+| sq512 | 1.040 +/- 0.009 | 1.052 +/- 0.014 |
+
+Repeat runs with more reps put f32 512x128x512 at 0.98-1.00 (a tie) and f32
+sq320 at 1.00-1.03. The multi-ms shapes (sq1024, sq2048, the up/down
+projections, M512-g, oddN, prefill) were ties in both dtypes.
 
 ## bf16: keep bf16 storage, compute in f32 (`compute_dtype`)
 

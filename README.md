@@ -167,14 +167,13 @@ it (see the comment in `matmul_dispatch` for the authoritative table):
   packing buys nothing). The packed prefill kernel's packing + thread-launch
   overhead dwarfs the tiny compute on these cache-resident shapes; this branch
   pays none of it. Fixes the worst shapes in the general sweep — sq128 0.65→1.0,
-  sq96 0.71→1.16, 512×128×512 0.56→0.84. The tile **MR is picked per shape so it
-  divides M with no leftover-row tail**: MR=6 (24 accumulators, deepest ILP) when
-  `M % 6 == 0`, else MR=4 (16 accumulators, still deep enough to hide FMA
-  latency, and divides every multiple-of-4 box). An M not divisible by MR ran its
-  tail one row at a time (a 1×NR tile) far below the MR-row throughput, which made
-  sq256 (M%6=4) the single worst shape in the robust peak sweep (~0.84); MR=4
-  brings it to ~0.95, 512×128×512 0.89→0.97, 256×128×512 0.97→1.08, while the
-  M%6==0 boxes (sq96, sq192) keep MR=6. See docs/DESIGN.md. The B-fits-L2 test is
+  sq96 0.71→1.16, 512×128×512 0.56→0.84. The tile is **MR=6** (24 accumulators,
+  deepest ILP) at every M. Each core takes ceildiv(M, cores) rows and finishes
+  them with one shorter block on a register tile of the leftover height (sq256:
+  ten 6-row blocks and one 4-row block per core). The tail used to run one row at
+  a time (a 1×NR tile), so the route picked MR=4 whenever 6 did not divide M;
+  the leftover-height tile made that fallback unnecessary (f32 sq256 +8% total
+  work). See docs/DESIGN.md. The B-fits-L2 test is
   **L2-adaptive**:
   a compile-time 512 KB tier (kept cpuid-free for the few-µs tiny boxes) plus a
   `B ≤ L2/3` tier (`_box_l2_budget`, only reached once B > 512 KB, where the op

@@ -204,20 +204,22 @@ def masked_microkernel[
     unmasked full kernel.
 
     `c_block`/`a_block` are `sub`-views onto the block's corner, (i, j0+jr) in C
-    and (i, pc) in A."""
-    var tile = RegisterTile[cdtype, MR, NR_VECS, NELTS]()
-    if not is_first_k:
-        tile.load_masked(c_block, rows, cols)
-    for pk in range(kc):
-        # A is gathered here (not via load_a_col) because the gather is guarded
-        # by mr < rows: rows past the M-remainder are out of bounds, so leave
-        # them zero (their acc lanes are never stored).
-        var a_col = InlineArray[Scalar[cdtype], MR](fill=Scalar[cdtype](0))
-        comptime for mr in range(MR):
-            if mr < rows:
-                a_col[mr] = a_block.row(mr)[pk].cast[cdtype]()
-        tile.rank1_update(a_col, load_b_row[NR_VECS, NELTS](bp_panel + pk * NR))
-    tile.store_masked(c_block, rows, cols)
+    and (i, pc) in A.
+
+    The tile has exactly `rows` rows (one comptime instance per row count up
+    to MR), so a 2-row remainder runs 2 rows of FMAs where a full-height tile
+    with zeroed rows would run MR."""
+    comptime for t in range(1, MR + 1):
+        if rows == t:
+            var tile = RegisterTile[cdtype, t, NR_VECS, NELTS]()
+            if not is_first_k:
+                tile.load_masked(c_block, t, cols)
+            for pk in range(kc):
+                tile.rank1_update(
+                    load_a_col[t, cdtype](a_block.addr(0, pk), a_block.stride),
+                    load_b_row[NR_VECS, NELTS](bp_panel + pk * NR),
+                )
+            tile.store_masked(c_block, t, cols)
 
 
 @always_inline
@@ -246,28 +248,38 @@ def partial_n_microkernel[
     with its unguarded-per-K-step gather and no unroll; on a shape whose
     partial column is a big slice of N that ran at a fraction of the full
     tile's rate (f32 sq300: the 44-wide column is 1 of 5, and the whole GEMM
-    sat at 0.83 vs linalg). Bit-identical: same FMA order per element, and
-    the zero columns contribute nothing."""
-    var tile = RegisterTile[cdtype, MR, NR_VECS, NELTS]()
-    if not is_first_k:
-        tile.load_masked(c_block, MR, cols)
+    sat at 0.83 vs linalg).
 
-    var pk = 0
-    while pk + KU <= kc:
-        comptime for ku in range(KU):
-            tile.rank1_update(
-                load_a_col[MR, cdtype](a_base + (pk + ku) * a_k_step, a_stride),
-                load_b_row[NR_VECS, NELTS](bp_panel + (pk + ku) * NR),
-            )
-        pk += KU
-    while pk < kc:
-        tile.rank1_update(
-            load_a_col[MR, cdtype](a_base + pk * a_k_step, a_stride),
-            load_b_row[NR_VECS, NELTS](bp_panel + pk * NR),
-        )
-        pk += 1
+    The tile is only as wide as the vectors the valid columns touch
+    (ceildiv(cols, NELTS) of the NR_VECS), so the all-zero vectors of the
+    padded panel cost no FMAs: f64 sq300's 12-wide column runs on 2 of the
+    4 vectors. Bit-identical: same FMA order per element, and the zero
+    columns contribute nothing."""
+    var vecs = (cols + NELTS - 1) // NELTS
+    comptime for v in range(1, NR_VECS + 1):
+        if vecs == v:
+            var tile = RegisterTile[cdtype, MR, v, NELTS]()
+            if not is_first_k:
+                tile.load_masked(c_block, MR, cols)
 
-    tile.store_masked(c_block, MR, cols)
+            var pk = 0
+            while pk + KU <= kc:
+                comptime for ku in range(KU):
+                    tile.rank1_update(
+                        load_a_col[MR, cdtype](
+                            a_base + (pk + ku) * a_k_step, a_stride
+                        ),
+                        load_b_row[v, NELTS](bp_panel + (pk + ku) * NR),
+                    )
+                pk += KU
+            while pk < kc:
+                tile.rank1_update(
+                    load_a_col[MR, cdtype](a_base + pk * a_k_step, a_stride),
+                    load_b_row[v, NELTS](bp_panel + pk * NR),
+                )
+                pk += 1
+
+            tile.store_masked(c_block, MR, cols)
 
 
 @always_inline

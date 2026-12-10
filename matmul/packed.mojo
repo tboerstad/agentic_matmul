@@ -18,7 +18,6 @@ from matmul.microkernel import (
 )
 from matmul.tile import Tile
 from matmul.workspace import Scratch
-from std.algorithm.functional import parallelize
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
@@ -159,9 +158,15 @@ def packed_gemm[
         if SHARED_A:
             # Pre-pack the full A once, in parallel over full MR-row i-panels
             # (the m % MR remainder rows are read unpacked by the masked tail).
-            def pack_shared(ip: Int) {mut ap_buf, read a_view, read k}:
-                _pack_a_panel[dtype, MR](a_view, ap_buf + ip * MR * k, ip * MR, 0, k)
-            parallelize(pack_shared, num_full_panels, num_workers)
+            # Each worker packs one contiguous run of panels.
+            var panels_per = ceildiv(num_full_panels, num_workers)
+            def pack_shared(worker_id: Int) {mut ap_buf, read a_view, read k, read num_full_panels, read panels_per}:
+                var ip0 = worker_id * panels_per
+                for ip in range(ip0, min(ip0 + panels_per, num_full_panels)):
+                    _pack_a_panel[dtype, MR](
+                        a_view, ap_buf + ip * MR * k, ip * MR, 0, k
+                    )
+            fork_join(pack_shared, num_workers)
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut ap_buf, read m, read n, read k, read num_j_tiles, read num_full_panels, read num_workers, read bp_per_worker, read ap_per_worker}:
         var per = ceildiv(num_j_tiles, num_workers)
@@ -252,7 +257,7 @@ def packed_gemm[
                             bp_panel, kc, m - i, cols, is_first_k,
                         )
 
-    parallelize(worker, num_workers, num_workers)
+    fork_join(worker, num_workers)
     scratch.release()
 
 
@@ -292,18 +297,33 @@ def pack_b_only_2d[
     var num_cols = ceildiv(n, NR)
     var num_i_panels = ceildiv(m, MR)
     var num_workers = num_physical_cores()
-    var total_tiles = num_cols * num_i_panels
+
+    # Split the grid by FMA work. A partial last column runs only the vectors
+    # its live columns touch (see `partial_n_microkernel`), so its tiles cost
+    # last_vecs where a full tile costs NR_VECS. Weighting them keeps the
+    # worker that owns that column from finishing early while the others
+    # carry the extra full tiles.
+    var full_tiles = (num_cols - 1) * num_i_panels
+    var last_vecs = ceildiv(n - (num_cols - 1) * NR, NELTS)
+    var full_cost = full_tiles * NR_VECS
+    var total_cost = full_cost + num_i_panels * last_vecs
 
     # One private [k][NR] column buffer per worker (B packed lazily as the
     # worker crosses into each column it owns).
     var scratch = Scratch(num_workers * k * NR * size_of[Scalar[CDT]]())
     var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, read m, read n, read k, read num_cols, read num_i_panels, read num_workers, read total_tiles}:
-        var per = ceildiv(total_tiles, num_workers)
-        var start = worker_id * per
-        var end = min(start + per, total_tiles)
-        if start >= total_tiles:
+    @always_inline
+    def tile_at(cost: Int) {read full_tiles, read last_vecs, read full_cost} -> Int:
+        # The first tile (column-major) whose work starts at or after `cost`.
+        if cost <= full_cost:
+            return ceildiv(cost, NR_VECS)
+        return full_tiles + ceildiv(cost - full_cost, last_vecs)
+
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, read m, read n, read k, read num_i_panels, read num_workers, read total_cost, read tile_at}:
+        var start = tile_at(total_cost * worker_id // num_workers)
+        var end = tile_at(total_cost * (worker_id + 1) // num_workers)
+        if start >= end:
             return
         var bp_panel = bp_buf + worker_id * k * NR
         var cur_col = -1

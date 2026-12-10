@@ -10,6 +10,10 @@ in f32, so that launch was 40-55% of the call.
 the calling thread straight away, so the caller starts computing at once and
 the spawned tasks start about 1 us later in a back-to-back loop. On that box
 the sq128 call went from 21 to 15 us in f64 and from 14 to 8.6 us in f32.
+`packed_gemm` launches through it too: there `parallelize` also returned 3-10
+us after the last worker finished, and the switch measured 4-10% on the
+0.1-1 ms boxes (f64 sq384, sq512, 512x128x512) with the multi-ms squares and
+wide/tall shapes unchanged.
 
 It has the same contract as `parallelize(func, num_workers, num_workers)`:
 `func(i)` runs once for every i in [0, num_workers) and the call returns
