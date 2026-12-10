@@ -105,8 +105,8 @@ def print_sol_banner[dtype: DType](sol: MachineSol):
             print(
                 "  AMX tile peak", Int(sol.amx_peak), "GFLOPS (tdpbf16ps,",
                 "assumed equal for tdpfp16ps): the compute ceiling for f16",
-                "shapes inside amx_f16_shape_ok (M >= 64, K >= 128, N >= 512",
-                "or N >= 256 with K >= 1024, MNK >= 2^24).",
+                "shapes inside amx_f16_shape_ok (M >= 64, K >= 128, N >= 128,",
+                "MNK >= 2^23).",
             )
         else:
             print(

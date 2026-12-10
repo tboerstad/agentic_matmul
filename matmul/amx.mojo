@@ -89,10 +89,10 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
-from std.algorithm.functional import parallelize
 from std.ffi import _Global, external_call
 from std.math import ceildiv
 from std.memory import stack_allocation
@@ -211,18 +211,17 @@ def amx_f16_shape_ok(m: Int, n: Int, k: Int) -> Bool:
       * shallow K: a K step is 32 deep and the K tail pads to it, so a
         short K wastes the tile unit (0.35x at K=16, 0.58x at K=32 on a
         2048-square C, a tie at K=64, 1.5-1.75x from K=128). So K >= 128.
-      * thin N: the kernel splits work by 32-column j-tiles, so N=64 runs on
-        two of four cores (0.64-0.72x against the M-parallel thin-N route).
-        N=256 only pays back with a deep K (2.5-3.5x at K=4096, a tie or
-        0.82-0.86x at K=256). So N >= 512, or N >= 256 with K >= 1024.
-      * small products below 2^24 lose the race against four AVX-512 FP16
-        cores (0.75x at 48x512x256 run serially on the tile unit).
+      * small products: below 2^23 the kernel runs on one core and loses to
+        four AVX-512 FP16 cores (0.67-0.81x at 64x128x512, 64x256x256 and
+        64x384x256). So M*N*K >= 2^23, the threaded range.
+      * thin N: N=64 splits into two j-tiles, so at most two cores work.
+        So N >= 128.
 
     Shapes outside the gate keep the old route, so they are byte-identical
     to before."""
-    if m < _AMX_F16_MIN_M or k < _AMX_F16_MIN_K or m * n * k < (1 << 24):
+    if m < _AMX_F16_MIN_M or k < _AMX_F16_MIN_K or n < 128:
         return False
-    return n >= 512 or (n >= 256 and k >= 1024)
+    return m * n * k >= (1 << 23)
 
 
 def amx_shape_ok_for[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
@@ -366,9 +365,16 @@ def _amx_workers(m: Int, n: Int, k: Int) -> Int:
     this kernel, so a 128-cube GEMM is ~7 us of work while waking the
     workers costs 10-20 us: serial ran it 2x faster (525 vs 262 GFLOPS). The
     two tie at a 256-cube (m*n*k = 2^24) and the cores win from there, so
-    the cut sits one octave below the tie."""
+    the cut sits one octave below the tie.
+
+    Since the launch moved to `fork_join`, two workers beat four by 10-25%
+    from 2^22 to 2^25 (64x512x512: 28 vs 33 us; 128x512x512: 39 vs 45 us):
+    below 2^25 the shape is too small to feed four tile units, so those
+    shapes run on two."""
     if m * n * k < (1 << 23):
         return 1
+    if m * n * k < (1 << 25):
+        return min(2, num_physical_cores())
     return num_physical_cores()
 
 
@@ -791,8 +797,5 @@ def amx_bf16_gemm_geo[
 
         _amx_release()
 
-    if num_workers == 1:
-        worker(0)
-    else:
-        parallelize(worker, num_workers, num_workers)
+    fork_join(worker, num_workers)
     scratch.release()

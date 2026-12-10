@@ -512,8 +512,7 @@ def matmul_dispatch[
 
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
-                                               N >= 512 or N >= 256 with
-                                               K >= 1024, M*N*K >= 2^24)
+                                               N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..5                _small_batch  packed MR=M, reuse B across rows

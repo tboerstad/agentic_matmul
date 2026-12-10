@@ -1008,6 +1008,23 @@ Same boot against PyTorch 2.15 (oneDNN `brg_matmul` on `tdpfp16ps`): sq2048
 box512, sq300, sq320) stay on AVX-512 FP16 and trail oneDNN by 1.4-2.2x;
 those are the next f16 gap.
 
+### Second pass: fork_join launch, two workers for small products
+
+The small squares lost to oneDNN because the tile kernel launched its
+workers through `parallelize` (5-10 us, as much as the whole sq384 call).
+Launching through `fork_join` instead, the kernel called directly against
+main's dispatch in one process: sq384 1.52x -> 2.01x, sq320 1.59x -> 2.27x,
+sq256 0.86x -> 1.35x, box512 1.16x -> 1.52x, 256x128x256 0.62x -> 1.46x.
+Timing the kernel at 1, 2 and 4 workers then showed two workers beating
+four by 10-25% from 2^22 to 2^25 (64x512x512: 28 vs 33 us), so products
+under 2^25 run on two (`_amx_workers`).
+
+With the cheaper launch the f16 gate widens to M >= 64, K >= 128,
+N >= 128 and M*N*K >= 2^23. A re-sweep of 231 shapes put the remaining
+losses in the single-core range (0.67-0.81x below 2^23) and at K=64.
+Verified on 195 shapes against main, 10 epochs: f16 84 WIN, 0 LOSE,
+median 1.49x; bf16 0 LOSE.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
