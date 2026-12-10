@@ -21,6 +21,12 @@ So the launcher is now a small spin-then-sleep pool shared by every kernel:
     indices too, so a late helper never holds up a call: the caller and the
     running helpers take its share, and the call never waits for a thread
     that has not started.
+  * Items stay on the same thread from call to call: the caller first takes
+    item 0 and helper h first takes item h, then everyone claims what is
+    left in order. A worker's packed panel and C slab then stay in one
+    core's L2 across back-to-back calls, where a free-for-all claim moved
+    them between cores (f64/f32 small squares 3-8%, bf16 sq384-box512
+    11-23%). Jobs of more than _STICKY_MAX items skip the preference.
   * A helper is compiled for one closure type, so every job carries a tag
     for its closure type. A spinning helper that sees a live job of another
     type leaves at once, freeing its runtime thread (which is awake) for the
@@ -74,6 +80,10 @@ comptime _IDX_MASK = (1 << _IDX_BITS) - 1
 comptime _EPOCH = 8
 # The live call's closure address, next to the claim word.
 comptime _ARG = 4
+# The sticky claim mask (see `_claim_bit`), used for jobs of at most
+# _STICKY_MAX items.
+comptime _MASK = 5
+comptime _STICKY_MAX = 40
 
 
 # --- The plain launcher (the fallback for overlapping calls) ----------------
@@ -221,6 +231,7 @@ async def _helper[FuncType: def(Int) -> None](
     tag: Int64,
     spawn_epoch: Int64,
     spin_ns: UInt,
+    slot: Int,
 ):
     """One spinning helper. It touches only heap memory passed in (never a
     `_Global`): a helper can start after `main` has returned and the
@@ -231,6 +242,7 @@ async def _helper[FuncType: def(Int) -> None](
     # away at its next idle moment, including one issued while it worked.
     var epoch = spawn_epoch
     var polls = 0
+    var pref_gen = Int64(-1)
     while True:
         var c = cells[0].load()
         var open = Int(c & _IDX_MASK) < Int((c >> _IDX_BITS) & _IDX_MASK)
@@ -239,12 +251,26 @@ async def _helper[FuncType: def(Int) -> None](
             # and the caller writes the tag before it publishes the job.
             if cells[3].load() != tag:
                 break  # another closure type's job: hand the thread over
-            var expected = c
-            if cells[0].compare_exchange(expected, c + 1):
+            var g = c >> 40
+            var n = Int((c >> _IDX_BITS) & _IDX_MASK)
+            var item = -1
+            if g != pref_gen:
+                # First look at this job: take this helper's own item.
+                pref_gen = g
+                if slot < n and _claim_bit(cells, g, slot):
+                    item = slot
+            if item < 0:
+                var expected = c
+                if not cells[0].compare_exchange(expected, c + 1):
+                    continue
+                var i = Int(c & _IDX_MASK)
+                if n > _STICKY_MAX or _claim_bit(cells, g, i):
+                    item = i
+            if item >= 0:
                 var arg = Int(cells[_ARG].load())
                 UnsafePointer[FuncType, MutUntrackedOrigin](
                     unsafe_from_address=arg
-                )[](Int(c & _IDX_MASK))
+                )[](item)
                 _ = cells[1].fetch_add(1)
                 idle_start = perf_counter_ns()
                 polls = 0
@@ -260,6 +286,26 @@ async def _helper[FuncType: def(Int) -> None](
 
 
 @always_inline
+def _claim_bit(
+    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    gen: Int64,
+    i: Int,
+) -> Bool:
+    """Claim item `i` of job `gen` in the sticky mask (job generation << 40 |
+    one bit per claimed item). False when the item is taken or the job is
+    gone; the generation check keeps a late claim from marking an item of
+    the next job."""
+    var bit = Int64(1) << Int64(i)
+    while True:
+        var m = cells[_MASK].load()
+        if (m >> 40) != gen or (m & bit) != 0:
+            return False
+        var expected = m
+        if cells[_MASK].compare_exchange(expected, m | bit):
+            return True
+
+
+@always_inline
 def _spawn_helpers[FuncType: def(Int) -> None](
     tp: UnsafePointer[_TypePool, MutUntrackedOrigin],
     cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
@@ -271,9 +317,10 @@ def _spawn_helpers[FuncType: def(Int) -> None](
     var live = Int(tp[].live[].load())
     while live < max_helpers:
         _ = tp[].live[].fetch_add(1)
+        # Helper slots 1, 2, ... prefer items 1, 2, ...; the caller takes 0.
         tp[].tg[].create_task(
             _helper[FuncType](
-                cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns
+                cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns, live + 1
             )
         )
         live += 1
@@ -319,6 +366,7 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     cells[_ARG].store(Int64(Int(UnsafePointer(to=func))))
     cells[1].store(0)
     cells[3].store(tag)
+    cells[_MASK].store(gen << 40)
     # Publishing the claim word starts the job; the closure and the tag come
     # first.
     cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
@@ -327,10 +375,16 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     var mine = 0
     var topped_up = False
+    var sticky = num_workers <= _STICKY_MAX
+    if sticky and _claim_bit(cells, gen, 0):
+        func(0)
+        mine += 1
     while True:
         var i = _try_claim(cells, gen)
         if i < 0:
             break
+        if sticky and not _claim_bit(cells, gen, i):
+            continue
         func(i)
         mine += 1
         if not topped_up:

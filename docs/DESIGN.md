@@ -1120,6 +1120,31 @@ binaries (`mojo build`) and shared libraries keep the pool. The launcher
 detects the JIT with `dladdr`, which finds no loaded object for JIT memory.
 Benchmark the pool with built binaries: `mojo file.mojo` measures the plain
 launcher.
+### Sixth pass: sticky items
+
+Until now any thread could claim any item, so a given worker index landed on
+a different core from one call to the next, and its packed B panel and C slab
+sat in another core's L2 (both Fable consults on the f32 sq384 gap named
+this). Now the caller takes item 0 first and helper h takes item h first,
+both through a per-job claim mask tagged with the job's generation, and then
+everyone falls back to the shared counter. Over 6 alternating rounds against
+PR 120: f32 sq128/sq256/sq320 1.07-1.08x and decode 1.07x; f64
+sq256/sq320 1.07x; bf16 sq384 and sq512 1.11x, box512 1.23x; f16 sq256
+1.13x. Every other shape reads 0.96-1.04x. bf16 sq128, which runs
+serially, is bimodal on this VM (~670 or ~870 in either build).
+
+Two things measured on the way that did not ship:
+
+* f32 decode trails MKL only when B (90 MB) stays resident in the 260 MB
+  L3 between calls, as in the benchmark. Rotating four copies of B so it
+  streams from DRAM, as a real model's weights do, we lead or tie: f32
+  37-38 vs MKL 34-38 GFLOPS, f64 15 vs 14. Dropping the GEMV's software
+  prefetch wins 7-10% hot, but loses 10% (f32) and 24% (bf16) cold, so it
+  stays.
+* `madvise(MADV_HUGEPAGE)` for Matrix buffers of 4 MB and up: +2-5% on
+  the large shapes and +7% on cold f32 decode, but -4% on hot bf16 decode
+  over 12 rounds, so it is left out for now.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
