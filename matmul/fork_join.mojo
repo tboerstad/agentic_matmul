@@ -145,15 +145,18 @@ struct _SpinState(Movable):
     var pooled: Bool
 
     def __init__(out self):
-        var c = alloc[Int64](5)
-        for i in range(5):
+        var c = alloc[Int64](8, alignment=64)
+        for i in range(8):
             c[i] = 0
         self.cells = c.bitcast[Atomic[DType.int64]]()
         # The current call's closure address, in a heap cell that is never
         # freed: helpers get this pointer (and `cells`) as task arguments
         # and never read the _Global storage itself, which the runtime may
         # tear down at exit while a spawned helper has not started yet.
-        self.argp = alloc[UnsafePointer[UInt8, MutUntrackedOrigin]](1)
+        # On its own cache line: the claim word next to it is spun on.
+        self.argp = alloc[UnsafePointer[UInt8, MutUntrackedOrigin]](
+            8, alignment=64
+        )
         self.argp[] = alloc[UInt8](1)  # a placeholder until the first call
         self.pooled = _in_mapped_object()
         # TaskGroup cannot move, so it is built in place on the heap. It is
