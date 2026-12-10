@@ -72,6 +72,8 @@ comptime _IDX_MASK = (1 << _IDX_BITS) - 1
 # The yield epoch's cell of `_Shared`, on its own cache line, away from the
 # claim word that every call hammers.
 comptime _EPOCH = 8
+# The live call's closure address, next to the claim word.
+comptime _ARG = 4
 
 
 # --- The plain launcher (the fallback for overlapping calls) ----------------
@@ -108,15 +110,16 @@ struct _Shared(Movable):
     """State every caller and helper shares. cells[0] is the claim word (job
     generation << 40 | item count << 20 | next item), cells[1] the finished
     item count, cells[2] the call lock, cells[3] the closure-type tag of the
-    live job; on the next cache line, cells[_EPOCH] is the yield epoch
-    (bumped by `release_spin_pools`). `spin_ns` is how long an idle helper waits for the
-    next job; it is 0 under the JIT, where the pool is not used (see the
-    module docstring). `arg` points at the live call's closure, which lives
-    in the caller's frame; a helper reads it only while it holds a claimed
-    item of that call, so the frame is alive."""
+    live job, and cells[_ARG] the address of the live call's closure, which
+    lives in the caller's frame (a helper reads it only while it holds a
+    claimed item of that call, so the frame is alive). On the next cache
+    line, cells[_EPOCH] is the yield epoch (bumped by `release_spin_pools`).
+    The cells are heap memory that is never freed, so a helper may use them
+    after the runtime has gone. `spin_ns` is how long an idle helper waits
+    for the next job; it is 0 under the JIT, where the pool is not used (see
+    the module docstring)."""
 
     var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-    var arg: UnsafePointer[UInt8, MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: UInt
 
@@ -126,7 +129,6 @@ struct _Shared(Movable):
         for i in range(16):
             c[i] = 0
         self.cells = c.bitcast[Atomic[DType.int64]]()
-        self.arg = alloc[UInt8](1)  # a placeholder until the first call
         self.gen = 0
 
 
@@ -214,17 +216,20 @@ def _try_claim(
 
 
 async def _helper[FuncType: def(Int) -> None](
-    sh: UnsafePointer[_Shared, MutUntrackedOrigin],
+    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
     live: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
     tag: Int64,
     spawn_epoch: Int64,
+    spin_ns: UInt,
 ):
-    var cells = sh[].cells
-    var spin_ns = sh[].spin_ns
+    """One spinning helper. It touches only heap memory passed in (never a
+    `_Global`): a helper can start after `main` has returned and the
+    runtime has freed its globals."""
     var idle_start = perf_counter_ns()
     # The yield epoch this helper has seen, from its spawn (a helper can start
     # after a release it must still obey); a later bump sends it away.
     var epoch = spawn_epoch
+    var polls = 0
     while True:
         var c = cells[0].load()
         var open = Int(c & _IDX_MASK) < Int((c >> _IDX_BITS) & _IDX_MASK)
@@ -235,16 +240,46 @@ async def _helper[FuncType: def(Int) -> None](
                 break  # another closure type's job: hand the thread over
             var expected = c
             if cells[0].compare_exchange(expected, c + 1):
-                sh[].arg.bitcast[FuncType]()[](Int(c & _IDX_MASK))
+                # Read the epoch before reporting the item done: once the
+                # count is in, the caller may return and release the pool,
+                # and that bump must not be taken as already seen.
+                epoch = cells[_EPOCH].load()
+                var arg = Int(cells[_ARG].load())
+                UnsafePointer[FuncType, MutUntrackedOrigin](
+                    unsafe_from_address=arg
+                )[](Int(c & _IDX_MASK))
                 _ = cells[1].fetch_add(1)
                 idle_start = perf_counter_ns()
-                epoch = cells[_EPOCH].load()
+                polls = 0
             continue
-        if perf_counter_ns() - idle_start > spin_ns or cells[_EPOCH].load() != epoch:
+        if cells[_EPOCH].load() != epoch:
+            break
+        polls += 1
+        if polls & 63 == 0 and perf_counter_ns() - idle_start > spin_ns:
             break
         _pause()
     # Leaving is always safe: the caller claims every item no helper takes.
     _ = live[].fetch_sub(1)
+
+
+@always_inline
+def _spawn_helpers[FuncType: def(Int) -> None](
+    tp: UnsafePointer[_TypePool, MutUntrackedOrigin],
+    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    tag: Int64,
+    spin_ns: UInt,
+    max_helpers: Int,
+):
+    """Spawn helpers of this closure type until `max_helpers` are live."""
+    var live = Int(tp[].live[].load())
+    while live < max_helpers:
+        _ = tp[].live[].fetch_add(1)
+        tp[].tg[].create_task(
+            _helper[FuncType](
+                cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns
+            )
+        )
+        live += 1
 
 
 def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
@@ -264,7 +299,8 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     except:
         _fork_join_plain(func, num_workers)
         return
-    if sh[].spin_ns == 0:
+    var spin_ns = sh[].spin_ns
+    if spin_ns == 0:
         _fork_join_plain(func, num_workers)
         return
     var cells = sh[].cells
@@ -273,33 +309,35 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
         _fork_join_plain(func, num_workers)
         return
     var tag = Int64(Int(tp))
+    # Reap this type's finished helpers before the job starts, so the wait
+    # does not hold up a published job.
+    if tp[].live[].load() == 0:
+        tp[].tg[].wait()
     sh[].gen += 1
     var gen = sh[].gen & ((1 << 23) - 1)
-    sh[].arg = UnsafePointer[UInt8, MutUntrackedOrigin](
-        unsafe_from_address=Int(UnsafePointer(to=func))
-    )
+    cells[_ARG].store(Int64(Int(UnsafePointer(to=func))))
     cells[1].store(0)
     cells[3].store(tag)
-    # Publishing the claim word starts the job; `arg` and the tag come first.
+    # Publishing the claim word starts the job; the closure and the tag come
+    # first.
     cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
-    var live = Int(tp[].live[].load())
-    if live == 0:
-        tp[].tg[].wait()
     # Never more spinning helpers than the other cores.
     var max_helpers = min(num_workers, num_physical_cores()) - 1
-    while live < max_helpers:
-        _ = tp[].live[].fetch_add(1)
-        tp[].tg[].create_task(
-            _helper[FuncType](sh, tp[].live, tag, cells[_EPOCH].load())
-        )
-        live += 1
+    _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     var mine = 0
+    var topped_up = False
     while True:
         var i = _try_claim(cells, gen)
         if i < 0:
             break
         func(i)
         mine += 1
+        if not topped_up:
+            # A helper that timed out just as the job was published was
+            # counted live above but will not run it; replace it while
+            # items remain, or the caller runs them all alone.
+            topped_up = True
+            _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     while Int(cells[1].load()) + mine < num_workers:
         _pause()
     cells[2].store(0)
