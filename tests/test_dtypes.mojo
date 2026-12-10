@@ -14,7 +14,7 @@
 #
 # Run from the repo root: mojo -I . tests/test_dtypes.mojo
 from matmul import Matrix, matmul_dispatch
-from matmul.amx import amx_usable
+from matmul.amx import amx_f16_shape_ok, amx_usable
 from std.math import abs
 
 
@@ -187,7 +187,17 @@ def main() raises:
     # handling as bf16 above, behind the stricter f16 gate in
     # matmul/amx.mojo amx_f16_shape_ok: M >= 64, K >= 128, N >= 512 or
     # N >= 256 with K >= 1024). On a part without AMX-FP16 they run the
-    # AVX-512 routes and still must pass.
+    # AVX-512 routes and still must pass. The gate checks keep the labels
+    # honest; the print says which route this machine actually tested.
+    print("f16 AMX tile path active on this machine:", amx_usable[DType.float16]())
+    for s in [(64, 2064, 128), (64, 2063, 128), (64, 271, 1024), (96, 2048, 2048),
+              (64, 11007, 2048), (64, 520, 3071), (64, 520, 8192), (2081, 300, 4129),
+              (65, 1000, 333), (95, 2048, 129), (300, 300, 1100), (64, 2048, 2048)]:
+        if not amx_f16_shape_ok(s[0], s[1], s[2]):
+            raise Error("f16 AMX test shape is outside the gate")
+    for s in [(63, 2048, 2048), (1024, 2048, 96), (256, 256, 512)]:
+        if amx_f16_shape_ok(s[0], s[1], s[2]):
+            raise Error("f16 outside-gate test shape is inside the gate")
     check[DType.float16](64, 2064, 128, f16_amx_tol(128))   # AMX, 16-column N tail
     check[DType.float16](64, 2063, 128, f16_amx_tol(128))   # AMX, 15-column partial tail
     check[DType.float16](64, 271, 1024, f16_amx_tol(1024))   # AMX, 16 + 15 partial panels

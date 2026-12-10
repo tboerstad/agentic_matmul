@@ -558,10 +558,11 @@ def matmul_dispatch[
     var n = c.cols
     var k = a.cols
 
-    # bf16 on an AMX part: the tdpbf16ps tile kernel (docs/SOL.md idea 3),
-    # for any shape above the tiny cutoff with at least 8 rows (partial tiles
-    # are zero-padded). Every other dtype, machine, and shape falls through
-    # to the cascade unchanged.
+    # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
+    # tdpbf16ps for bf16 on any shape above the tiny cutoff with at least 8
+    # rows, tdpfp16ps for f16 inside the stricter amx_f16_shape_ok gate on
+    # AMX-FP16 parts (partial tiles are zero-padded). Every other dtype,
+    # machine, and shape falls through to the cascade unchanged.
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)

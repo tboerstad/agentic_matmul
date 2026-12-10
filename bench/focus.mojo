@@ -68,8 +68,8 @@ def round3(x: Float64) -> Float64:
 # judge a kernel by; the linalg ratio moves with the nightly and points at the
 # wrong work (docs/SOL.md), while a shape's % of SOL says how much of the machine is
 # left. A bf16 or f16 shape that the dispatch routes to the AMX tile kernel
-# is judged against the measured tdpbf16ps peak (tdpfp16ps runs at the same
-# rate), not the AVX-512 peak it would otherwise compute at (the same
+# is judged against the measured tdpbf16ps peak (assumed equal for
+# tdpfp16ps, which has the same issue rate on Granite Rapids; not measured), not the AVX-512 peak it would otherwise compute at (the same
 # amx_shape_ok_for + amx_usable gate the dispatch uses).
 def _uses_amx[dtype: DType](sol: MachineSol, m: Int, n: Int, k: Int) -> Bool:
     return (
@@ -100,12 +100,20 @@ def print_sol_banner[dtype: DType](sol: MachineSol):
         "L3", sol.l3_bytes // (1 << 20), "MB |",
         sol.cores, "cores",
     )
-    if sol.amx_peak > 0.0:
-        print(
-            "  AMX tile peak", Int(sol.amx_peak), "GFLOPS:",
-            "the compute ceiling for shapes the bf16/f16 dispatch routes to",
-            "the tile kernel (m >= 8, above the tiny cutoff).",
-        )
+    if sol.amx_peak > 0.0 and amx_usable[dtype]():
+        comptime if dtype == DType.float16:
+            print(
+                "  AMX tile peak", Int(sol.amx_peak), "GFLOPS (tdpbf16ps,",
+                "assumed equal for tdpfp16ps): the compute ceiling for f16",
+                "shapes inside amx_f16_shape_ok (M >= 64, K >= 128, N >= 512",
+                "or N >= 256 with K >= 1024, MNK >= 2^24).",
+            )
+        else:
+            print(
+                "  AMX tile peak", Int(sol.amx_peak), "GFLOPS:",
+                "the compute ceiling for shapes the bf16 dispatch routes to",
+                "the tile kernel (m >= 8, above the tiny cutoff).",
+            )
     print(
         "  (%SOL = dispatch GFLOPS / roofline; roofline = min(FMA peak,"
         " BW x arithmetic-intensity). Judge by %SOL, not the linalg ratio.)"

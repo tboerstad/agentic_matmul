@@ -327,7 +327,9 @@ def measure_sol[dtype: DType, WITH_AMX_BF16: Bool = False]() -> MachineSol:
     all-core FMA peak, L3 and DRAM read bandwidth, and the detected L3 size.
     WITH_AMX_BF16 additionally measures the tdpbf16ps tile peak (bf16 storage
     runs the AMX kernel on eligible shapes, so its compute ceiling is the tile
-    units, not the AVX-512 f32 pipes it computes in elsewhere)."""
+    units, not the AVX-512 f32 pipes it computes in elsewhere). f16 callers
+    use the same number as the tdpfp16ps ceiling on AMX-FP16 parts; that
+    equality is assumed, not measured here."""
     var amx = Float64(0)
     comptime if WITH_AMX_BF16:
         amx = amx_bf16_peak_gflops()

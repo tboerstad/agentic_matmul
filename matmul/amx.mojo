@@ -72,14 +72,18 @@ Using AMX at all needs a per-process opt-in from the kernel:
 in `amx_bf16_usable()`. Each worker invocation runs `ldtilecfg` (all 8 tiles
 16 rows x 64 bytes) and `tilerelease` around its j-tile range.
 
-The dispatch gate (`amx_shape_ok` + `amx_bf16_usable`, both checked in
-dispatch.matmul_dispatch) keeps every other dtype and machine byte-identical:
-this path runs only for bf16 with at least 8 rows, above the tiny cutoff, on
-a CPU that reports AMX-TILE + AMX-BF16 and grants the tile-data xstate.
+The dispatch gate (`amx_shape_ok_for[dtype]` + `amx_usable[dtype]`, both
+checked in dispatch.matmul_dispatch) keeps every other dtype and machine
+byte-identical. bf16 runs here with at least 8 rows above the tiny cutoff
+(`amx_shape_ok`) on a CPU that reports AMX-TILE + AMX-BF16 and grants the
+tile-data xstate. f16 runs here only inside the stricter `amx_f16_shape_ok`
+gate, on a CPU that also reports AMX-FP16, with a compile target that has the
+amx-fp16 feature; everywhere else f16 keeps its AVX-512 FP16 / f32 routes.
 
-Numerics: tdpbf16ps truncates the f32 products of each bf16 pair and adds
-them into the f32 accumulator per pair-step, which is not bit-identical to
-the AVX-512 path's sequential f32 FMA over k. tests/test_dtypes.mojo gates the
+Numerics: tdpbf16ps (bf16) and tdpfp16ps (f16) multiply each element pair,
+round the products to f32 and add them into the f32 accumulator per
+pair-step, which is not bit-identical to the AVX-512 path's sequential FMA
+over k. C is rounded from f32 to the storage dtype once, at the store. tests/test_dtypes.mojo gates the
 result against a naive f64 reference at the same tolerance as the f32
 compute path.
 """
@@ -261,7 +265,7 @@ def _tile_dpbf16ps[dst: Int, src_a: Int, src_b: Int]():
 @always_inline
 def _tile_dpfp16ps[dst: Int, src_a: Int, src_b: Int]():
     """tmm{dst} (16x16 f32) += tmm{src_a} (16x32 f16) * tmm{src_b} (32x16
-    f16, pair-interleaved)."""
+    f16, pair-interleaved). Only valid on an amx-fp16 compile target."""
     llvm_intrinsic["llvm.x86.tdpfp16ps", NoneType](
         Int8(dst), Int8(src_a), Int8(src_b)
     )
@@ -272,7 +276,11 @@ def _tile_dp[dtype: DType, dst: Int, src_a: Int, src_b: Int]():
     """The tile dot product for the storage dtype: tdpbf16ps for bf16,
     tdpfp16ps for f16. Both take the same pair-interleaved B layout."""
     comptime if dtype == DType.float16:
-        _tile_dpfp16ps[dst, src_a, src_b]()
+        # The kernel body is still elaborated on targets without amx-fp16
+        # (amx_bf16_gemm_geo returns before reaching it), so only emit the
+        # instruction where it can be selected.
+        comptime if _HAS_AMX_FP16_TARGET:
+            _tile_dpfp16ps[dst, src_a, src_b]()
     else:
         _tile_dpbf16ps[dst, src_a, src_b]()
 
@@ -586,9 +594,10 @@ def _amx_pad_k_tail[
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B on the AMX tile units. Caller guarantees (via the dispatch
-    gate) bf16 element type, `amx_shape_ok(m, n, k)`, and
-    `amx_bf16_usable()`."""
+    """C = A * B on the AMX tile units (tdpbf16ps for bf16, tdpfp16ps for
+    f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for[dtype]
+    (m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit the
+    tile op for `dtype` this is a no-op and C is left unwritten."""
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
 
