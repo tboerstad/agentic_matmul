@@ -1008,6 +1008,9 @@ Same boot against PyTorch 2.15 (oneDNN `brg_matmul` on `tdpfp16ps`): sq2048
 box512, sq300, sq320) stay on AVX-512 FP16 and trail oneDNN by 1.4-2.2x;
 those are the next f16 gap.
 
+(This is the first-pass gate. The second pass below widens it to N >= 128
+and MNK >= 2^23, which brings the small squares onto the tile kernel.)
+
 ### Second pass: fork_join launch, two workers for small products
 
 The small squares lost to oneDNN because the tile kernel launched its

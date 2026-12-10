@@ -387,12 +387,14 @@ def _amx_workers(m: Int, n: Int, k: Int) -> Int:
     this kernel, so a 128-cube GEMM is ~7 us of work while waking the
     workers costs 10-20 us: serial ran it 2x faster (525 vs 262 GFLOPS). The
     two tie at a 256-cube (m*n*k = 2^24) and the cores win from there, so
-    the cut sits one octave below the tie.
+    the cut sits one octave below the tie. (Measured with the old
+    `parallelize` launch.)
 
     Since the launch moved to `fork_join`, two workers beat four by 10-25%
     from 2^22 to 2^25 (64x512x512: 28 vs 33 us; 128x512x512: 39 vs 45 us):
     below 2^25 the shape is too small to feed four tile units, so those
-    shapes run on two."""
+    shapes run on two. This applies to bf16 as well (any M >= 8 in that
+    range)."""
     if m * n * k < (1 << 23):
         return 1
     if m * n * k < (1 << 25):
