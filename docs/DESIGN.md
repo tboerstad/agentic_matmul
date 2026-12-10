@@ -20,8 +20,11 @@ wash; the default keeps it). On a big SQUARE, A is as large as B/C and the 4×
 re-pack is a real cost (sq2048: ~134 MB of redundant pack traffic/call).
 `SHARED_A` packs A once up front (parallelized over i-panels) into a single
 buffer keyed `[i-panel][k][MR]`; it halves the packed-A footprint and removes
-the redundant packing. Enabled from the square-ish branch (and large-M
-wide/tall), so every byte-for-byte headline path is preserved.
+the redundant packing. The large-M bands have since moved to pack-B-only (A
+read from source); `SHARED_A` remains on the wide-N band for the widened
+dtypes (bf16, and f16 without avx512fp16), where the pack also widens A to
+f32 once, and on some 16-register routes. See "Wide-N heavy band, second
+pass".
 
 ## `KU=2` (not 4) on the 6×32 tile
 
@@ -88,6 +91,9 @@ boxes were the worst shapes in the whole sweep at peak):
 | 256x128x512 | 4 | 0.95-0.97 | 1.08-1.09 | 4 |
 | 512x256x256 | 2 | 0.90-0.91 | 0.91-0.93 | 4 |
 
+(Superseded: the no-pack tail now runs on a tile of the leftover height, so
+the route takes MR=6 at every M. See "Small cache-resident boxes" below.)
+
 The `M % 6` rule picks the faster tile in every measured box: MR=6 keeps the
 two M%6==0 squares (more ILP, no tail either way), MR=4 lifts the rest by
 removing the slow one-row tail. sq256 was the single worst shape in the robust
@@ -131,7 +137,7 @@ C-stored-once panel, the same the wide rungs use.
 
 ## `_l2_resident_kc`: a single C-stored-once panel (KC = min(K, 2048))
 
-The large-M **wide-N / tall-K** band (the `_wide_n` / `_tall_k` `m > 192` SHARED_A
+The large-M **wide-N / tall-K** band (the `_wide_n` / `_tall_k` `m > 192`
 branches) takes its KC from `_l2_resident_kc`. This used to size the packed-B tile
 (TILE_N x KC) at *half* the per-core L2 (the BLIS rule) — KC=1024 on a 1 MB/core
 L2, KC=2048 on a 2 MB/core L2 — and the `_wide_n` `m <= 288` rung was a hardcoded
@@ -306,8 +312,41 @@ the half-L2 rule below.
 In full `bench/focus.mojo` (10 epochs, 2σ) `dn-m512` goes **0.956 ± 0.011 LOSE →
 1.002 ± 0.006 tie** (dead parity with linalg), and no other f64 shape moves
 outside its band. The wide-N band measured a wash under the same treatment
-(up-m512 0.998×, oddN 0.996×) and keeps SHARED_A. Bit-identical
+on Machine A (up-m512 0.998×, oddN 0.996×) and kept SHARED_A until a later
+box showed a real gap (next section). Bit-identical
 (`test_dispatch` max_err 0.0, including tall-K M=257 N=575 K=1100).
+
+## Wide-N heavy band, second pass: pack-B-only
+
+On a 2.30 GHz 4-core AVX-512 Xeon (2 MB/core L2, 504 MB reported L3, KVM)
+the f64 wide-N `m > 192` band was the only consistent f64 deficit vs linalg
+(M512-g, up-m256, up-m512, oddN at 0.88-0.96 across three 10-epoch runs),
+while f32 sat at parity. `cpu_cache` reads this box correctly (L2 2 MB, so
+KC=2048 and TILE_N=32 as on Machine B). What the measurements showed:
+
+- KC and TILE_N leave the gap in place. Pack-B-only KC=4096 on M512-g (a single
+  1 MB panel) ran 0.969x ± 0.009 vs KC=2048; TILE_N=64 tied TILE_N=32.
+- The B pack is 7-13% of a call (single thread: 21 of 288 ms at up-m512, 20
+  of 155 ms at up-m256) at the same rate for any TILE_N, and the `SHARED_A`
+  pre-pack itself is under 1 ms. Neither explains the gap.
+- The micro-kernel is slower on packed A. Compute-only on one core (B
+  already packed, paired over 40 reps) took 1.09-1.12x as long on a packed A
+  panel as on A read from source at M=512, K=2048 (A is 8 MB and streams
+  from L3), and 0.97x at M=48 (A fits L2). The inner loops are the same
+  instruction mix (24 FMAs, 4 B loads and 6 broadcasts per K-step), so the
+  difference is on the memory side: one contiguous A stream vs MR row
+  streams.
+
+So the f64/f32 rung now reads A from source (`SHARED_A=False, PACK_A=False`),
+the treatment the square-ish and tall-K heavy bands already use; KC and
+TILE_N are unchanged. The widened dtypes keep `SHARED_A`. Paired interleaved
+A/B on that box (20 epochs × peak-of-8, new/old per epoch, ± standard
+error): f64 M512-g 1.076 ± 0.017, up-m256 1.066 ± 0.013, up-m512 1.082 ±
+0.015, oddN 1.078 ± 0.015, which took all four to 1.01-1.04 vs linalg. A
+second run, with the box's memory side contended (every shape about 20%
+slower), gave 1.042, 1.026, 1.000 and 1.035. f32 (14 epochs) 1.01-1.04, no
+loss. Machine A measured this change as a wash (previous section); Machine B
+has not re-measured it. Bit-identical (`test_dispatch` max_err 0.0).
 
 ## Half-L2 packed-B tile (the f32 KC=4096 cliff)
 
@@ -559,6 +598,57 @@ Bit-identical: same FMA order per element, the zero columns contribute
 nothing (`test_dispatch` max_err 0.0 across remainder widths, including the
 N=519..575 sweep that exercises every masked-column width on the square-ish
 branch).
+
+## Small cache-resident boxes: launcher and leftover tiles
+
+The 0.1-1 ms boxes (sq256..sq512, 512x128x512, sq300, sq320) were split into
+launch, pack and compute per worker on the 4-core 2.30 GHz Xeon (timestamps
+inside the worker closures). In the best reps a worker computed at the
+single-thread rate (f64 ~90 GFLOPS per core, f32 ~170-185), the B pack took
+3-8% of a worker's time, and the rest was the launcher: under `parallelize`
+the workers started 6-20 us after the call and the caller returned 3-10 us
+after the last one finished. Single-thread, the work itself matches MKL's
+single-thread dgemm/sgemm within a few % on these shapes, so the gap to MKL
+at 4 threads is in launching and joining the workers (MKL keeps its threads
+spinning between calls; this package does not spin).
+
+Four changes, all bit-identical:
+
+1. `packed_gemm` launches through `fork_join` (both the worker launch and the
+   SHARED_A pre-pack). It was the last driver on `parallelize`.
+2. `partial_n_microkernel` runs a tile only as wide as the vectors the live
+   columns touch: f64 sq300's 12-wide last column runs 2 of 4 vectors, f32
+   sq300's 44-wide one 3 of 4. `pack_b_only_2d` splits its grid by that
+   vector work, so the worker owning the narrow column takes more tiles.
+3. `masked_microkernel` (the M-remainder tile) runs a tile of exactly the
+   leftover height, so a 2-row tail costs 2 rows of FMAs where it cost MR.
+4. `nopack_gemm` gives each core ceildiv(M, cores) rows and ends the band on
+   a tile of the leftover height, so the small box takes MR=6 at every M
+   (the MR=4 fallback of "_nopack_gemm MR" above existed only because the
+   tail ran one row at a time). The block helper stays out of line: inlining
+   it slowed the ragged-N tail rows of 50x50x50 by about 5%.
+
+Single-core total work (taskset to one CPU, all workers time-sliced, which
+isolates the work from the launch), new / old, 10 epochs: f64 sq300 1.046,
+sq256 1.015, sq128 1.074, 128x512x256 1.029; f32 sq256 1.088, sq300 1.046,
+sq320 1.022; f64 sq384/sq320/box512 and f32 sq512/box512 within 1%.
+
+Paired interleaved A/B on 4 cores vs the previous commit (old/new in one
+process, per-epoch peak over 30 reps, mean +/- standard error over 30
+epochs; this VM swung 30% in absolute GFLOPS during the session):
+
+| Shape | f64 | f32 |
+|---|---|---|
+| sq256 | 1.066 +/- 0.023 | 1.053 +/- 0.019 |
+| sq384 | 1.075 +/- 0.017 | 0.996 +/- 0.017 |
+| 512x128x512 | 1.148 +/- 0.021 | 0.973 +/- 0.024 |
+| sq300 | 1.062 +/- 0.026 | 1.070 +/- 0.033 |
+| sq320 | 0.998 +/- 0.020 | 0.992 +/- 0.016 |
+| sq512 | 1.040 +/- 0.009 | 1.052 +/- 0.014 |
+
+Repeat runs with more reps put f32 512x128x512 at 0.98-1.00 (a tie) and f32
+sq320 at 1.00-1.03. The multi-ms shapes (sq1024, sq2048, the up/down
+projections, M512-g, oddN, prefill) were ties in both dtypes.
 
 ## bf16: keep bf16 storage, compute in f32 (`compute_dtype`)
 

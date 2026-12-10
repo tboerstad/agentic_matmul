@@ -240,9 +240,11 @@ def _small_box[
     partial-panel microkernel keeps the remainder at full register-tile
     throughput.
 
-    The genuinely small clean-N boxes keep the no-pack M-parallel kernel:
-    MR=6 (24 accumulators, deepest ILP) when it divides M with no tail, else
-    MR=4. docs/DESIGN.md "_nopack_gemm MR" and "Small-box f32 routing".
+    The genuinely small clean-N boxes keep the no-pack M-parallel kernel at
+    MR=6 (24 accumulators, deepest ILP) for every M: its row-band tail runs
+    on a register tile of the leftover height, so an M that 6 does not
+    divide no longer needs the 16-accumulator MR=4 tile. docs/DESIGN.md
+    "_nopack_gemm MR" and "Small-box f32 routing".
 
     Everything above is the 32-register routing. On 16-register x86 the whole
     band takes one route: the pack-B-only 2D grid at the 12-accumulator tile
@@ -265,7 +267,6 @@ def _small_box[
             else:
                 pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
     else:
-        var m = a.rows
         var n = c.cols
         var k = a.cols
         # Compute-dtype bytes, like _box_fits_l2, so bf16 routes as f32 here too.
@@ -275,10 +276,8 @@ def _small_box[
             _square_ish(c, a, b)
         elif n_rem * 8 >= n:
             _square_ish(c, a, b)
-        elif m % 6 == 0:
-            nopack_gemm[dtype, 6, 4](c, a, b)
         else:
-            nopack_gemm[dtype, 4, 4](c, a, b)
+            nopack_gemm[dtype, 6, 4](c, a, b)
 
 
 @always_inline
@@ -344,9 +343,13 @@ def _wide_n[
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Wide-N (N >= K, up-proj-like): the N-balanced 6x32 tile (TILE_N=8*NELTS).
     The older 8x24 tile only for very wide N with tiny M. Small M packs A per
-    worker; past the M~192 crossover SHARED_A with a cache-aware KC
-    (L2-resident packed-B tile) on the finer TILE_N=4*NELTS, the same
-    heavy-band tile the tall-K branch uses: 2x more j-tiles for a tighter
+    worker; past the M~192 crossover pack-B-only (SHARED_A for the widened
+    dtypes) with a cache-aware KC (L2-resident packed-B tile) on the finer
+    TILE_N=4*NELTS, the same heavy-band tile the tall-K branch uses. Once A
+    outgrows the L2 and streams from L3, the micro-kernel ran 5-9% slower per
+    core on a packed A panel than on A read from source (2.30 GHz Xeon; a
+    wash on Machine A). docs/DESIGN.md "Wide-N heavy band, second pass".
+    The finer tile gives 2x more j-tiles for a tighter
     worker makespan (f32's doubled NR left N=11008 at 86 wide tiles, 21.5 per
     core, a ~2-3% straggler tax the f64 sweeps never saw) and a packed-B tile
     at half the L2 instead of all of it. docs/DESIGN.md "Wide-N heavy
@@ -428,9 +431,12 @@ def _wide_n[
         elif m <= 192:
             _prefill[dtype, 256, 8 * NELTS](c, a, b)
         else:
-            # m > 192: SHARED_A + a single C-stored-once k-panel (KC = min(K, cap)
-            # at the detected L2, see _l2_resident_kc) on the finer heavy-band tile.
-            _prefill_kc[dtype, 4 * NELTS, True](
+            # m > 192: a single C-stored-once k-panel (KC = min(K, cap) at the
+            # detected L2, see _l2_resident_kc) on the finer heavy-band tile.
+            # f64 and f32 pack only B and read A from source, like the square-ish
+            # and tall-K heavy bands. The widened dtypes keep the shared A pack,
+            # so A is widened to f32 once.
+            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN](
                 c, a, b, _l2_resident_kc[dtype](4 * NELTS, k)
             )
 
