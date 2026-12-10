@@ -193,7 +193,7 @@ def main() raises:
     for s in [(64, 2064, 128), (64, 2063, 128), (64, 271, 1024), (96, 2048, 2048),
               (64, 11007, 2048), (64, 520, 3071), (64, 520, 8192), (2081, 300, 4129),
               (65, 1000, 333), (95, 2048, 129), (300, 300, 1100), (64, 2048, 2048),
-              (256, 256, 512), (300, 300, 300), (129, 130, 517)]:
+              (256, 256, 512), (256, 256, 496), (300, 300, 300), (129, 130, 517)]:
         if not amx_f16_shape_ok(s[0], s[1], s[2]):
             raise Error("f16 AMX test shape is outside the gate")
     for s in [(63, 2048, 2048), (1024, 2048, 96), (64, 64, 4096), (64, 256, 256)]:
@@ -216,8 +216,9 @@ def main() raises:
     check[DType.float16](1024, 2048, 96, 0.01)  # K below 128
     check[DType.float16](64, 64, 4096, 0.07)    # N below 128 (native f16 sum, deep K)
     check[DType.float16](64, 256, 256, 0.01)    # product below 2^23
-    # Small threaded shapes (2 workers below 2^25) with every tail.
-    check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2 workers
+    # Small threaded shapes (2 workers from 2^23 to below 2^25) with every tail.
+    check[DType.float16](256, 256, 496, f16_amx_tol(496))   # AMX, 2 workers, top of the range
+    check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2^25 exactly: first 4-worker product
     check[DType.float16](300, 300, 300, f16_amx_tol(300))   # AMX, 2 workers, all tails
     check[DType.float16](129, 130, 517, f16_amx_tol(517))   # AMX, 2 workers, odd tails
     print("all passed")
