@@ -1,18 +1,32 @@
-# Correctness of the fork-join launchers: every index runs exactly once, over
-# many back-to-back calls (helpers reused while spinning) and calls spaced
-# past the spin window (helpers respawned).
+# Correctness of the fork-join launcher: every index runs exactly once, over
+# many back-to-back calls (helpers reused while spinning), calls spaced past
+# the spin window (helpers respawned), calls that alternate closure types and
+# release_spin_pools (helpers told to stand down), and items long enough that
+# helpers, not just the caller, claim work.
 #
-# Run from the repo root: mojo -I . tests/test_fork_join.mojo
-from matmul.fork_join import fork_join
-from std.time import sleep
+# Under the JIT the launcher never uses its pool (see matmul/fork_join.mojo),
+# so build this test to exercise the pool:
+#   mojo build -I . -o /tmp/test_fork_join tests/test_fork_join.mojo && /tmp/test_fork_join
+# Run from the repo root: mojo -I . tests/test_fork_join.mojo (plain path only)
+from matmul.fork_join import fork_join, release_spin_pools
+from std.atomic import Atomic
+from std.time import perf_counter_ns, sleep
 
 
-def check_once(n: Int, spaced: Bool) raises:
-    var hits = List[Int](length=n, fill=0)
-    var p = hits.unsafe_ptr()
+def busy(ns: Int):
+    var t0 = perf_counter_ns()
+    while perf_counter_ns() - t0 < UInt(ns):
+        pass
 
-    def w(i: Int) {read p}:
-        p[i] += 1
+
+def check_once(n: Int, work_ns: Int, spaced: Bool) raises:
+    var hits = List[Int64](length=n, fill=0)
+    var p = hits.unsafe_ptr().bitcast[Atomic[DType.int64]]()
+
+    def w(i: Int) {read p, read work_ns}:
+        _ = p[i].fetch_add(1)
+        if work_ns > 0:
+            busy(work_ns)
 
     fork_join(w, n)
     for i in range(n):
@@ -22,19 +36,21 @@ def check_once(n: Int, spaced: Bool) raises:
         sleep(0.001)
 
 
-def check_two_types(n: Int) raises:
+def check_two_types(n: Int, work_ns: Int) raises:
     """Two closure types back to back: the helpers of the first must hand
     their threads to the second."""
-    var hits = List[Int](length=n, fill=0)
-    var p = hits.unsafe_ptr()
-    var sum = List[Int](length=n, fill=0)
-    var q = sum.unsafe_ptr()
+    var hits = List[Int64](length=n, fill=0)
+    var p = hits.unsafe_ptr().bitcast[Atomic[DType.int64]]()
+    var sum = List[Int64](length=n, fill=0)
+    var q = sum.unsafe_ptr().bitcast[Atomic[DType.int64]]()
 
-    def w1(i: Int) {read p}:
-        p[i] += 1
+    def w1(i: Int) {read p, read work_ns}:
+        _ = p[i].fetch_add(1)
+        if work_ns > 0:
+            busy(work_ns)
 
     def w2(i: Int) {read q, read p}:
-        q[i] += p[i] * 10
+        _ = q[i].fetch_add(p[i].load() * 10)
 
     fork_join(w1, n)
     fork_join(w2, n)
@@ -45,10 +61,18 @@ def check_two_types(n: Int) raises:
 
 def main() raises:
     for rep in range(5000):
-        check_two_types(1 + rep % 7)
+        check_two_types(1 + rep % 7, 0)
     print("two types ok")
     for rep in range(20000):
-        check_once(1 + rep % 9, False)
+        check_once(1 + rep % 9, 0, False)
+    for rep in range(2000):
+        check_once(1 + rep % 9, 5000, False)
     for _ in range(200):
-        check_once(4, True)
+        check_once(4, 2000, True)
+    # Closure types and stand-down requests interleaved: results stay exact.
+    for rep in range(3000):
+        check_once(4, 3000, False)
+        check_two_types(1 + rep % 6, 3000)
+        if rep % 7 == 0:
+            release_spin_pools()
     print("all passed")
