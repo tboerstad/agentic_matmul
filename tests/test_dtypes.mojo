@@ -171,4 +171,25 @@ def main() raises:
     check[DType.float16](200, 1024, 512, 0.01)  # wide-N small box, shared A
     check[DType.float16](6, 2048, 512, 0.01)    # M = 6 wide-N small box
     check[DType.float16](6, 301, 2050, 0.01)    # M = 6 tall-K, N and K tails
+    # AMX-FP16 tile-kernel shapes (tdpfp16ps, same kernel and edge
+    # handling as bf16 above, behind the stricter f16 gate in
+    # matmul/amx.mojo amx_f16_shape_ok: M >= 64, K >= 128, N >= 512 or
+    # N >= 256 with K >= 1024). On a part without AMX-FP16 they run the
+    # AVX-512 routes and still must pass.
+    check[DType.float16](64, 2064, 128, 0.01)   # AMX, 16-column N tail
+    check[DType.float16](64, 2063, 128, 0.01)   # AMX, 15-column partial tail
+    check[DType.float16](64, 271, 1024, 0.01)   # AMX, 16 + 15 partial panels
+    check[DType.float16](96, 2048, 2048, 0.01)  # AMX, prefill-like
+    check[DType.float16](64, 11007, 2048, 0.01) # AMX, short last group + tail
+    check[DType.float16](64, 520, 3071, 0.01)   # AMX, deepest single K block, K tail
+    check[DType.float16](64, 520, 8192, 0.01)   # AMX, 4 K blocks, 8-col tail
+    check[DType.float16](2081, 300, 4129, 0.01) # AMX, M blocks + 1-row tail block
+    check[DType.float16](65, 1000, 333, 0.01)   # AMX, 1-row A tail, odd K
+    check[DType.float16](95, 2048, 129, 0.01)   # AMX, 31-row A tail, K tail of 1
+    check[DType.float16](300, 300, 1100, 0.01)  # AMX, N=300 deep-K branch, all tails
+    check[DType.float16](64, 2048, 2048, 0.01)  # AMX, smallest M the gate takes
+    # Just outside the f16 gate: these keep the AVX-512 FP16 routes.
+    check[DType.float16](63, 2048, 2048, 0.01)  # M below 64
+    check[DType.float16](1024, 2048, 96, 0.01)  # K below 128
+    check[DType.float16](256, 256, 512, 0.01)   # N=256 with shallow K
     print("all passed")

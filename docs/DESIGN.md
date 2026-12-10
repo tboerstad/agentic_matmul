@@ -978,6 +978,36 @@ The before/after table (committed kernel and new kernel interleaved in one
 process) is in SOL.md idea 3: 1000-cube 8.6x, sq300 3.3x, sq128 2.3x,
 dn-m512 1.39x, prefill 1.19x, nothing lost outside noise.
 
+## AMX fp16: the same tile kernel with tdpfp16ps
+
+Granite Rapids adds AMX-FP16: `tdpfp16ps` takes f16 tiles in the same
+pair-interleaved layout as `tdpbf16ps` and accumulates in f32 at the same
+rate. So f16 reuses `amx_bf16_gemm` unchanged; only the tile FMA
+(`_tile_dp[dtype]`) and the machine gate differ. AMX-FP16 is cpuid leaf 7
+subleaf 1 EAX bit 21; some hypervisors hide `amx_fp16` from /proc/cpuinfo,
+so cpuid is the check (`amx_fp16_usable`). The intrinsic needs the
+`amx-fp16` target feature, so on older AMX parts the f16 path compiles out.
+
+The shape gate is stricter than bf16's (`amx_f16_shape_ok`): f16 already
+has native AVX-512 FP16 kernels, about twice as fast as the widened bf16
+routes, so the tile kernel loses on small work. Same-process A/B against
+main on the 4-core 2.30 GHz Granite Rapids VM (new/old, 10 epochs):
+
+| Region | new/old |
+|---|---|
+| M=8 / M=16 on a 2048-square B | 0.53x / 0.71x (kept on AVX-512) |
+| M=48, N=11008, K=256 | 0.77x (kept on AVX-512) |
+| K=16 / 32 / 64 on 2048x2048 C | 0.35x / 0.58x / 1.00x (kept) |
+| N=64, M>=64 (2 of 4 cores busy) | 0.64-0.72x (kept) |
+| M>=64, K>=128, N>=512 or N>=256 with K>=1024, MNK>=2^24 | 1.0-3.6x, no LOSE over 95 shapes |
+| sq2048 / up-m512 / dn-m512 / oddN | 2.47x / 2.04x / 2.15x / 1.96x |
+
+Same boot against PyTorch 2.15 (oneDNN `brg_matmul` on `tdpfp16ps`): sq2048
+0.99x, up-m512 0.97x, sq1024 0.91x, prefill 0.92x, M512-g and up-m256
+0.84-0.85x, dn-m512 1.26x, oddN 1.15x. The small squares (sq256 to sq384,
+box512, sq300, sq320) stay on AVX-512 FP16 and trail oneDNN by 1.4-2.2x;
+those are the next f16 gap.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:

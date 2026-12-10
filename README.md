@@ -42,6 +42,12 @@ the 2.10 GHz 4-core Granite Rapids box; the j-tile grouping alone was
 1.4-1.7x over the first tile kernel, see docs/DESIGN.md "AMX bf16", third
 pass).
 
+On parts with AMX-FP16 (Granite Rapids) f16 runs the same tile kernel with
+`tdpfp16ps`, for M >= 64, K >= 128 and N >= 512 (or N >= 256 with K >= 1024):
+2.0-2.5x the AVX-512 FP16 path on the large shapes (sq2048 ~3.3 TFLOPS), level
+with PyTorch/oneDNN there. Smaller f16 shapes keep the AVX-512 FP16 routes,
+which beat the tile kernel below that gate (docs/DESIGN.md "AMX fp16").
+
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and
 `6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`).
@@ -100,7 +106,7 @@ matmul/           the library (a Mojo package)
   packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
   gemv.mojo         decode_gemv (M = 1)
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
-  amx.mojo          Intel AMX bf16 tile kernel (tdpbf16ps)
+  amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
   matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on
   tile.mojo         Tile, a zero-cost window into a row-major buffer
   cpu_cache.mojo    memoized cpuid L2/L3 detection

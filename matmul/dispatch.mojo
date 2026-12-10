@@ -8,7 +8,7 @@ SHARED_A) that measured fastest for its shape band; the measurement tables
 behind every pick live in README.md and docs/DESIGN.md.
 """
 
-from matmul.amx import amx_bf16_gemm, amx_bf16_usable, amx_shape_ok
+from matmul.amx import amx_bf16_gemm, amx_shape_ok_for, amx_usable
 from matmul.cpu_cache import l2_cache_size
 from matmul.gemv import decode_gemv
 from matmul.matrix import Matrix
@@ -511,6 +511,9 @@ def matmul_dispatch[
     32-register pick (AVX-512, NEON), tuned on a 4-core AVX-512 Xeon in f64:
 
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel
+        f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
+                                               N >= 512 or N >= 256 with
+                                               K >= 1024, M*N*K >= 2^24)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
@@ -559,8 +562,8 @@ def matmul_dispatch[
     # for any shape above the tiny cutoff with at least 8 rows (partial tiles
     # are zero-padded). Every other dtype, machine, and shape falls through
     # to the cascade unchanged.
-    comptime if dtype == DType.bfloat16:
-        if amx_shape_ok(m, n, k) and amx_bf16_usable():
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
+        if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
             return
 
