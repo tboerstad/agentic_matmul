@@ -1052,6 +1052,20 @@ calls) does not work for this launcher: with two spinning pools in one
 process it favored whichever side was labeled new by 1.3-1.9x on identical
 code. Judge launcher changes across processes.
 
+### Fourth pass: split M when C rows straddle cache lines
+
+sq300 ran 1.5x slower than sq320 for the same padded tile work. With N
+split across workers, the boundary between two workers' columns falls
+inside every C row, and when a row is not a whole number of 64-byte lines
+(N=300 is 600 bytes) the line across that boundary is written by both
+workers in every row. On 4 cores, 320x300x320 took 33-38 us vs 18 us for
+320x320x320. `_amx_split_m` gives the workers row blocks instead when the
+C rows are misaligned, each worker has at least one A block, and B packs
+into a quarter of the L2 (every worker packs all of B in that mode).
+Kernel alone: 320x300x320 33 -> 25 us, sq300 45 -> 32 us. With aligned
+rows the N split stays ahead (sq320 19 vs 24 us). Alternating processes, 4
+rounds: sq300 1.30x, every other focus shape 0.96-1.09x.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:

@@ -359,6 +359,27 @@ def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
     return (_AMX_KC_TALL, max(1, budget // (_AMX_KC_TALL * 64)), 64)
 
 
+def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """Whether the workers split M instead of N. Splitting N puts the
+    boundary between two workers' columns inside a C row, and when a C row is
+    not a whole number of cache lines (N * 2 bytes not a multiple of 64) the
+    line that straddles that boundary is written by both workers in every
+    row: the line ping-pongs between their caches. On a 4-core Emerald
+    Rapids that doubled 320x300x320 (18 -> 33-38 us) and made sq300 1.5x
+    slower than sq320. Splitting M gives each worker whole rows (a 32-row
+    block of C ends on a line boundary whenever 32 rows do), at the price of
+    every worker packing all of B. So split M only when C rows are
+    misaligned, each worker gets at least one A block, and B is small (packed
+    per worker in at most a quarter of the L2): 320x300x320 33 -> 25 us,
+    sq300 45 -> 32 us. With aligned rows the N split stays ahead (sq320 19
+    vs 24 us)."""
+    if (n * 2) % 64 == 0 or ceildiv(m, 32) < workers:
+        return False
+    var l2 = l2_cache_size()
+    var budget = l2 // 4 if l2 > 0 else 512 * 1024
+    return k * n * 2 <= budget
+
+
 def _amx_workers(m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape on: all cores, or the calling thread
     alone for a small product. One core's tile unit runs about 1 TFLOPS in
@@ -647,7 +668,10 @@ def amx_bf16_gemm_geo[
     var num_workers = workers_req
     if num_workers <= 0:
         num_workers = _amx_workers(m, n, k)
-    var per = ceildiv(num_j_tiles, num_workers)
+    var mblocks0 = ceildiv(m, 32)
+    var split_m = num_workers > 1 and _amx_split_m(m, n, k, num_workers)
+    var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
+    var mper = ceildiv(mblocks0, num_workers) if split_m else mblocks0
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
     # A from a zero-padded copy.
@@ -685,10 +709,12 @@ def amx_bf16_gemm_geo[
     if m_rem > 0:
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
-        var jt0 = worker_id * per
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read mper, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
+        var jt0 = 0 if split_m else worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
-        if jt0 >= num_j_tiles:
+        var mb0 = worker_id * mper if split_m else 0
+        var mb1 = min(mb0 + mper, mblocks)
+        if jt0 >= num_j_tiles or mb0 >= mblocks:
             return
 
         var bp = bp_buf + worker_id * bp_per_worker
@@ -702,14 +728,14 @@ def amx_bf16_gemm_geo[
         var jg = jt0
         while jg < jt1:
             var tiles = min(group, jt1 - jg)
-            for ic in range(0, mblocks, mbb):
-                var ic1 = min(ic + mbb, mblocks)
+            for ic in range(mb0, mb1, mbb):
+                var ic1 = min(ic + mbb, mb1)
                 for kb in range(num_kblocks):
                     var k0 = kb * kc_len
                     var kc = min(kc_len, kp - k0)
                     # A single K block is packed once per group and reused
                     # by every M block; K blocks are repacked per M block.
-                    if num_kblocks > 1 or ic == 0:
+                    if num_kblocks > 1 or ic == mb0:
                         _pack_vnni_group(
                             b_view, bp, jg * 32, n, k0, kc, tile_elems, tiles
                         )
