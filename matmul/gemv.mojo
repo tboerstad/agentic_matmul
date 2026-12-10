@@ -2,7 +2,8 @@
 
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
-from std.algorithm.functional import parallelize, vectorize
+from std.algorithm.functional import vectorize
+from matmul.fork_join import fork_join
 from std.math import ceildiv
 from std.memory import memset_zero
 from std.memory.unsafe_pointer import alloc
@@ -151,5 +152,5 @@ def decode_gemv[
                         p += 1
                 jb += sub
 
-    parallelize(worker, nw, nw)
+    fork_join(worker, nw)
     c_stage.free()
