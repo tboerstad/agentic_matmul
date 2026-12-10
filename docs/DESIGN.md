@@ -1055,6 +1055,18 @@ calls) does not work for this launcher: with two spinning pools in one
 process it favored whichever side was labeled new by 1.3-1.9x on identical
 code. Judge launcher changes across processes.
 
+The likely cause, found in review: spinning helpers are runtime tasks, so
+while they spin they hold the runtime's worker threads, and any other
+parallel launch in that 0.5 ms window (a `fork_join`, `parallelize`, the
+other pool) queues behind them. With 4 x 20 us items on the 4-core Granite
+Rapids VM, a `fork_join` straight after a spin call took 83 us against 28
+us once fixed. The fix is a process-wide yield epoch: `release_spin_pools()`
+bumps it whenever a helper is live, `fork_join`, the non-AMX parallel
+routes of `matmul_dispatch` and every other pool's call invoke it, and idle
+helpers of a pool that did not set the latest epoch leave at once. Code
+outside this package that starts its own parallel work right after an AMX
+matmul should call `release_spin_pools()` first.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
