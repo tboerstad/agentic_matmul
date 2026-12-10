@@ -284,7 +284,12 @@ def fork_join_spin[
     cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
     var live = Int(cells[2].load())
     if live == 0:
+        # Every helper has left: reap them, then start a fresh group. A
+        # TaskGroup keeps its finished tasks' records until destroyed, so a
+        # long-lived one grew ~250 B per respawning call.
         st[].tg[].wait()
+        st[].tg.destroy_pointee()
+        __get_address_as_uninit_lvalue(st[].tg._mlir_value) = TaskGroup()
     # Never more spinning helpers than the other cores.
     var max_helpers = min(num_workers, num_physical_cores()) - 1
     while live < max_helpers:
