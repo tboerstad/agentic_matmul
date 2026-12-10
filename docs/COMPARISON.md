@@ -1,3 +1,68 @@
+# Competitors on Granite Rapids (2026-12-10)
+
+`bench/competitors.py` runs OpenBLAS (NumPy 2.5.5, scipy-openblas 0.3.34), Intel
+MKL 2026.2 (cblas via ctypes) and PyTorch 2.15 (oneDNN) on the 16
+`bench/focus.mojo` shapes in f64, f32, bf16 and f16. Machine: Xeon @ 2.30 GHz,
+CPU model 173 (Granite Rapids), 4 cores, KVM, 8 MB L2 total, 504 MB L3, AMX
+with bf16 **and fp16** (`amx_fp16` is hidden from `/proc/cpuinfo` under this
+hypervisor, but oneDNN detects it and runs `brg_matmul:avx10_1_512_amx_fp16`).
+`sol/run.sh` in the same boot: f64 FMA peak 365-420 GFLOPS, f32 743-817.
+
+Two rounds, each library and dtype in its own process, 4 epochs x peak of 10
+reps per round. Cells are the median of the 8 epoch peaks; the run-to-run
+stdev on this VM is 5-25%, so differences under ~15% are noise.
+`python bench/competitors_summary.py runs.jsonl` prints the full table with
+stdevs.
+
+The Mojo toolchain could not be installed in this sandbox (whl.modular.com was
+blocked), so the "ours" column is the latest recorded `bench/focus.mojo` mean
+for that dtype from docs/SOL.md, from a different boot. Read it as a rough
+guide; a confirmed win or loss needs both kernels in the same boot.
+
+| Shape | f64 ours | f64 best competitor | f16 ours | f16 MKL | f16 torch | bf16 ours | bf16 MKL | bf16 torch |
+|---|---|---|---|---|---|---|---|---|
+| decode | 18-25 | 12 (MKL) | 93 | 18 | 40 | 42 | 66 | 39 |
+| prefill | 237 | 234 (MKL, torch) | 850 | 1220 | 1514 | 1426-1689 | 1428 | 1534 |
+| sq1024 | 299 | 289 (torch) | 1021 | 1882 | **3628** | 2764 | 2040 | 3395 |
+| sq2048 | 302 | 294 (NumPy) | 1014 | 2097 | **3925** | 3342 | 2522 | 3564 |
+| M512-g | 268 | 283 (NumPy) | | 1785 | 3179 | 2041-2478 | 1872 | 2887 |
+| dn-m512 | 282 | 282 (NumPy) | | 1721 | 2933 | 1914-2308 | 1717 | 2692 |
+| sq128 | 157 | 210 (torch) | | 318 | 178 | 698 | 407 | 183 |
+
+Full competitor medians (GFLOPS):
+
+| Shape | f64 NumPy | f64 MKL | f64 torch | f32 NumPy | f32 MKL | f32 torch | bf16 MKL | bf16 torch | f16 MKL | f16 torch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| decode | 10 | 12 | 11 | 33 | 35 | 34 | 66 | 39 | 18 | 40 |
+| prefill | 218 | 234 | 234 | 291 | 476 | 458 | 1428 | 1534 | 1220 | 1514 |
+| sq512 | 237 | 273 | 262 | 373 | 633 | 565 | 2008 | 2783 | 2607 | 2642 |
+| sq1024 | 281 | 272 | 289 | 538 | 573 | 516 | 2040 | 3395 | 1882 | 3628 |
+| sq2048 | 294 | 286 | 288 | 590 | 501 | 572 | 2522 | 3564 | 2097 | 3925 |
+| M512-g | 283 | 245 | 245 | 519 | 481 | 547 | 1872 | 2887 | 1785 | 3179 |
+| up-m256 | 262 | 245 | 235 | 462 | 458 | 514 | 2678 | 2289 | 1958 | 2623 |
+| up-m512 | 282 | 266 | 272 | 538 | 530 | 561 | 1853 | 2461 | 1755 | 2936 |
+| dn-m512 | 282 | 248 | 256 | 529 | 452 | 501 | 1717 | 2692 | 1721 | 2933 |
+| sq128 | 89 | 178 | 210 | 176 | 278 | 291 | 407 | 183 | 318 | 178 |
+| sq256 | 199 | 271 | 279 | 353 | 447 | 483 | 1390 | 1154 | 1351 | 1041 |
+| sq384 | 222 | 274 | 297 | 452 | 539 | 501 | 2358 | 2153 | 1785 | 2110 |
+| box512 | 215 | 270 | 281 | 500 | 496 | 510 | 1455 | 1709 | 1493 | 1718 |
+| oddN | 289 | 273 | 258 | 594 | 562 | 508 | 1846 | 2435 | 1735 | 2693 |
+| sq300 | 196 | 300 | 301 | 326 | 465 | 479 | 1452 | 992 | 1334 | 966 |
+| sq320 | 207 | 322 | 327 | 416 | 518 | 512 | 1702 | 1540 | 1637 | 1437 |
+
+**Biggest loss: f16 on AMX parts.** Our f16 path runs AVX-512 FP16 FMA at
+~1 TFLOPS, while oneDNN puts f16 on the AMX tiles (`tdpfp16ps`) and reaches
+3.6-3.9 TFLOPS on the big squares, about 3.5x ahead. The bf16 AMX kernel
+(`matmul/amx.mojo`) already has the structure; an fp16 variant needs the
+`tdpfp16ps` intrinsic, an `amx_fp16` CPUID check (leaf 7 subleaf 1, EAX bit
+21) and the f16 VNNI pair pack. bf16 is the second gap: torch leads our
+recorded numbers by 10-30% on sq1024, M512-g and dn-m512. f64 and f32 sit
+at parity with the best competitor within this VM's noise, and decode stays
+ahead of every competitor in every dtype except bf16 decode vs MKL (66 vs 42,
+and our 42 is from a Skylake box).
+
+---
+
 # Full comparison: agentic matmul vs OpenBLAS vs Mojo `linalg`
 
 Measured run of the agentic kernel (`matmul_dispatch`) against the two reference
