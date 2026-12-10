@@ -371,11 +371,12 @@ def _amx_workers(m: Int, n: Int, k: Int) -> Int:
     Since the launch moved to `fork_join`, two workers beat four by 10-25%
     from 2^22 to 2^25 (64x512x512: 28 vs 33 us; 128x512x512: 39 vs 45 us):
     below 2^25 the shape is too small to feed four tile units, so those
-    shapes run on two. This applies to bf16 as well (any M >= 8 in that
-    range)."""
+    shapes run on two. Thin-M bf16 (M < 64) keeps all cores: its work is
+    all in N, and two workers lost there (8x4096x512 bf16 0.67x, 16x2048x512
+    0.79x of four, alternating processes)."""
     if m * n * k < (1 << 23):
         return 1
-    if m * n * k < (1 << 25):
+    if m * n * k < (1 << 25) and m >= 64:
         return min(2, num_physical_cores())
     return num_physical_cores()
 
