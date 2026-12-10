@@ -1028,6 +1028,45 @@ losses in the single-core range (0.67-0.81x below 2^23) and at K=64.
 Verified on 195 shapes against main, 10 epochs: f16 84 WIN, 0 LOSE,
 median 1.49x; bf16 0 LOSE.
 
+### Third pass: a spinning worker pool (`fork_join_spin`)
+
+Back to back on a KVM guest, sq512 bf16 timed anywhere from 77 to 533 us
+with identical work. Timestamps inside the kernel showed every worker
+starting within 1-2 us, but one worker per call often taking twice as long
+as the others on equal work: the call waits for its straggler. A worker
+that just woke from idle runs slowly, and oneDNN hides this with OpenMP's
+spinning workers. `fork_join_spin` (matmul/fork_join.mojo) keeps the AMX
+helpers spinning for 0.5 ms after their last item, and the caller claims
+items too.
+
+Splitting the work finer (2 or 4 items per thread, claimed dynamically) was
+tried on top. It helped the wide-N shapes (up-m256 +15%) and cost the
+squares 10-30%, so one item per thread stays.
+
+Measured by alternating separate processes (back-to-back timing as in
+bench/competitors.py, the previous kernel and this one interleaved, 4
+rounds, median), new/old: sq256 1.43x, box512 1.40x, sq384 1.32x, sq1024
+1.31x, sq512 1.27x, sq320 1.19x, sq300 1.16x, the large shapes 1.03-1.08x,
+dn-m512 0.99x. Same boot against PyTorch 2.15 / oneDNN bf16: ahead on 14 of
+16 focus shapes, sq300 0.96x and prefill 0.99x level.
+
+An in-process A/B (both kernels in one binary, blocks of back-to-back
+calls) does not work for this launcher: with two spinning pools in one
+process it favored whichever side was labeled new by 1.3-1.9x on identical
+code. Judge launcher changes across processes.
+
+The likely cause, found in review: spinning helpers are runtime tasks, so
+while they spin they hold the runtime's worker threads, and any other
+parallel launch in that 0.5 ms window (a `fork_join`, `parallelize`, the
+other pool) queues behind them. With 4 x 20 us items on the 4-core Granite
+Rapids VM, a `fork_join` straight after a spin call took 83 us against 28
+us once fixed. The fix is a process-wide yield epoch: `release_spin_pools()`
+bumps it whenever a helper is live, `fork_join`, the non-AMX parallel
+routes of `matmul_dispatch` and every other pool's call invoke it, and idle
+helpers of a pool that did not set the latest epoch leave at once. Code
+outside this package that starts its own parallel work right after an AMX
+matmul should call `release_spin_pools()` first.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
