@@ -1,4 +1,8 @@
-"""AMX bf16 GEMM: tdpbf16ps tile microkernel (docs/SOL.md idea 3).
+"""AMX bf16/f16 GEMM: tdpbf16ps / tdpfp16ps tile microkernel (docs/SOL.md idea 3).
+
+f16 runs the same kernel with tdpfp16ps on parts with AMX-FP16 (same
+pair-interleaved B layout, same f32 accumulation), behind a stricter shape
+gate (`amx_f16_shape_ok`); docs/DESIGN.md "AMX fp16" has the measurements.
 
 Intel AMX does a 16x32 (bf16) by 32x16 (bf16, pair-interleaved) tile FMA into
 a 16x16 f32 accumulator tile in ONE instruction (`tdpbf16ps`), ~1024
@@ -68,14 +72,18 @@ Using AMX at all needs a per-process opt-in from the kernel:
 in `amx_bf16_usable()`. Each worker invocation runs `ldtilecfg` (all 8 tiles
 16 rows x 64 bytes) and `tilerelease` around its j-tile range.
 
-The dispatch gate (`amx_shape_ok` + `amx_bf16_usable`, both checked in
-dispatch.matmul_dispatch) keeps every other dtype and machine byte-identical:
-this path runs only for bf16 with at least 8 rows, above the tiny cutoff, on
-a CPU that reports AMX-TILE + AMX-BF16 and grants the tile-data xstate.
+The dispatch gate (`amx_shape_ok_for[dtype]` + `amx_usable[dtype]`, both
+checked in dispatch.matmul_dispatch) keeps every other dtype and machine
+byte-identical. bf16 runs here with at least 8 rows above the tiny cutoff
+(`amx_shape_ok`) on a CPU that reports AMX-TILE + AMX-BF16 and grants the
+tile-data xstate. f16 runs here only inside the stricter `amx_f16_shape_ok`
+gate, on a CPU that also reports AMX-FP16, with a compile target that has the
+amx-fp16 feature; everywhere else f16 keeps its AVX-512 FP16 / f32 routes.
 
-Numerics: tdpbf16ps truncates the f32 products of each bf16 pair and adds
-them into the f32 accumulator per pair-step, which is not bit-identical to
-the AVX-512 path's sequential f32 FMA over k. tests/test_dtypes.mojo gates the
+Numerics: tdpbf16ps (bf16) and tdpfp16ps (f16) multiply each element pair,
+round the products to f32 and add them into the f32 accumulator per
+pair-step, which is not bit-identical to the AVX-512 path's sequential FMA
+over k. C is rounded from f32 to the storage dtype once, at the store. tests/test_dtypes.mojo gates the
 result against a naive f64 reference at the same tolerance as the f32
 compute path.
 """
@@ -117,6 +125,50 @@ def _detect_amx_bf16() -> Int:
 comptime _AMX_OK = _Global["agentic_matmul_amx_bf16", _detect_amx_bf16]
 
 
+def _detect_amx_fp16() -> Int:
+    """1 when the AMX bf16 kernel is usable and the CPU also reports AMX-FP16
+    (cpuid leaf 7 subleaf 1 EAX bit 21, Granite Rapids and later); else 0.
+    Linux hides amx_fp16 from /proc/cpuinfo on some kernels, so cpuid is the
+    reliable check. The tile-data permission is shared with bf16, so the
+    bf16 detection (and its syscall) runs first."""
+    comptime if not _HAS_AMX_FP16_TARGET:
+        return 0
+    if not amx_bf16_usable():
+        return 0
+    var r = cpuid(7, 1)
+    return 1 if (r.eax >> 21) & 1 == 1 else 0
+
+
+comptime _AMX_FP16_OK = _Global["agentic_matmul_amx_fp16", _detect_amx_fp16]
+
+# tdpfp16ps can only be instruction-selected when the compile target carries
+# the amx-fp16 feature (Granite Rapids and later). Without it the f16 tile
+# path compiles to nothing and the gate folds to False.
+comptime _HAS_AMX_FP16_TARGET = CompilationTarget.has_intel_amx() and CompilationTarget._has_feature["amx-fp16"]()
+
+
+def amx_fp16_usable() -> Bool:
+    """True when the AMX fp16 tile kernel (tdpfp16ps) can run on this
+    machine, memoized like `amx_bf16_usable`."""
+    comptime if not _HAS_AMX_FP16_TARGET:
+        return False
+    try:
+        return _AMX_FP16_OK.get_or_create_ptr()[] == 1
+    except:
+        return False
+
+
+def amx_usable[dtype: DType]() -> Bool:
+    """The machine half of the AMX dispatch gate for a storage dtype: bf16
+    needs AMX-BF16, f16 needs AMX-FP16, anything else never runs here."""
+    comptime if dtype == DType.bfloat16:
+        return amx_bf16_usable()
+    elif dtype == DType.float16:
+        return amx_fp16_usable()
+    else:
+        return False
+
+
 def amx_bf16_usable() -> Bool:
     """True when the AMX bf16 tile kernel can run on this machine, memoized
     (cpuid + one syscall on first call, a load afterwards). Comptime-False
@@ -145,6 +197,43 @@ def amx_shape_ok(m: Int, n: Int, k: Int) -> Bool:
     return m * n * k >= (1 << 19) and m >= _AMX_MIN_M
 
 
+@always_inline
+def amx_f16_shape_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The shape half of the AMX dispatch gate for f16, stricter than
+    `amx_shape_ok`. f16 competes against the native AVX-512 FP16 kernels,
+    which run about twice as fast as the widened bf16 routes, so the tile
+    kernel has to amortize more. Measured against those routes in one
+    process on a 4-core Granite Rapids (new/old, 10 epochs):
+
+      * small M: 0.53x at M=8 and 0.71x at M=16 on a 2048-square B, ties
+        from M=32 to 48 (down to 0.77x at 48x11008x256), and 1.0-1.5x from
+        M=64. So M >= 64.
+      * shallow K: a K step is 32 deep and the K tail pads to it, so a
+        short K wastes the tile unit (0.35x at K=16, 0.58x at K=32 on a
+        2048-square C, a tie at K=64, 1.5-1.75x from K=128). So K >= 128.
+      * thin N: the kernel splits work by 32-column j-tiles, so N=64 runs on
+        two of four cores (0.64-0.72x against the M-parallel thin-N route).
+        N=256 only pays back with a deep K (2.5-3.5x at K=4096, a tie or
+        0.82-0.86x at K=256). So N >= 512, or N >= 256 with K >= 1024.
+      * small products below 2^24 lose the race against four AVX-512 FP16
+        cores (0.75x at 48x512x256 run serially on the tile unit).
+
+    Shapes outside the gate keep the old route, so they are byte-identical
+    to before."""
+    if m < _AMX_F16_MIN_M or k < _AMX_F16_MIN_K or m * n * k < (1 << 24):
+        return False
+    return n >= 512 or (n >= 256 and k >= 1024)
+
+
+def amx_shape_ok_for[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """The shape gate for a storage dtype: `amx_f16_shape_ok` for f16,
+    `amx_shape_ok` for bf16."""
+    comptime if dtype == DType.float16:
+        return amx_f16_shape_ok(m, n, k)
+    else:
+        return amx_shape_ok(m, n, k)
+
+
 # --- The tile ops, one comptime-numbered intrinsic each ---------------------
 
 
@@ -171,6 +260,29 @@ def _tile_dpbf16ps[dst: Int, src_a: Int, src_b: Int]():
     llvm_intrinsic["llvm.x86.tdpbf16ps", NoneType](
         Int8(dst), Int8(src_a), Int8(src_b)
     )
+
+
+@always_inline
+def _tile_dpfp16ps[dst: Int, src_a: Int, src_b: Int]():
+    """tmm{dst} (16x16 f32) += tmm{src_a} (16x32 f16) * tmm{src_b} (32x16
+    f16, pair-interleaved). Only valid on an amx-fp16 compile target."""
+    llvm_intrinsic["llvm.x86.tdpfp16ps", NoneType](
+        Int8(dst), Int8(src_a), Int8(src_b)
+    )
+
+
+@always_inline
+def _tile_dp[dtype: DType, dst: Int, src_a: Int, src_b: Int]():
+    """The tile dot product for the storage dtype: tdpbf16ps for bf16,
+    tdpfp16ps for f16. Both take the same pair-interleaved B layout."""
+    comptime if dtype == DType.float16:
+        # The kernel body is still elaborated on targets without amx-fp16
+        # (amx_bf16_gemm_geo returns before reaching it), so only emit the
+        # instruction where it can be selected.
+        comptime if _HAS_AMX_FP16_TARGET:
+            _tile_dpfp16ps[dst, src_a, src_b]()
+    else:
+        _tile_dpbf16ps[dst, src_a, src_b]()
 
 
 @always_inline
@@ -206,6 +318,8 @@ def _amx_release():
 
 comptime _AMX_KC_TALL = 2048
 comptime _AMX_MIN_M = 8
+comptime _AMX_F16_MIN_M = 64
+comptime _AMX_F16_MIN_K = 128
 
 
 def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
@@ -405,15 +519,15 @@ def _amx_k_step[
     columns skips its dead half."""
     _tile_load[4](a0, a_stride)
     _tile_load[6](b0, 64)
-    _tile_dpbf16ps[0, 4, 6]()
+    _tile_dp[dtype, 0, 4, 6]()
     if two_tall:
         _tile_load[5](a0 + a_half, a_stride)
-        _tile_dpbf16ps[2, 5, 6]()
+        _tile_dp[dtype, 2, 5, 6]()
     if two_wide:
         _tile_load[7](b0 + b_half, 64)
-        _tile_dpbf16ps[1, 4, 7]()
+        _tile_dp[dtype, 1, 4, 7]()
         if two_tall:
-            _tile_dpbf16ps[3, 5, 7]()
+            _tile_dp[dtype, 3, 5, 7]()
 
 
 def _amx_pad_a_tail[
@@ -480,9 +594,10 @@ def _amx_pad_k_tail[
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B on the AMX tile units. Caller guarantees (via the dispatch
-    gate) bf16 element type, `amx_shape_ok(m, n, k)`, and
-    `amx_bf16_usable()`."""
+    """C = A * B on the AMX tile units (tdpbf16ps for bf16, tdpfp16ps for
+    f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for[dtype]
+    (m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit the
+    tile op for `dtype` this is a no-op and C is left unwritten."""
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
 
@@ -503,11 +618,16 @@ def amx_bf16_gemm_geo[
     of `group_req` j-tiles, M blocks of `mbb_req` 32-row A blocks, on
     `workers_req` threads (0 or less picks the count from the shape). Public
     so a tuning sweep can A/B geometries in one process."""
-    comptime assert dtype == DType.bfloat16, "AMX kernel is bf16-only"
-    # On a target without the amx-tile feature the intrinsics below cannot be
-    # instruction-selected; `amx_bf16_usable()` is comptime-False there, so
-    # this body is unreachable and can compile to nothing.
+    comptime assert (
+        dtype == DType.bfloat16 or dtype == DType.float16
+    ), "AMX kernel is bf16/f16-only"
+    # On a target without the amx-tile (or, for f16, amx-fp16) feature the
+    # intrinsics below cannot be instruction-selected; `amx_usable` is
+    # comptime-False there, so this body is unreachable and can compile to
+    # nothing.
     comptime if not CompilationTarget.has_intel_amx():
+        return
+    comptime if dtype == DType.float16 and not _HAS_AMX_FP16_TARGET:
         return
 
     var c_view = c.noalias_view()
