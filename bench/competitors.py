@@ -8,12 +8,17 @@ Usage: python bench/competitors.py LIB DTYPE [EPOCHS] [REPS]
   LIB    numpy (OpenBLAS), mkl (cblas via ctypes), torch (oneDNN / MKL)
   DTYPE  f64, f32 (all libs); bf16, f16 (mkl, torch)
 
+Each library uses its default thread count (all cores unless OMP_NUM_THREADS,
+MKL_NUM_THREADS or OPENBLAS_NUM_THREADS say otherwise); the JSON line records it.
 MKL bf16 and f16 use cblas_gemm_bf16bf16f32 and cblas_gemm_f16f16f32, so C is
 float32 for those two. PyTorch keeps C in the input dtype.
 Summarize a JSONL file of runs with bench/competitors_summary.py.
 """
 import sys, time, ctypes, glob, os, json
 import numpy as np
+OK = {"numpy": ("f64", "f32"), "mkl": ("f64", "f32", "bf16", "f16"), "torch": ("f64", "f32", "bf16", "f16")}
+if len(sys.argv) < 3 or sys.argv[1] not in OK or sys.argv[2] not in OK[sys.argv[1]]:
+    sys.exit(__doc__ + "\nSupported LIB DTYPE pairs: " + ", ".join(f"{l} {'/'.join(d)}" for l, d in OK.items()))
 lib, dt = sys.argv[1], sys.argv[2]
 EP = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 REPS = int(sys.argv[4]) if len(sys.argv) > 4 else 10
@@ -22,10 +27,28 @@ SHAPES = [("decode",1,11008,2048),("prefill",96,11008,2048),("sq512",512,512,512
  ("dn-m512",512,2048,11008),("sq128",128,128,128),("sq256",256,256,256),("sq384",384,384,384),
  ("box512",512,128,512),("oddN",512,11007,2048),("sq300",300,300,300),("sq320",320,320,320)]
 rng = np.random.default_rng(0)
+THREADS = None
+if lib == "torch":
+    try:
+        import torch
+    except ImportError:
+        sys.exit("torch is not installed in this environment")
+    THREADS = torch.get_num_threads()
+if lib == "mkl":
+    _mkl = sorted(glob.glob(os.path.join(sys.prefix, "lib", "libmkl_rt.so*")))
+    if not _mkl:
+        sys.exit(f"libmkl_rt not found under {os.path.join(sys.prefix, 'lib')}")
+    MKL = ctypes.CDLL(_mkl[-1])
+    THREADS = MKL.MKL_Get_Max_Threads()
+if lib == "numpy":
+    try:
+        from threadpoolctl import threadpool_info
+        THREADS = max((p["num_threads"] for p in threadpool_info() if p["user_api"] == "blas"), default=None)
+    except ImportError:
+        pass
 def mk(m,n,k):
     A = rng.standard_normal((m,k)); B = rng.standard_normal((k,n))
     if lib == "torch":
-        import torch
         t = {"f64":torch.float64,"f32":torch.float32,"bf16":torch.bfloat16,"f16":torch.float16}[dt]
         a = torch.from_numpy(A).to(t).contiguous(); b = torch.from_numpy(B).to(t).contiguous()
         c = torch.empty((m,n),dtype=t)
@@ -35,7 +58,7 @@ def mk(m,n,k):
         a=A.astype(t); b=B.astype(t); c=np.empty((m,n),t)
         return lambda: np.matmul(a,b,out=c)
     if lib == "mkl":
-        mkl = ctypes.CDLL(sorted(glob.glob(os.path.join(sys.prefix,"lib","libmkl_rt.so*")))[-1])
+        mkl = MKL
         I=ctypes.c_int; P=ctypes.c_void_p
         if dt in ("f64","f32"):
             t = np.float64 if dt=="f64" else np.float32
@@ -68,4 +91,4 @@ for e in range(EP):
             t0=time.perf_counter(); fn(); dtm=time.perf_counter()-t0
             best=min(best,dtm)
         res.setdefault(name,[]).append(2*m*n*k/best/1e9)
-print(json.dumps({"lib":lib,"dtype":dt,"res":res}))
+print(json.dumps({"lib":lib,"dtype":dt,"threads":THREADS,"cpus":os.cpu_count(),"res":res}))
