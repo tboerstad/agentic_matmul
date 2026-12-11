@@ -11,6 +11,7 @@ behind every pick live in README.md and docs/DESIGN.md.
 from matmul.amx import amx_bf16_gemm, amx_shape_ok_for, amx_usable
 from matmul.cpu_cache import l2_cache_size
 from matmul.gemv import decode_gemv
+from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, serial_gemm
@@ -162,6 +163,26 @@ def _box_fits_l2[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             and m >= n
             and (b_bytes <= (1 << 19) or b_bytes <= _box_l2_budget())
         )
+
+
+def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Small M x N (each <= 256, M * N <= 32K) whose B outgrows half the L2
+    while a quarter-per-core slice of it still fits: the M-parallel routes stream all
+    of B once per MR-row block from L3, `ksplit_gemm` streams each core's
+    slice from its own L2. Measured on a 4-core Emerald Rapids (2 MB L2)
+    against the routes these shapes took: f64 64x64x4096 107 -> 260 GFLOPS
+    (MKL 195), 128x128x4096 1.9x, 64x128x2048 1.8x; f32 32x64x8192 94 ->
+    527, 128x128x4096 2.3x, 100x100x10000 3.4x. With B under half the L2
+    the M-parallel kernel keeps B in L2 and wins (f32 64x64x4096 0.92x,
+    f64 64x64x1024 0.76x); with a slice over half the L2 the slice streams
+    too (f64 100x100x10000 0.90x). Past 32K C elements the packed routes
+    already run near peak (f32 256x256x4096 0.93x)."""
+    if m > 256 or n > 256 or m * n > 32768:
+        return False
+    var l2 = l2_cache_size()
+    var half = (l2 if l2 > 0 else 2 * 1024 * 1024) // 2
+    var b_bytes = k * n * size_of[Scalar[dtype]]()
+    return b_bytes > half and b_bytes <= half * num_physical_cores()
 
 
 # ===========================================================================
@@ -604,6 +625,13 @@ def matmul_dispatch[
     ):
         rowdot_gemm(c, a, b)
         return
+
+    comptime if (
+        dtype == DType.float32 or dtype == DType.float64
+    ) and not _IS_16_REG:
+        if _ksplit_fits[dtype](m, n, k):
+            ksplit_gemm[dtype, 6, 4](c, a, b)
+            return
 
     if m * n * k < (1 << 19):
         serial_gemm[dtype, 6, 2](c, a, b)
