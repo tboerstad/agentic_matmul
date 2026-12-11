@@ -166,6 +166,14 @@ def _box_fits_l2[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         )
 
 
+def _split_b_max() -> Int:
+    """Largest B (bytes) that the few-row split routes take: three quarters
+    of the L2 summed over the cores, so each core's share stays in its L2
+    with room for A and C (6 MB on a 4-core part with 2 MB L2s)."""
+    var l2 = l2_cache_size()
+    return ((l2 if l2 > 0 else 2 * 1024 * 1024) * num_physical_cores() * 3) // 4
+
+
 def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Small M x N (each <= 256, M * N <= 32K) whose B outgrows half the L2
     while a quarter-per-core slice of it still fits: the M-parallel routes stream all
@@ -797,6 +805,40 @@ def matmul_dispatch[
         # 2 rows joined later in f32/f64, after the spin-pool launcher made
         # the column split cheap: 2x1000x256 2.2x, 2x129x1024 2.7x,
         # 2x3000x192 2.6x over the MR = 2 packed tile.
+        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+    elif (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and not _IS_16_REG
+        and 5 <= m <= 32
+        and n <= (
+            4096 if m <= 8 else (
+                1024 if m <= 16 else (512 if dtype == DType.float64 else 640)
+            )
+        )
+        and (k >= 2 * n or n % (128 if dtype == DType.float64 else 256) != 0)
+        and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= _split_b_max()
+        and ceildiv(k, 64) >= num_physical_cores()
+    ):
+        # 5 to 32 rows with B from 2 MB to three quarters of all the L2s:
+        # the packed routes below streamed B from L3 for a few rows and ran
+        # at a third to a half of what splitting B over the cores gives,
+        # since each core's share then fits its own L2. Deep K splits K
+        # (each core sums its slice into a private partial C), the rest
+        # splits C's columns: f64 6x300x2500 2.5x, 16x200x3000 2.1x,
+        # 5x500x1200 1.8x, 16x600x600 1.4x; f32 16x300x4000 2.9x,
+        # 6x700x1000 2.2x, 9x600x1500 2.0x, 5x1000x1500 1.95x,
+        # 24x500x2000 1.7x. From 17 rows a wide N lost (f32 32x1000x1500
+        # 0.84x, 32x768x2000 0.79x, 32x760x2000 0.78x), so N stops at 640
+        # there, and at 1024 for 9-16 rows (16x2000x700 0.80-1.08x). An N in whole 256-column steps splits evenly into the packed
+        # kernel's j-tiles, and the column split lost it (16x1024x1024
+        # 0.60x); with a deep K the K split still wins (32x512x2000 1.44x).
+        # f64 j-tiles are half as wide, so there whole 128-column steps stay
+        # packed (f64 20x640x1000 0.74x, 32x640x800 0.82x), and f64 with 17-32
+        # rows stops at N = 512 (24x600x1000 0.83-1.13x, 24x500x900 1.19x).
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            if k >= 2 * n:
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+                return
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)

@@ -1945,3 +1945,33 @@ Review found f32 16x512x1000 at 0.78x: N = 512 with B near the 2 MB cap.
 N in whole 512-column steps now takes the column split only up to a
 1.5 MB B (16x512x1000 back to level; 16x512x768 1.20x and 16x768x600
 1.30x kept).
+
+## 5 to 32 rows with a B of 2 to 6 MB: split B over the cores
+
+With 5-32 rows and B between 2 MB and three quarters of the summed L2
+(6 MB on a 4-core part with 2 MB L2s), the packed routes streamed B from
+L3 for only a few rows and ran at a third to a half of the split
+kernels. These shapes now split B over the cores, so each core's share
+stays in its L2: K >= 2N takes `ksplit_gemm` (each core sums a K slice
+into a private partial C), shallower K takes the column split
+`nopack_ncols_gemm[8,3]`. N stops at 640 for 17-32 rows and at 1024 for
+9-16 rows (wider lost: f32 32x1000x1500 0.84x, 32x768x2000 0.79x,
+16x2000x700 0.80-1.08x), and an N in whole 256-column steps with K < 2N
+stays packed (16x1024x1024 0.60x). K needs a 64-deep slice per core.
+
+Dispatch A/B vs 155, 10 alternated rounds with an A/A copy: f32
+16x300x4000 2.96x, 6x700x1000 2.15x, 5x1000x1500 2.02x, 8x1000x1000
+1.97x, 9x600x1500 1.84x, 8x2000x600 1.83x, 24x500x2000 1.81x, 32x512x2000
+1.66x, 16x1000x1200 1.38x, 20x640x1000 1.26x, 32x640x1500 1.20x; f64
+5x200x3000 3.34x (torch ~85 GFLOPS, ours 52 -> 172), 6x300x2500 2.39x,
+16x200x3000 2.06x, 24x200x3000 1.91x, 6x512x1500 1.84x, 5x500x1200 1.72x,
+8x700x1000 1.65x, 16x600x600 1.55x, 8x1500x500 1.49x. Level: f32
+12x1500x800, 16x2000x700, 8x4000x700, 12x1024x1100; f64 32x300x2000,
+32x640x600.
+
+Review found f64 losing at 17-32 rows with N = 640 (20x640x1000 0.74x,
+32x640x800 0.82x): f64 j-tiles are 64 wide, so 640 splits evenly for the
+packed kernel. For f64, whole 128-column N with K < 2N stays packed, and
+17-32 rows stop at N = 512 (24x600x1000 read 0.83x here). Rechecked vs
+155, 10-14 rounds: 20x640x1000 and 32x640x800 level, 16x600x600 1.44x,
+24x500x900 1.19x.
