@@ -2202,3 +2202,15 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+## f32 thin N, 49-127 columns: 6x4 tile, grid from 1024 rows
+
+Thin f32 N that is not a multiple of 64 ran the 10x2 no-pack tile, which
+sweeps N in 32-column passes. From N = 65 the 6x4 tile (64 columns, 4 B
+vectors per 6 A broadcasts) is faster, except at N = 96 (three full 10x2
+passes, level). From 1024 rows the pack-B-only grid beats both for N <= 64
+and N > 96. Alternated built binaries vs main (A/A copy), 32 random shapes,
+64-5000 rows, N 40-127, K 128-4000: 85x103x1273 1.19x, 377x104x2361 1.16x,
+546x106x2501 1.16x, 1174x104x1260 1.15x, 1692x62x305 1.15x, 456x104x1663
+1.14x, 132x110x1202 1.13x; none below 0.96 (N=96 and N<48, both off the
+route). f32 1454x91x1224 was 0.83x of torch in the SOL survey.

@@ -369,6 +369,27 @@ def _thin_n[
                 else:
                     nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
             else:
+                # f32 past 3 vectors: the 10x2 tile sweeps N in 32-column
+                # passes, and the 6x4 tile (64 columns, 4 B vectors per
+                # 6 broadcasts) runs faster from N = 65: 128x72x800 1.13x,
+                # 700x68x600 1.09x, 1454x79x1224 1.10x, 3363x101x2365 1.13x
+                # (in-process A/B). N = 96 (3 full 32-wide passes) and
+                # N <= 64 read level on it. From 1024 rows the pack-B-only
+                # grid beats both for N <= 64 and N > 96, where its 64-wide
+                # panels split N with little waste: 3363x51x1224 1.28x,
+                # 1454x101x2365 1.29x, 3363x113x2365 1.35x.
+                comptime if dtype == DType.float32:
+                    var m = c.rows
+                    var k = a.cols
+                    if (
+                        m >= 1024 and n > 48 and (n <= 64 or n > 96)
+                        and k * 4 * NELTS * 4 <= (1 << 21)
+                    ):
+                        pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+                        return
+                    if 64 < n and n != 96:
+                        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+                        return
                 nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
 
 
