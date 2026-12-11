@@ -810,8 +810,12 @@ def matmul_dispatch[
         (dtype == DType.float32 or dtype == DType.float64)
         and not _IS_16_REG
         and 5 <= m <= 32
-        and n <= (4096 if m <= 8 else (1024 if m <= 16 else 640))
-        and (k >= 2 * n or n % 256 != 0)
+        and n <= (
+            4096 if m <= 8 else (
+                1024 if m <= 16 else (512 if dtype == DType.float64 else 640)
+            )
+        )
+        and (k >= 2 * n or n % (128 if dtype == DType.float64 else 256) != 0)
         and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= _split_b_max()
         and ceildiv(k, 64) >= num_physical_cores()
     ):
@@ -828,6 +832,9 @@ def matmul_dispatch[
         # there, and at 1024 for 9-16 rows (16x2000x700 0.80-1.08x). An N in whole 256-column steps splits evenly into the packed
         # kernel's j-tiles, and the column split lost it (16x1024x1024
         # 0.60x); with a deep K the K split still wins (32x512x2000 1.44x).
+        # f64 j-tiles are half as wide, so there whole 128-column steps stay
+        # packed (f64 20x640x1000 0.74x, 32x640x800 0.82x), and f64 with 17-32
+        # rows stops at N = 512 (24x600x1000 0.83-1.13x, 24x500x900 1.19x).
         comptime if dtype == DType.float32 or dtype == DType.float64:
             if k >= 2 * n:
                 ksplit_gemm[dtype, 6, 4](c, a, b)

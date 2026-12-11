@@ -1968,3 +1968,10 @@ Dispatch A/B vs 155, 10 alternated rounds with an A/A copy: f32
 8x700x1000 1.65x, 16x600x600 1.55x, 8x1500x500 1.49x. Level: f32
 12x1500x800, 16x2000x700, 8x4000x700, 12x1024x1100; f64 32x300x2000,
 32x640x600.
+
+Review found f64 losing at 17-32 rows with N = 640 (20x640x1000 0.74x,
+32x640x800 0.82x): f64 j-tiles are 64 wide, so 640 splits evenly for the
+packed kernel. For f64, whole 128-column N with K < 2N stays packed, and
+17-32 rows stop at N = 512 (24x600x1000 read 0.83x here). Rechecked vs
+155, 10-14 rounds: 20x640x1000 and 32x640x800 level, 16x600x600 1.44x,
+24x500x900 1.19x.
