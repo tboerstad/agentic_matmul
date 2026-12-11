@@ -2085,3 +2085,9 @@ Lost or level, left out: a B past 512 KB (2500x3000x127 0.95x,
 500x4000x64 0.85x), N under 1000 (1000x600x128 0.90x). Fable suggested
 the loop interchange; its C-prefetch variant on the 2D grid measured
 level and was dropped.
+
+Review found 1000x1024x128 (B at the 512 KB cap, 1M C elements) at
+0.92-0.95x. With B past 384 KB the route now needs 1.5M C elements
+(3 << 19), which keeps 1000x3000x40 (1.10-1.22x) and moves 1000x1024x128
+back to its old route; 1000x1600x80 and 1600x1000x120, just past the new
+floor, read level.

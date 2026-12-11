@@ -933,6 +933,7 @@ def matmul_dispatch[
         and m >= 1000
         and n >= 1000
         and k * n * size_of[Scalar[dtype]]() <= (1 << 19)
+        and (m * n >= (3 << 19) or k * n * size_of[Scalar[dtype]]() <= 3 << 17)
     ):
         # Past that B (256-512 KB) with many rows: writing C costs as much
         # as the FMAs at this K, and the column-major 2D grid steps down C a
@@ -942,6 +943,8 @@ def matmul_dispatch[
         # past 512 KB no longer stays in L2 beside A and C (2500x3000x127,
         # B 1.5 MB, 0.95x; 500x4000x64 0.85x), and so did a narrower N,
         # where the routes below already split C well (1000x600x128 0.90x).
+        # Near the 512 KB cap it pays from about 1.5M C elements (1000x1024x128
+        # 0.92-0.95x in review, 1500x1024x128 level, 1000x3000x40 1.22x).
         pack_b_all_msplit[dtype, 6, 4 * NELTS, 2](c, a, b)
     elif (
         dtype == DType.bfloat16
