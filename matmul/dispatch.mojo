@@ -309,6 +309,17 @@ def _thin_n[
             # 1000x33x1000 1.49x, 500x40x640 1.52x, 4096x40x300 1.48x; f64
             # 3000x20x2500 1.33x, 1000x17x1000 1.34x, 500x20x640 1.35x.
             nopack_zy_gemm[dtype, 9, NZ=2](c, a, b)
+        elif (
+            dtype == DType.float32
+            and NELTS == 16
+            and 2 * NELTS + NELTS // 2 < n <= 3 * NELTS
+        ):
+            # f32 41-48 columns: three vectors on 9 rows (27 accumulators),
+            # one pass over A, where 10x2 ran a third vector as a second
+            # pass: 3000x48x2000 1.2x, 3000x44x2000 1.24x, 1000x41x1000
+            # 1.2x, 500x48x640 1.25x. f64 measured mixed (9x3 spilled at
+            # f64 N = 24), and N 49-63 gained under 10% on a 3 + half tile.
+            nopack_gemm[dtype, 9, 3](c, a, b)
         else:
             # A ragged N runs its last n % NR columns on a masked tile of
             # just the vectors they need, so a wider NR costs nothing there.
