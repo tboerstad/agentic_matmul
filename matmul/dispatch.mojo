@@ -731,7 +731,14 @@ def matmul_dispatch[
                 and (dtype == DType.float32 or dtype == DType.float64)
             )
         )
-        and k * n * size_of[Scalar[dtype]]() <= (1 << (22 if m <= 4 else 21))
+        and (
+            k * n * size_of[Scalar[dtype]]() <= (1 << (22 if m <= 4 else 21))
+            # f64, 2 rows with a bigger B but a K too shallow for the K
+            # split (see above): the MR = 2 packed tile ran 2x3000x192 at
+            # 40 GFLOPS (torch ~100), the column split 2x faster. f32
+            # measured mixed (2x8000x128 0.87x, 2x100000x16 1.7x).
+            or (dtype == DType.float64 and m == 2 and k < 256)
+        )
     ):
         # 3 to 8 rows with B up to 2 MB (4 MB at 3-4 rows): split C's columns across the cores
         # in whole vectors and run the 8 x 3-vector no-pack tile over them.
@@ -803,6 +810,19 @@ def matmul_dispatch[
         # and won; f64 measured mixed (64x192x192 1.43x, 200x255x127 0.90x)
         # and keeps its routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float64
+        and not _IS_16_REG
+        and 9 <= m <= 128
+        and m < n <= 384
+        and k * n * size_of[Scalar[dtype]]() <= 1310720
+    ):
+        # The f64 counterpart, on the column-split no-pack kernel (8 rows x
+        # 3 vectors per tile), which beat the M split there: 64x192x192 125
+        # -> 234 GFLOPS (torch ~200), 24x100x500 1.7x, 64x150x512 1.6x,
+        # 9x255x512 1.8x, 32x384x384 1.4x. Past 128 rows, N = 384 or a
+        # 1.25 MB B the packed routes held (24x500x256, 200x255x127).
+        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
     elif n <= 192:
