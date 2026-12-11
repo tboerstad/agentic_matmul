@@ -533,10 +533,21 @@ def _tall_k[
             # elements, so it stays at K <= 3072, past which it lost (f32
             # 20x777x8192 0.57x). With tiles that share out within 90% the
             # packed kernel held level or won (N=1024, 1536, 2200, 3000).
-            if m < 192 and k <= 3072:
-                var tiles = ceildiv(n, 8 * NELTS)
-                var cores = num_physical_cores()
-                if 10 * tiles < 9 * cores * ceildiv(tiles, cores):
+            #
+            # From 192 rows the grid won with even tiles too, up to N = 1024
+            # and while A stays within 4 MB (it is read from source once
+            # per column): f32 255x256x1500 388 -> 549 GFLOPS (torch 480),
+            # 280x300x1200 1.8x, 600x640x1600 1.2x, f64 1.1-1.6x. At
+            # N >= 1024 it held level (256x1024x3072 0.94x, 900x1000x1100
+            # 1.02x), so those keep the packed kernel.
+            if k <= 3072:
+                if m < 192:
+                    var tiles = ceildiv(n, 8 * NELTS)
+                    var cores = num_physical_cores()
+                    if 10 * tiles < 9 * cores * ceildiv(tiles, cores):
+                        pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                        return
+                elif n < 1024 and m * k * size_of[Scalar[dtype]]() <= (1 << 22):
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
                     return
         if m <= 64:
