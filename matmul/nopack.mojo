@@ -17,33 +17,9 @@ from matmul.microkernel import (
     load_b_row,
 )
 from matmul.tile import Tile
-from std.algorithm.functional import vectorize
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
-
-
-@always_inline
-def _nopack_tail_row[
-    dtype: DType, cdtype: DType, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
-](
-    c_row: UnsafePointer[Scalar[dtype], c_org],
-    a_row: UnsafePointer[Scalar[dtype], a_org],
-    b: Tile[dtype, b_org],
-    jr: Int,
-):
-    """N-remainder columns (n % NR) of one C row: NELTS-wide chunks with an
-    automatic scalar tail, accumulating in the compute dtype. A top-level def
-    so the inner closure can capture its operands as function-scope bindings
-    (see `_decode_fma_chunk` in gemv.mojo)."""
-    def tail[width: Int](jj: Int) {read c_row, read a_row, read b, read jr}:
-        var acc = SIMD[cdtype, width](0)
-        for p in range(b.rows):
-            acc = SIMD[cdtype, width](a_row[p].cast[cdtype]()).fma(
-                b.addr(p, jr).load[width=width](offset=jj).cast[cdtype](), acc
-            )
-        c_row.store(offset=jr + jj, val=acc.cast[dtype]())
-    vectorize[NELTS](b.cols - jr, tail)
+from std.sys.intrinsics import masked_load
 
 
 @no_inline
@@ -59,9 +35,10 @@ def _nopack_block[
     """Rows [i, i+R) of C over its full NR-wide columns on an R-row register
     tile: each B-load is reused across the R rows.
 
-    Kept out of line on purpose. Inlining one instance per row count into
-    `_nopack_rows` slowed the N-remainder rows that follow it by about 5% on
-    small serial shapes with a ragged N (50x50x50, 48x50x50 in f64)."""
+    Kept out of line on purpose: inlining one instance per row count into
+    `_nopack_rows` slowed small serial shapes with a ragged N by about 5%
+    (50x50x50, 48x50x50 in f64). The last n % NR columns run on the same
+    R-row tile with masked B loads (`_nopack_block_tail`)."""
     comptime NR = NR_VECS * NELTS
     var n = c.cols
     var k = a.cols
@@ -75,6 +52,47 @@ def _nopack_block[
             )
         tile.store(c.sub(i, j))
         j += NR
+    if j < n:
+        _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS](c, a, b, i, j)
+
+
+@always_inline
+def _nopack_block_tail[
+    dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+    j: Int,
+):
+    """The last n - j < NR columns of rows [i, i+R) on the same R-row
+    register tile, with B rows read through a lane mask. The columns used to
+    run one C row at a time with a single accumulator chain (and scalar
+    lanes for a ragged width), which made a thin ragged N crawl: f32
+    3000x30x3000 ran 13 GFLOPS against MKL's 421. Same K order per element
+    as before, so the result is unchanged."""
+    var cols = c.cols - j
+    var k = a.cols
+    var lane = SIMD[DType.int32, NELTS]()
+    comptime for e in range(NELTS):
+        lane[e] = Int32(e)
+    var masks = InlineArray[SIMD[DType.bool, NELTS], NR_VECS](
+        uninitialized=True
+    )
+    comptime for nr in range(NR_VECS):
+        masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
+    var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+    for p in range(k):
+        var bp = b.addr(p, j)
+        var bv = InlineArray[SIMD[cdtype, NELTS], NR_VECS](uninitialized=True)
+        comptime for nr in range(NR_VECS):
+            bv[nr] = masked_load[NELTS](
+                bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
+            ).cast[cdtype]()
+        tile.rank1_update(load_a_col[R, cdtype](a.addr(i, p), a.stride), bv)
+    tile.store_masked(c.sub(i, j), R, cols)
 
 
 @always_inline
@@ -93,9 +111,6 @@ def _nopack_rows[
     (r == MR) uses the comptime-unrolled MR tile; a tail block (r < MR) runs
     on an r-row tile of its own, so its rows still share each B-load and keep
     r independent accumulator chains per column vector."""
-    comptime NR = NR_VECS * NELTS
-    var n = c.cols
-
     if r == MR:
         _nopack_block[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, i)
     else:
@@ -103,10 +118,6 @@ def _nopack_rows[
             if r == t:
                 _nopack_block[dtype, cdtype, t, NR_VECS, NELTS](c, a, b, i)
 
-    var jr = (n // NR) * NR
-    if jr < n:
-        for ii in range(i, i + r):
-            _nopack_tail_row[dtype, cdtype, NELTS](c.row(ii), a.row(ii), b, jr)
 
 
 def serial_gemm[
