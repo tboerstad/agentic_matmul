@@ -99,6 +99,7 @@ from std.memory import memcpy, memset_zero, stack_allocation
 from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import (
     llvm_intrinsic,
+    masked_load,
     prefetch,
     PrefetchOptions,
 )
@@ -456,6 +457,10 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     1.16x and 1.17-1.28x).
     f16 keeps the old rule until an AMX-FP16 host measures it."""
     if ceildiv(m, 32) < workers:
+        # Fewer 32-row blocks than workers: the M split leaves some idle, but
+        # when N has even fewer 32-column j-tiles the N split leaves more so.
+        comptime if dtype == DType.bfloat16:
+            return ceildiv(m, 32) > ceildiv(n, 32)
         return False
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
@@ -542,17 +547,22 @@ def _pack_vnni_pair[
         var dst = row + (p // 2) * tile_elems + (p % 2) * half
         dst.store(offset=0, val=v0.interleave(v1))
     if tail > 0:
+        # The partial panel through masked loads: the scalar copy it used to
+        # take ran once per row pair, and with N = 31 at K = 3000 packing B
+        # cost more than the tile FMAs (80x31x3000 ran at 40% of N = 32).
         var p = full_panels
         var dst = row + (p // 2) * tile_elems + (p % 2) * half
-        for j in range(16):
-            dst[2 * j] = Scalar[dtype](0)
-            dst[2 * j + 1] = Scalar[dtype](0)
+        var lane = SIMD[DType.int32, 16]()
+        comptime for e in range(16):
+            lane[e] = Int32(e)
+        var mask = lane.lt(SIMD[DType.int32, 16](Int32(tail)))
+        var v0 = SIMD[dtype, 16](0)
+        var v1 = SIMD[dtype, 16](0)
         comptime if ROWS >= 1:
-            for j in range(tail):
-                dst[2 * j] = r0[16 * p + j]
+            v0 = masked_load[16](r0 + 16 * p, mask, SIMD[dtype, 16](0))
         comptime if ROWS == 2:
-            for j in range(tail):
-                dst[2 * j + 1] = r1[16 * p + j]
+            v1 = masked_load[16](r1 + 16 * p, mask, SIMD[dtype, 16](0))
+        dst.store(offset=0, val=v0.interleave(v1))
 
 
 @always_inline
