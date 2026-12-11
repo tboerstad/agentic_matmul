@@ -96,7 +96,7 @@ from matmul.workspace import Scratch
 from std.ffi import _Global, external_call
 from std.math import ceildiv
 from std.memory import memcpy, memset_zero, stack_allocation
-from std.sys import CompilationTarget, num_physical_cores
+from std.sys import CompilationTarget, num_physical_cores, size_of
 from std.sys.intrinsics import (
     llvm_intrinsic,
     masked_load,
@@ -252,13 +252,27 @@ def amx_f16_shape_ok(m: Int, n: Int, k: Int) -> Bool:
     return m * n * k >= (1 << 23)
 
 
-def amx_shape_ok_for[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
-    """The shape gate for a storage dtype: `amx_f16_shape_ok` for f16,
-    `amx_shape_ok` for bf16."""
-    comptime if dtype == DType.float16:
+def amx_shape_ok_for[
+    dtype: DType, FAST: Bool = False
+](m: Int, n: Int, k: Int) -> Bool:
+    """The shape gate for a storage dtype: `amx_shape_ok` for bf16 and for
+    f16 under Precision.ACCURATE, `amx_f16_shape_ok` for f16 under FAST.
+
+    Under ACCURATE f16 off the tile unit computes in f32 on the same widened
+    kernels as bf16, so it shares bf16's gate. Under FAST it competes with
+    the native AVX-512 FP16 kernels (2x the f32 width), and keeps the
+    stricter gate measured against them."""
+    comptime if dtype == DType.float16 and FAST:
         return amx_f16_shape_ok(m, n, k)
     else:
         return amx_shape_ok(m, n, k)
+
+
+@always_inline
+def amx_f32_shape_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The shape gate for f32 on the bf16 tile kernel (Precision.FAST only):
+    `amx_shape_ok`, the bf16 gate."""
+    return amx_shape_ok(m, n, k)
 
 
 # --- The tile ops, one comptime-numbered intrinsic each ---------------------
@@ -521,11 +535,11 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
 
 @always_inline
 def _pack_vnni_pair[
-    dtype: DType, b_org: ImmutOrigin, bp_org: MutOrigin, ROWS: Int
+    dtype: DType, tdt: DType, b_org: ImmutOrigin, bp_org: MutOrigin, ROWS: Int
 ](
     r0: UnsafePointer[Scalar[dtype], b_org],
     r1: UnsafePointer[Scalar[dtype], b_org],
-    row: UnsafePointer[Scalar[dtype], bp_org],
+    row: UnsafePointer[Scalar[tdt], bp_org],
     tile_elems: Int,
     cols: Int,
 ):
@@ -533,7 +547,9 @@ def _pack_vnni_pair[
     `r0` and `r1` pair-interleaved into packed row `row` of each panel.
     ROWS says how many of the two source rows exist: 2 is the normal case, 1
     pairs `r0` with zeros (the last row of an odd K), 0 writes a zero row
-    (the padding that rounds K up to a whole 32-deep step)."""
+    (the padding that rounds K up to a whole 32-deep step). B is read in
+    its storage dtype and rounded to the tile dtype `tdt` as it packs (f32
+    to bf16 under Precision.FAST, a no-op cast otherwise)."""
     var half = tile_elems // 2
     var full_panels = cols // 16
     var tail = cols - 16 * full_panels
@@ -545,7 +561,7 @@ def _pack_vnni_pair[
         comptime if ROWS == 2:
             v1 = (r1 + 16 * p).load[width=16]()
         var dst = row + (p // 2) * tile_elems + (p % 2) * half
-        dst.store(offset=0, val=v0.interleave(v1))
+        dst.store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
     if tail > 0:
         # The partial panel through masked loads: the scalar copy it used to
         # take ran once per row pair, and with N = 31 at K = 3000 packing B
@@ -562,15 +578,15 @@ def _pack_vnni_pair[
             v0 = masked_load[16](r0 + 16 * p, mask, SIMD[dtype, 16](0))
         comptime if ROWS == 2:
             v1 = masked_load[16](r1 + 16 * p, mask, SIMD[dtype, 16](0))
-        dst.store(offset=0, val=v0.interleave(v1))
+        dst.store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
 
 
 @always_inline
 def _pack_vnni_group[
-    dtype: DType, b_org: ImmutOrigin, bp_org: MutOrigin
+    dtype: DType, tdt: DType, b_org: ImmutOrigin, bp_org: MutOrigin
 ](
     b: Tile[dtype, b_org],
-    bp: UnsafePointer[Scalar[dtype], bp_org],
+    bp: UnsafePointer[Scalar[tdt], bp_org],
     j_base: Int,
     n: Int,
     k0: Int,
@@ -607,7 +623,8 @@ def _pack_vnni_group[
         # for the hardware prefetcher to follow, and fetching only the first
         # line of each row left the rest of the span to demand misses:
         # covering the span is +6-30% on prefill and +7-10% on up-m512.
-        for o in range(0, cols, 32):
+        comptime LINE = 64 // size_of[Scalar[dtype]]()
+        for o in range(0, cols, LINE):
             prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
                 b.addr(k0 + 2 * k2 + 16, j_base + o)
             )
@@ -767,14 +784,74 @@ def _amx_pad_k_tail[
                 dst[r * 32 + p] = src[p]
 
 
+def _amx_convert_a[
+    dtype: DType, tdt: DType, a_org: ImmutOrigin, d_org: MutOrigin
+](
+    a: Tile[dtype, a_org],
+    dst: UnsafePointer[Scalar[tdt], d_org],
+    kp: Int,
+    mblocks: Int,
+    workers: Int,
+):
+    """Round A (f32) to the tile dtype into a copy with rows `kp` elements
+    apart (K rounded up to 32) and 32 * mblocks rows, zero-padded past K and
+    past the last row, so every A tile the sweep loads is whole. The rows
+    are split over `workers` threads; this is the only pass over A in the
+    f32 source dtype (B is rounded as it packs)."""
+    var m = a.rows
+    var k = a.cols
+    var rows = 32 * mblocks
+    var lane = SIMD[DType.int32, 16]()
+    comptime for e in range(16):
+        lane[e] = Int32(e)
+
+    def convert_rows(wid: Int) {read a, read dst, read kp, read m, read k, read rows, read workers, read lane}:
+        var r0 = (wid * rows) // workers
+        var r1 = ((wid + 1) * rows) // workers
+        var full = k - k % 32
+        for r in range(r0, r1):
+            var d = dst + r * kp
+            if r >= m:
+                memset_zero(d, kp)
+                continue
+            var src = a.addr(r, 0)
+            for j in range(0, full, 32):
+                var lo = (src + j).load[width=16]()
+                var hi = (src + j + 16).load[width=16]()
+                (d + j).store(offset=0, val=lo.join(hi).cast[tdt]())
+            if full < kp:
+                var left = k - full
+                var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(left)))
+                var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(left - 16)))
+                var lo = masked_load[16](src + full, m_lo, SIMD[dtype, 16](0))
+                var hi = masked_load[16](
+                    src + full + 16, m_hi, SIMD[dtype, 16](0)
+                )
+                (d + full).store(offset=0, val=lo.join(hi).cast[tdt]())
+
+    fork_join(convert_rows, workers)
+
+
+def _amx_tile_dtype[dtype: DType]() -> DType:
+    """The dtype the tiles multiply in: bf16 for bf16 and for f32 (the FAST
+    precision mode rounds f32 inputs to bf16), f16 for f16."""
+    comptime if dtype == DType.float16:
+        return DType.float16
+    return DType.bfloat16
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B on the AMX tile units (tdpbf16ps for bf16, tdpfp16ps for
-    f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for[dtype]
-    (m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit the
-    tile op for `dtype` this is a no-op and C is left unwritten."""
-    comptime if dtype == DType.bfloat16:
+    """C = A * B on the AMX tile units (tdpbf16ps for bf16 and f32, tdpfp16ps
+    for f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for
+    [dtype](m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit
+    the tile op for `dtype` this is a no-op and C is left unwritten.
+
+    f32 runs here only under Precision.FAST: A and B are rounded to bf16 (A
+    in a pre-pass, B as it packs), the products accumulate in f32, and C
+    stays f32, like torch.set_float32_matmul_precision("medium")."""
+    comptime if _amx_tile_dtype[dtype]() == DType.bfloat16:
         if _amx_thin_m(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
             return
@@ -799,8 +876,9 @@ def amx_bf16_gemm_geo[
     `workers_req` threads (0 or less picks the count from the shape). Public
     so a tuning sweep can A/B geometries in one process."""
     comptime assert (
-        dtype == DType.bfloat16 or dtype == DType.float16
-    ), "AMX kernel is bf16/f16-only"
+        dtype == DType.bfloat16 or dtype == DType.float16 or dtype == DType.float32
+    ), "AMX kernel is bf16/f16 (and f32 rounded to bf16) only"
+    comptime TDT = _amx_tile_dtype[dtype]()
     # On a target without the amx-tile (or, for f16, amx-fp16) feature the
     # intrinsics below cannot be instruction-selected; `amx_usable` is
     # comptime-False there, so this body is unreachable and can compile to
@@ -820,20 +898,23 @@ def amx_bf16_gemm_geo[
     var num_j_tiles = ceildiv(n, 32)
     var num_workers = workers_req
     if num_workers <= 0:
-        num_workers = _amx_workers[dtype](m, n, k)
-    var split_m = num_workers > 1 and _amx_split_m[dtype](m, n, k, num_workers)
+        num_workers = _amx_workers[TDT](m, n, k)
+    var split_m = num_workers > 1 and _amx_split_m[TDT](m, n, k, num_workers)
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
     # A from a zero-padded copy.
     var kp = 32 * ceildiv(k, 32)
-    var k_rem = k % 32
+    # f32 converts A to bf16 into a copy padded to whole 32-row blocks and
+    # 32-deep K steps, so it needs neither the padded A tail nor the K tail.
+    comptime CONVERT_A = TDT != dtype
+    var k_rem = 0 if CONVERT_A else k % 32
     var kc_len = min(32 * max(1, ceildiv(kc_req, 32)), kp)
     var num_kblocks = ceildiv(kp, kc_len)
     # A in 32-row blocks. A partial last block (m % 32 rows) is copied once
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
-    var m_rem = m % 32
+    var m_rem = 0 if CONVERT_A else m % 32
     var group = max(1, min(group_req, per))
     # With a single K block the accumulators never leave the registers, so
     # the M block only sizes the scratch: keep it at one A block.
@@ -849,22 +930,86 @@ def amx_bf16_gemm_geo[
     var bp_per_worker = group * tile_elems
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
+    var ac_elems = 32 * mblocks * kp if CONVERT_A else 0
     var scratch = Scratch(
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
         + 2 * mt_elems
+        + 2 * ac_elems
     )
-    var bp_buf = scratch.ptr.bitcast[Scalar[dtype]]()
+    var bp_buf = scratch.ptr.bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
     var sc_buf = (mt_buf + mt_elems).bitcast[Float32]()
+    var ac_buf = (sc_buf + num_workers * sc_per_worker).bitcast[Scalar[TDT]]()
     # Split by rows, only the worker that owns the last block reads the
     # padded copy, so it pads it itself while the others start; otherwise
     # every worker needs it before its first row block.
     var pad_in_worker = split_m
-    if m_rem > 0 and not pad_in_worker:
-        _amx_pad_a_tail(a_view, mt_buf, kp)
+    comptime if CONVERT_A:
+        _amx_convert_a(a_view, ac_buf, kp, mblocks, num_workers)
+        _amx_sweep(
+            c_view, Tile(ac_buf.as_immutable(), 32 * mblocks, kp, kp),
+            b_view, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k,
+            kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
+            mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
+            sc_per_worker,
+        )
+    else:
+        # TDT is dtype here; the bitcasts only restate that for the parser.
+        var bp_d = bp_buf.bitcast[Scalar[dtype]]()
+        var kt_d = kt_buf.bitcast[Scalar[dtype]]()
+        var mt_d = mt_buf.bitcast[Scalar[dtype]]()
+        if m_rem > 0 and not pad_in_worker:
+            _amx_pad_a_tail(a_view, mt_d, kp)
+        _amx_sweep(
+            c_view, a_view, b_view, bp_d, kt_d, mt_d, sc_buf,
+            pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+            split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+            tile_elems, bp_per_worker, sc_per_worker,
+        )
+    scratch.release()
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
+
+@always_inline
+def _amx_sweep[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmutOrigin,
+    b_org: ImmutOrigin,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    bp_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: UnsafePointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+):
+    """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
+    is in the tile dtype (the source, or its padded bf16 copy for f32, whose
+    rows are `a_view.stride` elements apart); B and C in the storage dtype."""
+
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -882,7 +1027,7 @@ def amx_bf16_gemm_geo[
         var bp = bp_buf + worker_id * bp_per_worker
         var kt = kt_buf + worker_id * 1024
         var sc = sc_buf + worker_id * sc_per_worker
-        var a_stride = k * 2  # bytes per A row
+        var a_stride = a_view.stride * 2  # bytes per A row
         var half = tile_elems // 2  # bf16 elements per packed 16-column panel
 
         _amx_configure()
@@ -959,7 +1104,8 @@ def amx_bf16_gemm_geo[
                             else:
                                 for s in range(src_steps):
                                     _amx_k_step(
-                                        a_view.addr(i0, k0 + s * 32), 16 * k,
+                                        a_view.addr(i0, k0 + s * 32),
+                                        16 * a_view.stride,
                                         a_stride, bpg + s * 512, half,
                                         two_tall, two_wide,
                                     )
@@ -999,4 +1145,3 @@ def amx_bf16_gemm_geo[
         _amx_release()
 
     fork_join(worker, num_workers)
-    scratch.release()

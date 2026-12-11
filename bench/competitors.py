@@ -13,6 +13,11 @@ MKL_NUM_THREADS or OPENBLAS_NUM_THREADS say otherwise); the JSON line records it
 MKL bf16 and f16 use cblas_gemm_bf16bf16f32 and cblas_gemm_f16f16f32, so C is
 float32 for those two. PyTorch keeps C in the input dtype.
 Summarize a JSONL file of runs with bench/competitors_summary.py.
+
+TORCH_F32_PRECISION=medium (or high) runs torch with
+torch.set_float32_matmul_precision set to it, the counterpart of
+matmul_dispatch's Precision.FAST for f32 (bf16 tiles, f32 accumulation).
+The default leaves torch at its default ("highest"). The JSON line records it.
 """
 import sys, time, ctypes, glob, os, json
 import numpy as np
@@ -34,6 +39,8 @@ if lib == "torch":
     except ImportError:
         sys.exit("torch is not installed in this environment")
     THREADS = torch.get_num_threads()
+    if os.environ.get("TORCH_F32_PRECISION"):
+        torch.set_float32_matmul_precision(os.environ["TORCH_F32_PRECISION"])
 if lib == "mkl":
     _mkl = sorted(glob.glob(os.path.join(sys.prefix, "lib", "libmkl_rt.so*")))
     if not _mkl:
@@ -91,4 +98,7 @@ for e in range(EP):
             t0=time.perf_counter(); fn(); dtm=time.perf_counter()-t0
             best=min(best,dtm)
         res.setdefault(name,[]).append(2*m*n*k/best/1e9)
-print(json.dumps({"lib":lib,"dtype":dt,"threads":THREADS,"cpus":os.cpu_count(),"res":res}))
+out = {"lib":lib,"dtype":dt,"threads":THREADS,"cpus":os.cpu_count(),"res":res}
+if lib == "torch":
+    out["f32_precision"] = torch.get_float32_matmul_precision()
+print(json.dumps(out))

@@ -75,7 +75,7 @@ def _cast_chunk[
 
 
 def decode_gemv[
-    dtype: DType, //, KU: Int = 8,
+    dtype: DType, //, KU: Int = 8, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """J-parallel GEMV optimized for decode (small M, large K x N).
 
@@ -91,7 +91,7 @@ def decode_gemv[
     finishes."""
     comptime assert KU > 0, "KU must be positive"
     comptime assert dtype.is_floating_point(), "GEMV requires floating-point dtype"
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     comptime C_ELEM = size_of[Scalar[CDT]]()
 

@@ -99,9 +99,83 @@ def _pack_b_slab[
                 dst[j] = Scalar[pdtype](0)
 
 
+@always_inline
+def _packed_jtile[
+    MR: Int, NR_VECS: Int, NELTS: Int, NR: Int, KU: Int, SHARED_A: Bool,
+    PACK_A: Bool, ct: DType, c_org: MutOrigin, dtype: DType,
+    a_org: ImmutOrigin, cdtype: DType,
+](
+    c_view: Tile[ct, c_org],
+    a_view: Tile[dtype, a_org],
+    ap_buf: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
+    ap_worker: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
+    bp_worker: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
+    m: Int,
+    k: Int,
+    pc: Int,
+    kc: Int,
+    j0: Int,
+    tile_n: Int,
+    num_full_panels: Int,
+    is_first_k: Bool,
+):
+    """One packed j-tile of `packed_gemm` for one K-panel: every NR-panel of
+    the tile over the full MR-row i-panels and the M remainder. `c_view` is
+    C itself, or the f32 staging copy of a narrow C (dtype `ct`)."""
+    for jp in range(ceildiv(tile_n, NR)):
+        var jr = jp * NR
+        var cols = min(NR, tile_n - jr)
+        var bp_panel = bp_worker + jp * kc * NR
+
+        # Full MR-row i-panels. A partial NR-panel (cols < NR) runs
+        # the SAME register-tiled sweep through the zero-padded pack
+        # and masks the store to the valid columns.
+        for ip in range(num_full_panels):
+            var i = ip * MR
+            if cols == NR:
+                comptime if PACK_A:
+                    var ap = (
+                        ap_buf + i * k + pc * MR
+                    ) if SHARED_A else (ap_worker + i * kc)
+                    full_microkernel[ct, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i, j0 + jr), ap, MR, 1,
+                        bp_panel, kc, is_first_k,
+                    )
+                else:
+                    full_microkernel[ct, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i, j0 + jr),
+                        a_view.addr(i, pc), 1, k,
+                        bp_panel, kc, is_first_k,
+                    )
+            else:
+                comptime if PACK_A:
+                    var ap = (
+                        ap_buf + i * k + pc * MR
+                    ) if SHARED_A else (ap_worker + i * kc)
+                    partial_n_microkernel[ct, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i, j0 + jr), ap, MR, 1,
+                        bp_panel, kc, cols, is_first_k,
+                    )
+                else:
+                    partial_n_microkernel[ct, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i, j0 + jr),
+                        a_view.addr(i, pc), 1, k,
+                        bp_panel, kc, cols, is_first_k,
+                    )
+
+        # M-remainder (m % MR rows): one masked block reusing the
+        # same packed B panel.
+        var i = num_full_panels * MR
+        if i < m:
+            masked_microkernel[ct, MR, NR_VECS, NELTS, NR](
+                c_view.sub(i, j0 + jr), a_view.sub(i, pc),
+                bp_panel, kc, m - i, cols, is_first_k,
+            )
+
+
 def packed_gemm[
     dtype: DType, MR: Int, NR: Int, KC: Int, KU: Int, TILE_N: Int,
-    SHARED_A: Bool = False, PACK_A: Bool = True,
+    SHARED_A: Bool = False, PACK_A: Bool = True, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Packed C = A * B: pack A and B into cache-friendly panels, then run the
     `RegisterTile` micro-kernel over them, parallelized across N (j-tiles).
@@ -121,7 +195,7 @@ def packed_gemm[
     A/B panels are CDT elements (the pack widens bf16 to f32 as it copies),
     the unpacked-A gathers widen on load, and C stays in the storage dtype,
     cast at the register-tile boundary."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     comptime NR_VECS = NR // NELTS
 
@@ -150,9 +224,21 @@ def packed_gemm[
         else:
             ap_per_worker = ceildiv(m, MR) * MR * kc_eff
             ap_elems = num_workers * ap_per_worker
-    var scratch = Scratch(bp_bytes + ap_elems * size_of[Scalar[CDT]]())
+    # A narrow storage dtype (bf16, f16 off native f16) over more than one
+    # K-panel keeps C's partial sums in an f32 staging copy, so they are not
+    # rounded to the storage dtype between panels (that rounded f16 once per
+    # KC rows of K: max_rel 0.0016 at K = 8192 against 0.0005 staged, and
+    # Precision.ACCURATE promises f32 accumulation for f16 and bf16).
+    comptime STAGE_OK = CDT != dtype
+    var staged = STAGE_OK and k > KC
+    var ap_bytes = (ap_elems * size_of[Scalar[CDT]]() + 63) & ~63
+    var stage_bytes = m * n * size_of[Scalar[CDT]]() if staged else 0
+    var scratch = Scratch(bp_bytes + ap_bytes + stage_bytes)
     var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
     var ap_buf = (scratch.ptr + bp_bytes).bitcast[Scalar[CDT]]()
+    var stage_view = Tile[CDT, MutUntrackedOrigin](
+        (scratch.ptr + bp_bytes + ap_bytes).bitcast[Scalar[CDT]](), m, n, n
+    )
 
     comptime if PACK_A:
         if SHARED_A:
@@ -168,7 +254,7 @@ def packed_gemm[
                     )
             fork_join(pack_shared, num_workers)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut ap_buf, read m, read n, read k, read num_j_tiles, read num_full_panels, read num_workers, read bp_per_worker, read ap_per_worker}:
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut ap_buf, read m, read n, read k, read num_j_tiles, read num_full_panels, read num_workers, read bp_per_worker, read ap_per_worker, read staged, read stage_view}:
         var per = ceildiv(num_j_tiles, num_workers)
         var jt0 = worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
@@ -198,64 +284,38 @@ def packed_gemm[
                 _pack_b_slab[dtype, NR, NR_VECS, NELTS](
                     b_view, bp_worker, pc, j0, kc, tile_n
                 )
-
-                for jp in range(ceildiv(tile_n, NR)):
-                    var jr = jp * NR
-                    var cols = min(NR, tile_n - jr)
-                    var bp_panel = bp_worker + jp * kc * NR
-
-                    # Full MR-row i-panels. A partial NR-panel (cols < NR) runs
-                    # the SAME register-tiled sweep through the zero-padded pack
-                    # and masks the store to the valid columns.
-                    for ip in range(num_full_panels):
-                        var i = ip * MR
-                        if cols == NR:
-                            comptime if PACK_A:
-                                var ap = (
-                                    ap_buf + i * k + pc * MR
-                                ) if SHARED_A else (ap_worker + i * kc)
-                                full_microkernel[
-                                    dtype, MR, NR_VECS, NELTS, NR, KU
-                                ](
-                                    c_view.sub(i, j0 + jr), ap, MR, 1,
-                                    bp_panel, kc, is_first_k,
-                                )
-                            else:
-                                full_microkernel[
-                                    dtype, MR, NR_VECS, NELTS, NR, KU
-                                ](
-                                    c_view.sub(i, j0 + jr),
-                                    a_view.addr(i, pc), 1, k,
-                                    bp_panel, kc, is_first_k,
-                                )
-                        else:
-                            comptime if PACK_A:
-                                var ap = (
-                                    ap_buf + i * k + pc * MR
-                                ) if SHARED_A else (ap_worker + i * kc)
-                                partial_n_microkernel[
-                                    dtype, MR, NR_VECS, NELTS, NR, KU
-                                ](
-                                    c_view.sub(i, j0 + jr), ap, MR, 1,
-                                    bp_panel, kc, cols, is_first_k,
-                                )
-                            else:
-                                partial_n_microkernel[
-                                    dtype, MR, NR_VECS, NELTS, NR, KU
-                                ](
-                                    c_view.sub(i, j0 + jr),
-                                    a_view.addr(i, pc), 1, k,
-                                    bp_panel, kc, cols, is_first_k,
-                                )
-
-                    # M-remainder (m % MR rows): one masked block reusing the
-                    # same packed B panel.
-                    var i = num_full_panels * MR
-                    if i < m:
-                        masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
-                            c_view.sub(i, j0 + jr), a_view.sub(i, pc),
-                            bp_panel, kc, m - i, cols, is_first_k,
+                comptime if STAGE_OK:
+                    if staged:
+                        _packed_jtile[MR, NR_VECS, NELTS, NR, KU, SHARED_A, PACK_A](
+                            stage_view, a_view, ap_buf, ap_worker, bp_worker,
+                            m, k, pc, kc, j0, tile_n, num_full_panels,
+                            is_first_k,
                         )
+                        continue
+                _packed_jtile[MR, NR_VECS, NELTS, NR, KU, SHARED_A, PACK_A](
+                    c_view, a_view, ap_buf, ap_worker, bp_worker, m, k, pc,
+                    kc, j0, tile_n, num_full_panels, is_first_k,
+                )
+
+        # Staged: narrow this worker's columns of the f32 partial sums into C
+        # once, after the last K-panel.
+        comptime if STAGE_OK:
+            if staged:
+                var j_lo = jt0 * TILE_N
+                var j_hi = min(n, jt1 * TILE_N)
+                for i in range(m):
+                    var src = stage_view.addr(i, j_lo)
+                    var dst = c_view.addr(i, j_lo)
+                    var j = 0
+                    while j + NELTS <= j_hi - j_lo:
+                        dst.store(
+                            offset=j,
+                            val=src.load[width=NELTS](offset=j).cast[dtype](),
+                        )
+                        j += NELTS
+                    while j < j_hi - j_lo:
+                        dst[j] = src[j].cast[dtype]()
+                        j += 1
 
     fork_join(worker, num_workers)
     scratch.release()
@@ -263,7 +323,7 @@ def packed_gemm[
 
 @always_inline
 def pack_b_only_2d[
-    dtype: DType, MR: Int, NR: Int, KU: Int
+    dtype: DType, MR: Int, NR: Int, KU: Int, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Pack-B-only GEMM parallelized over a 2D (column, MR-row-block) grid.
 
@@ -283,7 +343,7 @@ def pack_b_only_2d[
     route admits a deeper K because its L2 budget already bounds K*N (see
     `_small_box` in dispatch.mojo). A reads from source unpacked.
     docs/DESIGN.md "Small-N square"."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     comptime NR_VECS = NR // NELTS
 
@@ -367,7 +427,7 @@ def pack_b_only_2d[
 
 
 def pack_b_all_msplit[
-    dtype: DType, MR: Int, NR: Int, KU: Int
+    dtype: DType, MR: Int, NR: Int, KU: Int, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Pack all of B once (the workers share the packing by column panels),
     then split M: each worker walks its row blocks, every column panel per
@@ -378,7 +438,7 @@ def pack_b_all_msplit[
     this short writing C costs as much as the FMAs. Here the packed B
     (K x N) must stay cache-resident for every worker, so callers gate it
     to a B within the L2."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     comptime NR_VECS = NR // NELTS
 
