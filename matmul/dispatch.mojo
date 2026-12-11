@@ -634,7 +634,13 @@ def matmul_dispatch[
             # Narrow N: the NR=16 / TILE_N=16 tile (KU=4) so a small N still splits
             # into enough j-tiles to fill the cores.
             packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
-    elif n <= m:
+    elif n <= m or (k > n and 8 * n <= 9 * m and 8 * k <= 9 * n):
+        # A near-square with K a little above N used to fall to the tall-K
+        # tile, built for K well past N: f32 513x515x517 ran 375 GFLOPS
+        # there against 563 on the square-ish path (300x310x320 1.5x,
+        # 256x280x300 1.6x, f64 1.2-1.7x). Near-squares with N >= K keep
+        # the wide-N path, which measured ahead (400x420x400 0.87-0.90x
+        # moved).
         _square_ish(c, a, b)
     elif n >= k:
         _wide_n(c, a, b)
