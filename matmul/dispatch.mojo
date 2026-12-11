@@ -841,6 +841,22 @@ def matmul_dispatch[
         # and keeps its routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
     elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 9 <= m <= 64
+        and m < n
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 21)
+        and (n < 512 or (m <= 16 and n < 1024))
+    ):
+        # Past the box above (N up to 512, B up to 2 MB) the column-split
+        # no-pack kernel beat the routes below in f32 too: 16x300x640 2.2x,
+        # 32x500x640 1.55x, 48x300x1000 1.39x, 64x500x1000 1.29x, and to
+        # N = 1024 at 16 rows (16x1000x500 1.38x). Wider N or more rows
+        # lost (48x2048x200 0.86x, 100x300x200 0.84x), and so did N = 512
+        # and 1024 themselves, which split into whole 128-wide j-tiles per
+        # core for the packed kernel (64x512x1024 0.63x, 32x512x512 0.83x).
+        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+    elif (
         dtype == DType.float64
         and not _IS_16_REG
         and 9 <= m <= 128

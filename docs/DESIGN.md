@@ -1917,3 +1917,16 @@ rounds: f64 3000x64x4096 2.42x, 300x64x4096 2.24x, 640x64x3000 1.69x,
 640x64x8000 1.65x, 1000x48x4096 1.46x; f32 300x128x4096 1.77x,
 1000x100x3000 1.30x, 640x128x3000 1.12x. Level: B under 1 MB, f64 N = 40,
 f32 3000x64x4096 (4 vectors).
+
+## f32 small-M wide boxes: column split
+
+Past the f32 small wide box (N up to 512, B up to 512 KB, which takes
+`nopack_gemm[6,4]`), shapes with 9 to 64 rows, M < N, and B up to 2 MB
+went to the packed routes, which pay a B pack for few rows. They now take
+the column-split no-pack kernel `nopack_ncols_gemm[8,3]` for N under 512,
+or N under 1024 at up to 16 rows. Dispatch A/B, 6 alternated rounds:
+16x300x640 1.97x, 9x300x300 2.08x, 32x500x640 1.48x, 16x1000x500 1.42x,
+48x300x640 1.29x, 64x500x1000 1.28x, 64x300x200 1.15x. N = 512 and 1024
+stay packed (they split into whole 128-wide j-tiles per core: 64x512x1024
+and 32x512x512 lost with the column split), as do wider N and more rows
+(48x2048x200 0.86x, 100x300x200 0.84x before the gate).
