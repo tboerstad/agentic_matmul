@@ -175,6 +175,8 @@ def main() raises:
     check[DType.float64](5, 200, 3001, 1e-9)    # f64 few rows, B 4.8 MB: K split
     check[DType.float64](13, 601, 601, 1e-9)    # f64 9-16 rows, B 2.8 MB: column split
     check[DType.float64](23, 801, 199, 1e-9)    # f64 9-32 rows, wide N, B < 2 MB: column split
+    check[DType.float32](3, 1024, 1001, 1e-3)   # 4 KB B stride, few rows: K split
+    check[DType.float64](7, 512, 513, 1e-9)     # f64 4 KB B stride: K split
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails

@@ -1988,3 +1988,18 @@ whole 512-column steps puts B's rows 4 KB apart: walking down a column
 chunk of B then keeps hitting the same cache sets, and the column split
 lost (32x512x510 0.51x, 16x512x510 0.68x), so those stay packed. 33 rows
 and up keep their routes.
+
+## Few rows with B rows 4 KB apart: K split
+
+The 2-8 row column split walks down a column chunk of B. When N times the
+element size is a multiple of 4 KB, every row of that chunk lands in the
+same few cache sets, and past a few hundred rows of K the chunk falls out
+of L2: f64 8x512x510 ran 94 GFLOPS against 199 for 8x500x510. With K >= 500
+and B up to 4 MB those shapes now take `ksplit_gemm`, which reads whole
+rows of B. Dispatch A/B vs 157, 10 rounds with an A/A copy: f32
+2x1024x1000 2.31x, 4x1024x1000 2.33x, 8x1024x1000 2.04x, 3x2048x500
+1.58x, 2x1024x500 1.53x, 8x2048x500 1.38x, 8x1024x510 1.35x; f64
+2x512x1000 3.36x, 4x512x1000 2.23x, 8x1024x500 1.35x, 8x512x510 1.34x,
+5x512x500 1.35x. Shallower K kept enough cached (f64 5x512x300 0.47x and
+f32 8x1024x400 0.87x on the K split), f32 N = 512 (2 KB apart) measured
+mixed, and past 4 MB f64 was level (6x1024x600).
