@@ -2034,3 +2034,15 @@ ours 424 -> 532), 200x200x600 1.23x, 800x160x800 1.17x, 1000x256x400
 128x200x600, 500x192x700, 2000x200x300, 4000x200x150, 130x140x3000. A
 600 KB B lost on this kernel (500x250x600, 600x300x700). Idea from a
 Fable consult (it pointed at the j-tile imbalance on 500x200x600).
+
+## f32 few rows, wide N, shallow K: column split
+
+The f32 small-M column split stopped at N 512 (1024 for up to 16 rows).
+Up to 32 rows with K at most 256, wider N went to the packed 2D grid,
+which packs B for a job of a few tens of microseconds and leaves a
+masked tail panel when M is not a multiple of 6. Those shapes now take
+the column split too (N in 512-column steps stays packed). Dispatch A/B
+vs 160, 14 rounds with an A/A copy: 20x2000x40 1.47x, 24x800x200 1.32x
+(0.85x of torch before), 24x1200x256 1.30x, 32x800x256 1.28x,
+24x3000x128 1.10x; 30x3000x64 and 32x1500x150 level. Idea from a Fable
+consult.

@@ -950,7 +950,11 @@ def matmul_dispatch[
         and 9 <= m <= 64
         and m < n
         and k * n * size_of[Scalar[dtype]]() <= (1 << 21)
-        and (n < 512 or (m <= 16 and n < 1024))
+        and (
+            n < 512
+            or (m <= 16 and n < 1024)
+            or (m <= 32 and k <= 256 and n % 512 != 0)
+        )
         and (n % 512 != 0 or k * n * size_of[Scalar[dtype]]() <= (3 << 19))
     ):
         # Past the box above (N up to 512, B up to 2 MB) the column-split
@@ -962,7 +966,11 @@ def matmul_dispatch[
         # core for the packed kernel (64x512x1024 0.63x, 32x512x512 0.83x).
         # At 16 rows N = 512 still wins with a small B (16x512x500 1.30x)
         # and lost near the 2 MB cap (16x512x1000 0.78x; 16x768x600 still
-        # won 1.35x), so N = 512 stops at a 1.5 MB B.
+        # won 1.35x), so N = 512 stops at a 1.5 MB B. Up to 32 rows with K
+        # at most 256 the column split also wins at any wider N (the packed
+        # 2D grid packs B for a job of a few tens of us): 24x800x200 1.4x,
+        # 20x2000x40 1.45x, 24x1200x256 1.3x. N in 512-column steps stays
+        # packed there (4 KB-apart B rows, see the K split notes).
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif (
         dtype == DType.float64
