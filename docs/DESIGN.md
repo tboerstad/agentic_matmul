@@ -1630,3 +1630,21 @@ N >= K keep the wide-N path, which measured slightly ahead there
 Note on PR 130 (small bf16 AMX): the first AMX call in a process pays the
 one-time tile permission and setup, about 100-140 us; a small shape can now
 be that first call.
+
+## K-split for small M x N with a deep K
+
+`matmul/ksplit.mojo` splits K across the cores: each core runs the no-pack
+register tile (6 x 4 vectors) over its K slice into a private partial C
+(core 0 straight into C), and the partials are summed into C afterwards.
+The M-parallel routes give each core a few rows and stream all of B once per
+6-row block, from L3 once B passes the L2. Split by K, each core reads only
+its slice of B, which stays in its own L2. Gate (`_ksplit_fits`, f32/f64
+on 32-register targets): M, N <= 256, M x N <= 32K, B over 5/8 of the L2
+(just past half, f32 256x128x2049 lost 0.87x) and a per-core slice at most
+half the L2. At most one worker per 64-deep K slice, so worker 0, which
+writes C directly, never has an empty slice. Dispatch A/B on a 4-core Emerald
+Rapids (5-8 alternated rounds): f64 64x64x4096 2.3x (110 -> 258 GFLOPS,
+MKL 195), 256x64x4096 2.4x, 128x128x4096 1.7-1.8x; f32 32x64x8192 5.3x,
+128x128x4096 2.1-2.3x, 100x100x10000 3.6x, 16x16x65536 10x. Shapes outside
+the gate measured worse with it: f32 256x256x4096 0.93x, f64 64x64x1024
+0.76x, f64 100x100x10000 0.90x.

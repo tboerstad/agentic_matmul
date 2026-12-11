@@ -98,6 +98,10 @@ def main() raises:
     # partial last vector and tails of 1, 2, 3 and 4 vectors.
     ragged_n[DType.float32](1e-4)
     check[DType.bfloat16](6, 2048, 512, 0.02)     # wide-N small box, widened
+    # K-split (small M x N, B past half the L2): M/N tails, K not a
+    # multiple of the 64-element slice step.
+    check[DType.float32](37, 70, 5000, 1e-4)
+    check[DType.float32](32, 64, 8192, 1e-4)
     check[DType.bfloat16](6, 301, 2050, 0.02)     # tall-K, widened packed A
     # bf16 stores in bf16 and computes in f32 (docs/SOL.md idea 2): the packed
     # panels widen at pack time, the no-pack/GEMV paths widen on load, and C

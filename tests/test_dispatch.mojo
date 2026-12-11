@@ -4,6 +4,7 @@
 # (full MR panels, NR remainders, and M tails) across both projection
 # orientations. Run from the repo root: mojo -I . tests/test_dispatch.mojo
 from matmul import Matrix, matmul_dispatch
+from matmul.ksplit import ksplit_gemm
 from std.math import abs
 
 
@@ -44,8 +45,38 @@ def check(m: Int, n: Int, k: Int) raises:
         raise Error("mismatch")
 
 
+def check_ksplit(m: Int, n: Int, k: Int) raises:
+    """`ksplit_gemm` called directly, with C full of junk first: every part
+    of C must be overwritten, whatever K and the core count."""
+    var a = Matrix(m, k)
+    var b = Matrix(k, n)
+    var c = Matrix(m, n)
+    var c_ref = Matrix(m, n)
+    fill(a, 17)
+    fill(b, 13)
+    for i in range(m):
+        for j in range(n):
+            c[i, j] = 1e30
+    ksplit_gemm[DType.float64, 6, 4](c, a, b)
+    naive(c_ref, a, b)
+    var max_err = Float64(0)
+    for i in range(m):
+        for j in range(n):
+            max_err = max(max_err, abs(c[i, j] - c_ref[i, j]))
+    var ok = max_err < 1e-7
+    print("  ksplit M=", m, "N=", n, "K=", k, "| max_err=", max_err,
+          "|", "OK" if ok else "FAIL")
+    if not ok:
+        raise Error("mismatch")
+
+
 def main() raises:
     print("=== correctness: dispatch vs naive ===")
+    # K-split called directly over small K (fewer 64-deep slices than cores).
+    for kk in [1, 63, 64, 65, 100, 192, 257]:
+        check_ksplit(10, 10, kk)
+    check_ksplit(5, 5, 65)
+    check_ksplit(6, 8, 64)
     # Exercise full MR panels, NR remainders, and M tails for both orientations.
     # M>256 hits the new wide-N 6x32 branch; 257/300 also stress its M-tail.
     var ms = [2, 3, 4, 5, 6, 7, 13, 64, 65, 70, 96, 128, 130, 256, 257, 300, 384, 512]
@@ -62,6 +93,8 @@ def main() raises:
     check(37, 4, 5000)    # N = 4 row-dot
     check(500, 3, 129)    # N = 3 row-dot
     check(513, 515, 517)  # near-square, K > N > M: square-ish route
+    check(64, 64, 4096)   # K-split
+    check(37, 50, 3001)   # K-split, M/N/K tails
     check(300, 1100, 1100)
     check(384, 1100, 1100)
     # Small-N branch (N <= 192 -> narrow NR=16/TILE_N=16 tile). Cover N values
