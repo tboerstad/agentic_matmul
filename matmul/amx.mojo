@@ -359,6 +359,38 @@ def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
     return (_AMX_KC_TALL, max(1, budget // (_AMX_KC_TALL * 64)), 64)
 
 
+comptime _AMX_KC_THIN = 256
+comptime _AMX_GROUP_THIN = 32
+
+
+def _amx_thin_m(m: Int, n: Int, k: Int) -> Bool:
+    """Whether a bf16 shape takes the thin-M geometry: 256-deep K blocks over
+    a group of up to 32 j-tiles (512 KB of packed B), the whole M in one M
+    block.
+
+    With a few A rows the kernel is bound by streaming B, and the default
+    geometry streams it in narrow strips: a 2048-deep K block leaves room
+    for 6 j-tiles in the L2 budget, so the pack reads 384 bytes from each of
+    2048 B rows per visit. The thin geometry reads 2 KB from each of 256 rows
+    instead. That costs a round trip of the f32 accumulators through the
+    scratch every 8 K steps, which a few A rows can afford and a tall M
+    cannot (see `_amx_geometry`). Measured on a 4-core Emerald Rapids
+    (median of 4 alternated runs, against the default geometry):
+
+      * M <= 32, K >= 1024: 1.1-1.33x on N = 2048-6144 (16x4096x4096 388
+        -> 503 GFLOPS, torch 519), 1.23x at K = 11008, 1.08x at N = 11008.
+        Level at N = 1024 and 0.88-0.91x at N = 512, where a worker has only
+        4 j-tiles and the default group already holds them all: so N >= 2048.
+      * M = 33-128 gains only when a B row is a whole number of 4 KB pages
+        (N = 4096: 1.13-1.28x at M = 64, 1.17-1.23x at M = 96-128), where
+        the default pack's rows alias in the cache sets. Elsewhere it lost:
+        0.97x on 64x4000x2048, 0.88x on 128x11008x4096.
+    """
+    if k < 1024 or n < 2048 or m > 128:
+        return False
+    return m <= 32 or (n * 2) % 4096 == 0
+
+
 def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """Whether the workers split M instead of N. Splitting N puts the
     boundary between two workers' columns inside a C row, and when a C row is
@@ -675,6 +707,10 @@ def amx_bf16_gemm[
     f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for[dtype]
     (m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit the
     tile op for `dtype` this is a no-op and C is left unwritten."""
+    comptime if dtype == DType.bfloat16:
+        if _amx_thin_m(a.rows, b.cols, a.cols):
+            amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
+            return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
 
