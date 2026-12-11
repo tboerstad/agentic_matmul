@@ -1841,8 +1841,9 @@ level or lost (f64 12x100x300 0.90x, 15x64x400 0.97x) and stays serial.
 An AMX K step is 32 deep and a shorter K pads to it, and the kernel packs
 all of B whatever M is. Two bf16 bands lost badly to it (bf16 grid vs
 torch: 2048x777x2 0.24x, 8x127x3000 0.47x, 8x640x512 0.71x):
-- K < 8, or K < 16 with M * N < 2^19: `amx_shape_ok` now refuses, and with
-  M >= 64 dispatch runs the M-parallel no-pack kernel (6 x 4 vectors,
+- K < 8, K 8-11 with M * N < 2^19, or K 12-15 with M * N < 2^18: `amx_shape_ok`
+  now refuses, and with
+  M >= 16 dispatch runs the M-parallel no-pack kernel (6 x 4 vectors,
   widening on load). 2048x777x2 20 -> 158 GFLOPS, 300x3000x4 3.6x,
   640x255x8 2.35x, 4096x512x4 1.27x.
 - 8 rows with N <= 640 and B within 2 MB: the column-split kernel.
