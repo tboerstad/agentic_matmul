@@ -37,11 +37,12 @@ def f16_amx_tol(k: Int) -> Float64:
 
 def ragged_n[dtype: DType](tol: Float64) raises:
     """Shapes whose N leaves a ragged remainder on the no-pack routes
-    (serial, thin-N, small box). A negative `tol` means the f16 K-scaled
+    (serial, thin-N, small box), and N = 1..4 (the row-dot route, with
+    row and K tails). A negative `tol` means the f16 K-scaled
     tolerance."""
-    var ms = [3000, 100, 200, 64, 70, 67, 263]
-    var ns = [30, 100, 200, 1, 17, 33, 135]
-    var ks = [3000, 100, 200, 700, 700, 600, 200]
+    var ms = [3000, 100, 200, 64, 70, 67, 263, 300, 13, 1000, 1000, 37, 500]
+    var ns = [30, 100, 200, 1, 17, 33, 135, 1, 1, 1, 2, 4, 3]
+    var ks = [3000, 100, 200, 700, 700, 600, 200, 7, 4100, 33, 333, 5000, 129]
     for i in range(len(ms)):
         var t = tol if tol >= 0 else f16_amx_tol(ks[i])
         check[dtype](ms[i], ns[i], ks[i], t)

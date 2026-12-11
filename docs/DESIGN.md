@@ -1568,3 +1568,23 @@ the cast). Shallow-K shapes are bound by writing C: 2048x2048x32 1.4-1.6x,
 set 0.98-1.07x (8 alternated rounds). Deferring each block's narrowing by one
 j-tile, so the vector loads do not follow the tile stores directly, measured
 0.95-1.09x on top and was left out.
+
+## Matrix times vector (N = 1): row dot products
+
+With a single column of B every general kernel wastes most of its width:
+the register tiles run 1 live lane in 16 (f32), and AMX pads b to a
+16-column panel. `matmul/rowdot.mojo` computes each C element as the dot
+product of a contiguous A row with the contiguous b: 8 rows per pass so one
+b vector load feeds 8 FMAs, 2 vectors per row per step, f32 accumulation
+(f64 for f64), rows split across the cores at about 64K multiply-adds per
+worker. Dispatch A/B on a 4-core Emerald Rapids (6 alternated rounds): f32
+3-21x (4096x1x4096 15 -> 49 GFLOPS, torch 46), bf16 1.2x on the AMX-sized
+4096x1x4096 and 4.5-31x elsewhere. Large shapes sit at the A streaming
+bandwidth. Tried: 4 rows x 2 vectors, 8 x 1, 2 x 4; 8 x 2 was best or tied.
+
+The route also covers N = 2 to 4 (B copied into contiguous columns first,
+4 rows x 2 vectors at N = 2, 4 x 1 at N = 3 and 4, 128K multiply-adds per
+worker at N = 3-4), behind AMX for bf16 and f16. f16 now accumulates these
+dot products in f32 on every target, so results are more accurate than the
+native-f16 kernels' and not bit-identical to them. K under 32 stays on the
+serial kernel (one unrolled step is 32 f32 lanes; 9x1x17 lost 0.63x).

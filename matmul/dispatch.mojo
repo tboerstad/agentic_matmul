@@ -15,6 +15,7 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, serial_gemm
 from matmul.packed import pack_b_only_2d, packed_gemm
+from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
 
@@ -556,6 +557,14 @@ def matmul_dispatch[
     var n = c.cols
     var k = a.cols
 
+    # Matrix times vector: dot products along A's rows (matmul/rowdot.mojo).
+    # Ahead of AMX, which pads b to a 16-column panel (4096x1x4096 bf16
+    # 1.24x over it). With K under 32 a row is shorter than one unrolled
+    # step and runs scalar, and the serial kernel wins (9x1x17 f32 0.63x).
+    if n == 1 and m > 1 and k >= 32:
+        rowdot_gemm(c, a, b)
+        return
+
     # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
     # tdpbf16ps for bf16 on any shape above the tiny cutoff with at least 8
     # rows, tdpfp16ps for f16 inside the stricter amx_f16_shape_ok gate on
@@ -565,6 +574,21 @@ def matmul_dispatch[
         if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
             return
+
+    # Two to four columns: the same row dots over a transposed copy of B.
+    # Below 2^17 multiply-adds, K under 32, or too few rows the serial
+    # kernel is faster (8x4x4096 0.61x, 100x4x40 0.68x, f64 16x4x4096 0.57x;
+    # 16x2x8192 still wins 1.2-2.1x); above, f32 measured 1.3-4.2x. bf16 and
+    # f16 reach this only when AMX did not take the shape (on AMX parts the
+    # tile kernel won 512x4x512 and 4096x4x4096 by 1.4x).
+    if (
+        2 <= n <= ROWDOT_MAX_N
+        and k >= 32
+        and m >= (16 if n == 2 else 32)
+        and m * n * k >= (1 << 17)
+    ):
+        rowdot_gemm(c, a, b)
+        return
 
     if m * n * k < (1 << 19):
         serial_gemm[dtype, 6, 2](c, a, b)

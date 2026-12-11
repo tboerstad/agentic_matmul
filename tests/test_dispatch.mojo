@@ -55,6 +55,12 @@ def main() raises:
         check(ms[i], 770, 512)    # wide-N, N not a multiple of TILE_N (remainder)
     # M>256 wide-N with K>1024 exercises the KC=1024 branch's multi-k-panel
     # accumulation (2 panels: 1024 + partial) + N remainder + M tail together.
+    check(300, 1, 7)      # N = 1 row-dot, row tail, K below one vector
+    check(1000, 1, 1033)  # N = 1 row-dot, threaded, K tail
+    check(13, 1, 4100)    # N = 1 row-dot, single worker
+    check(1001, 2, 333)   # N = 2 row-dot, row and K tails
+    check(37, 4, 5000)    # N = 4 row-dot
+    check(500, 3, 129)    # N = 3 row-dot
     check(300, 1100, 1100)
     check(384, 1100, 1100)
     # Small-N branch (N <= 192 -> narrow NR=16/TILE_N=16 tile). Cover N values
