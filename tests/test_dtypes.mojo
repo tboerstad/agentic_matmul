@@ -102,6 +102,7 @@ def main() raises:
     # multiple of the 64-element slice step.
     check[DType.float32](37, 70, 5000, 1e-4)
     check[DType.float32](32, 64, 8192, 1e-4)
+    check[DType.float32](257, 129, 1030, 1e-4)  # mid N, 2D grid, tails
     check[DType.bfloat16](6, 301, 2050, 0.02)     # tall-K, widened packed A
     # bf16 stores in bf16 and computes in f32 (docs/SOL.md idea 2): the packed
     # panels widen at pack time, the no-pack/GEMV paths widen on load, and C
