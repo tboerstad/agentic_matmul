@@ -2185,3 +2185,16 @@ random shapes, 8-191 rows, K 1024-9000: f32 up to 1.89x (21x553x4892), 1.82x
 the partial sums cost more than they save: f32 at most 32 rows with N >= 2000
 (32x2000x8000 0.92x), f64 at most 16 rows or N >= 1500 (8x512x2048 0.86x,
 150x1500x3000 0.92x).
+
+## Tall K from 192 to 300 rows, narrow N: packed K split
+
+From 192 rows the tall-K packed path uses 4*NELTS-wide j-tiles, so N up to
+640 gives each core one or two tiles (f32 N=320 is 5 tiles on 4 cores). The
+packed K split above shares out evenly here too. Route: 192-300 rows (f32) or
+192-256 rows (f64), N <= 640, K >= 3073 (f32) or 3000 (f64). From 256 rows,
+N=256 and N=512 stay packed (f32 256x256x6000 0.89x in-process), and so does
+N < 320. Alternated built binaries vs the previous route (A/A copy), 30
+random shapes, 185-310 rows: f32 223x268x3949 1.92x, 216x277x8425 1.76x,
+226x307x6296 1.71x, 252x513x9590 1.49x, 214x591x3636 1.38x; f64 223x268x3949
+1.55x, 216x277x8425 1.54x, 224x390x3971 1.41x. None below 0.97 (A/A spread
+0.96-1.05).

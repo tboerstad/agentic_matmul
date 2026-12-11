@@ -665,6 +665,25 @@ def _tall_k[
             # 280x300x1200 1.8x, 600x640x1600 1.2x, f64 1.1-1.6x. At
             # N >= 1024 it held level (256x1024x3072 0.94x, 900x1000x1100
             # 1.02x), so those keep the packed kernel.
+            # 192 to 300 rows on a narrow N split K too: the packed path's
+            # 4*NELTS-wide j-tiles give each core one or two (N=320 is 5 of
+            # them on 4 cores), and the K split shares out evenly. f32
+            # 192x192x4000 1.85x, 230x320x6000 1.65x, 256x384x4000 1.48x,
+            # 300x640x6000 1.19x; f64 192x320x3000 1.51x, 230x448x6000 1.29x,
+            # 256x640x4000 1.13x (in-process A/B). N=256 and N=512 from 256
+            # rows stay packed (f32 256x256x6000 0.89x, f64 300x512x4000
+            # 0.93x), as do f64 past 256 rows (300x384x6000 0.93x) and K
+            # below 3000 (f32 256x384x3000 0.96x).
+            comptime big_m = 300 if dtype == DType.float32 else 256
+            comptime min_k = 3073 if dtype == DType.float32 else 3000
+            if (
+                192 <= m <= big_m and n <= 640 and k >= min_k
+                and (m < 256 or (n >= 320 and n % 256 != 0))
+            ):
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](
+                    c, a, b
+                )
+                return
             if k <= 3072:
                 if m < 192:
                     var tiles = ceildiv(n, 8 * NELTS)
