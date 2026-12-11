@@ -1,5 +1,10 @@
 """AMX bf16/f16 GEMM: tdpbf16ps / tdpfp16ps tile microkernel (docs/SOL.md idea 3).
 
+Under Precision.FAST f32 runs here too, on tdpbf16ps: each worker rounds the
+32-row A block it is about to sweep from f32 to bf16 into its own zero-padded
+block (`_amx_convert_block`), B is rounded as it packs, and the f32
+accumulators go to the f32 C unrounded (torch's "medium" f32 precision).
+
 f16 runs the same kernel with tdpfp16ps on parts with AMX-FP16 (same
 pair-interleaved B layout, same f32 accumulation), behind a stricter shape
 gate (`amx_f16_shape_ok`); docs/DESIGN.md "AMX fp16" has the measurements.
