@@ -1540,3 +1540,20 @@ against the same dispatch with the scalar conversion:
 | box512 (512 x 128 x 512) | 1.411 +/- 0.066 | WIN |
 | sq512 | 1.096 +/- 0.025 | WIN |
 | prefill (96 x 11008 x 2048) | 1.018 +/- 0.033 | tie |
+
+## bf16 AMX: thin-M geometry
+
+With M <= 128 the AMX kernel is bound by streaming B, and the default
+geometry streams it in narrow strips: at K = 4096 a 2048-deep K block leaves
+room for 6 j-tiles in the L2 budget, so the pack reads 384 bytes from each of
+2048 B rows per visit. For bf16 with K >= 1024 and N >= 2048, and either
+M <= 32 or a B row that is a whole number of 4 KB pages (M <= 128), the
+kernel now runs 256-deep K blocks over a group of up to 32 j-tiles (2 KB per
+row per visit). The f32 accumulators then round-trip through the scratch
+every 8 K steps, which a few A rows can afford. Dispatch A/B against the
+previous tip on a 4-core Emerald Rapids (6-14 alternated rounds): 1.27-1.33x
+on 8/16/32/64 x 4096 x 4096 (16 rows: 388 -> 503 GFLOPS, torch 519), 1.17x at
+M = 96, 1.11x at M = 128, 1.23x on 16x4096x11008, 1.28x on 64x4096x1024.
+Left out after measuring: N = 512 (0.88-0.91x, a worker's 4 j-tiles already
+fit one default group), M = 33-128 on unaligned rows (0.97x on 64x4000x2048,
+0.88x on 128x11008x4096). The focus set is unchanged (0.97-1.09x, noise).
