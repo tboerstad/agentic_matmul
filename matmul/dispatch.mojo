@@ -657,7 +657,10 @@ def matmul_dispatch[
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)
-    elif n <= 8 * NELTS and m >= 64:
+    elif n <= 8 * NELTS and (m >= 64 or (m >= 9 and not _IS_16_REG)):
+        # 9-63 rows used to fall to the N-parallel packed kernel, one j-tile
+        # per core at most (f32 33x16x1500 ran on one core, 32 GFLOPS); the
+        # M-parallel no-pack kernel spreads the rows instead.
         _thin_n(c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
