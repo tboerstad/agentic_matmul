@@ -1038,6 +1038,21 @@ def matmul_dispatch[
         # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
         # 0.68x), so those stay packed.
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 288 < n <= m
+        and 4 * m <= 5 * n
+        and k * n * size_of[Scalar[dtype]]() <= (200 << 12)
+    ):
+        # f32 near-squares (M up to 5/4 N) from N 289 up to an 800 KB B.
+        # The M split re-reads B from L2 once per row block, and at this size
+        # that beats packing it: sq384 ran at 0.83x of torch on the packed
+        # grid, and this route is 1.07-1.20x faster from sq300 to sq448.
+        # sq490 and sq500 lost 6-20% on it. sq480 read 1.04-1.07 but swung
+        # with host noise, so the cut sits below it. Taller boxes
+        # (768x384x384, 1000x400x400) read level and keep the packed routes.
+        nopack_gemm[dtype, 6, 4](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
     elif n <= 192:
