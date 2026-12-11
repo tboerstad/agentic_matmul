@@ -701,7 +701,12 @@ def matmul_dispatch[
         # helpers, longer than these jobs take serially (f32 20x150x170
         # 12.8 us serial against 44 us cold).
         var mnk = m * n * k
-        if mnk < (1 << 19) and mnk >= (1 << 17) and pool_is_warm():
+        # f64 does twice the work per element at half the lanes, so its
+        # cutoffs sit one power of two lower (f64 31x300x31 1.49x,
+        # 2x512x200 1.85x, 40x80x100 1.67x; 32x64x64 and 100x40x40 below
+        # them stay serial).
+        comptime SH = 1 if dtype == DType.float64 else 0
+        if mnk < (1 << 19) and mnk >= (1 << (17 - SH)) and pool_is_warm():
             # 9-15 rows joined later, from N = 128: the column split ran
             # 1.45-1.8x over serial there (f32 13x255x127 1.64x, f64
             # 14x256x128 1.8x). Narrower N held level or lost (f64
@@ -709,11 +714,11 @@ def matmul_dispatch[
             if (
                 2 <= m <= 15
                 and n >= (4 * NELTS if m <= 8 else 128)
-                and mnk >= ((1 << 18) if m <= 3 else (3 << 17))
+                and mnk >= ((1 << (18 - SH)) if m <= 3 else (3 << (17 - SH)))
             ):
                 nopack_ncols_gemm[dtype, 8, 3](c, a, b)
                 return
-            if m >= 16 and mnk >= (3 << 17):
+            if m >= 16 and mnk >= (3 << (17 - SH)):
                 nopack_gemm[dtype, 6, 2](c, a, b)
                 return
 
