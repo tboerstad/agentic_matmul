@@ -2070,6 +2070,33 @@ Dispatch A/B vs 162, 8 rounds with an A/A copy: 3000x48x2000 1.22x,
 measured mixed at N 21-24 (9x3 spilled there), and f32 N 49-63 gained
 under 10% on a three-plus-half tile, so both keep their routes.
 
+## 2D grid row blocking (shallow K, many rows)
+
+`pack_b_only_2d` used to walk each worker's columns one at a time, down all
+the rows. That streams the whole of A through the cache once per column. From
+about 2000 rows A no longer stays in L2 between columns, and f32
+2500x3000x127 ran 10% slower than 1000x3000x127 (0.89x of torch).
+
+When every column a worker owns fits in 1 MB once packed (half of L2) and
+there are more than 8 row blocks, the worker now packs all its columns up
+front and sweeps them in groups of 8 row blocks (48 rows). The group's A rows
+stay in L1/L2 across the worker's columns. Past that budget (deeper K) the
+packed columns themselves would spill, so the old column walk stays.
+
+Groups of 4, 8, 16 and 48 row blocks all gained at K=127; 8 was best. At
+K=512-1024 with blocking forced on, the run lost 4-19%, which is what the
+1 MB budget excludes.
+
+The blocked grid also beats the packed prefill path on even column splits,
+so `_square_ish` and `_wide_n` (m > 192, B over the small-box cut) now take
+it whenever it runs row blocked (`_grid_row_blocked`). f32 only; f64 read
+level within the host's noise on those new routes. Gate vs main (alternated
+built binaries, with an A/A copy), f32: 2500x3000x127 1.13x, 4000x3000x127
+1.15x, 3000x3000x200 1.09x, 2000x6000x127 1.08x, 1000x3000x40 1.07x,
+8000x1000x128 1.06x, 2048x2048x128 1.05x, 4096x4096x64 1.04x; level on
+2048^3, 1000x1024x1024 and 600x640x1600. f64 on routes already on the grid:
+2500x3000x127 1.24x, the rest level.
+
 ## bf16 AMX: masked pack of a ragged panel, M split with few row blocks
 
 Two fixes for bf16 shapes whose N is not a multiple of 16 or whose M has
@@ -2111,3 +2138,14 @@ Review found 1000x1024x128 (B at the 512 KB cap, 1M C elements) at
 (3 << 19), which keeps 1000x3000x40 (1.10-1.22x) and moves 1000x1024x128
 back to its old route; 1000x1600x80 and 1600x1000x120, just past the new
 floor, read level.
+
+## f32 near-squares, N 289 to an 800 KB B: no-pack M split
+
+Mid-size f32 squares took the packed grid or the packed prefill path. On
+those, B (under 800 KB) stays in L2 for the whole M sweep, so the no-pack M
+split (`nopack_gemm[6, 4]`), which re-reads B per row block and never packs
+it, is faster. Gate vs main (alternated built binaries, A/A copy): sq300
+1.08x, sq320 1.08x, sq352 1.12x, sq384 1.07-1.09x, sq416 1.17-1.20x, sq448
+1.13-1.17x, 500x400x400 1.12x. sq384 was the largest f32 loss vs torch
+(0.83x). sq490 and sq500 (B ~1 MB) lost on it, and so did N 450 and up near the 800 KB cut (460x450x450 0.87x in review), so N is capped at 448. M is capped at 5/4 N, because
+768x384x384 and 1000x400x400 read level.
