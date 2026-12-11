@@ -1648,3 +1648,17 @@ MKL 195), 256x64x4096 2.4x, 128x128x4096 1.7-1.8x; f32 32x64x8192 5.3x,
 128x128x4096 2.1-2.3x, 100x100x10000 3.6x, 16x16x65536 10x. Shapes outside
 the gate measured worse with it: f32 256x256x4096 0.93x, f64 64x64x1024
 0.76x, f64 100x100x10000 0.90x.
+
+## bf16 AMX shallow K: L1 scratch and an M split
+
+Two changes for single-K-block AMX shapes, both from a Fable review of the
+1024x1024x32 gap (0.81x of torch). With one K block the f32 tiles go to C
+right after they are stored, so the scratch block no longer needs a slot
+per j-tile: two 4 KB blocks taken in turn stay in L1 (the old layout
+spread 32 slots, 128 KB, past the L1; a single block made each j-tile's tile
+stores wait on the previous one's narrowing, 4096x48x64 0.85x). And with K <= 64 and M >= N the workers split M, so each
+writes whole, contiguous C rows into its own L2 (the N split gave each a
+512-byte strip of every 2 KB row). Dispatch A/B on a 4-core Emerald Rapids,
+6 alternated rounds: 1024x1024x32 2.4x (517 -> 1223 GFLOPS, torch about
+980), 4096x512x32 2.75x, 2048x2048x64 1.54x, 1024x1024x96 1.24x (scratch
+only); focus set 0.98-1.13x (sq128 rechecked 1.05x over 16 rounds).

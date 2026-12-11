@@ -133,6 +133,9 @@ def main() raises:
     # routes above, so the same checks cover both machines.
     check[DType.bfloat16](64, 2064, 64, 0.02)   # AMX, 16-column N tail
     check[DType.bfloat16](32, 16, 1024, 0.02)   # AMX, single 16-column panel
+    # Shallow K split by M (K <= 64, M >= N), with M/N/K tails.
+    check[DType.bfloat16](1030, 1000, 40, 0.02)
+    check[DType.bfloat16](2048, 512, 64, 0.02)
     # Small serial AMX below the 2^19 cutoff (M >= 32, K >= 16).
     check[DType.bfloat16](32, 32, 32, 0.02)    # AMX small, one block
     check[DType.bfloat16](33, 33, 33, 0.02)    # AMX small, M/N/K tails
