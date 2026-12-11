@@ -22,22 +22,29 @@ from std.sys.intrinsics import masked_store, prefetch, PrefetchOptions
 
 
 @always_inline
-def compute_dtype[dtype: DType]() -> DType:
+def compute_dtype[dtype: DType, FAST: Bool = False]() -> DType:
     """The dtype the kernels accumulate and FMA in for a given storage dtype.
 
     bf16 always computes in f32 (AVX-512 has no bf16 SIMD FMA, so a bf16
-    accumulator emulates element-wise at 4-5 GFLOPS). f16 also computes in f32
-    on x86 targets without avx512fp16, since LLVM otherwise scalarizes f16 FMA
-    at ~0.2 GFLOPS while hardware F16C/AVX2 widens to f32 in registers. Targets
-    with native avx512fp16 keep f16 arithmetic at 2x f32 width. When storage
-    widens to f32, the pack stages upconvert as they copy, the no-pack and
-    GEMV paths widen on load, and C narrows back once per register-tile store.
-    The ceiling becomes the f32 FMA peak. docs/SOL.md idea 2."""
+    accumulator emulates element-wise at 4-5 GFLOPS). f16 computes in f32 too
+    (the ACCURATE precision mode, the default): the pack stages upconvert as
+    they copy, the no-pack and GEMV paths widen on load, and C narrows back
+    once per register-tile store, so every f16 dot product accumulates in f32
+    like torch and MKL. The ceiling becomes the f32 FMA peak. docs/SOL.md
+    idea 2.
+
+    `FAST` (the FAST precision mode, `Precision.FAST`) lets f16 keep native
+    f16 arithmetic on targets with avx512fp16 (and non-x86 targets), at 2x the f32 width: f16
+    accumulation, so the relative error grows with K (max_rel ~1% at K=3072,
+    ~8% at K=8192 on random data). Without avx512fp16 LLVM would scalarize
+    f16 FMA at ~0.2 GFLOPS, so f16 widens to f32 there in either mode."""
     if dtype == DType.bfloat16:
         return DType.float32
-    comptime if CompilationTarget.is_x86() and not CompilationTarget._has_feature["avx512fp16"]():
-        if dtype == DType.float16:
-            return DType.float32
+    comptime NATIVE_F16 = not CompilationTarget.is_x86() or (
+        CompilationTarget._has_feature["avx512fp16"]()
+    )
+    if dtype == DType.float16 and not (FAST and NATIVE_F16):
+        return DType.float32
     return dtype
 
 
@@ -215,9 +222,10 @@ def load_a_col[
 def masked_microkernel[
     dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int, NR: Int,
     c_org: MutOrigin, a_org: ImmutOrigin, b_org: MutOrigin, cdtype: DType,
+    adtype: DType,
 ](
     c_block: Tile[dtype, c_org],
-    a_block: Tile[dtype, a_org],
+    a_block: Tile[adtype, a_org],
     bp_panel: UnsafePointer[Scalar[cdtype], b_org],
     kc: Int,
     rows: Int,

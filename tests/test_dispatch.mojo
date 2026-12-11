@@ -6,6 +6,7 @@
 from matmul import Matrix, matmul_dispatch
 from matmul.ksplit import ksplit_gemm
 from std.math import abs
+from std.utils.numerics import isnan
 
 
 def fill(mut m: Matrix, seed: Int):
@@ -36,7 +37,9 @@ def check(m: Int, n: Int, k: Int) raises:
     for i in range(m):
         for j in range(n):
             var e = abs(c[i, j] - c_ref[i, j])
-            if e > max_err:
+            # `e > max_err` alone skips a NaN error, so a NaN output would
+            # pass. Once max_err is NaN no compare replaces it, so it sticks.
+            if isnan(e) or e > max_err:
                 max_err = e
     var ok = max_err < 1e-7
     print("  M=", m, "N=", n, "K=", k, "| max_err=", max_err,
@@ -62,7 +65,9 @@ def check_ksplit(m: Int, n: Int, k: Int) raises:
     var max_err = Float64(0)
     for i in range(m):
         for j in range(n):
-            max_err = max(max_err, abs(c[i, j] - c_ref[i, j]))
+            var e = abs(c[i, j] - c_ref[i, j])
+            if isnan(e) or e > max_err:  # NaN-aware, see `check`
+                max_err = e
     var ok = max_err < 1e-7
     print("  ksplit M=", m, "N=", n, "K=", k, "| max_err=", max_err,
           "|", "OK" if ok else "FAIL")

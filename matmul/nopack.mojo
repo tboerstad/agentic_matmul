@@ -154,7 +154,7 @@ def _nopack_rows[
 
 
 def serial_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Serial register-tiled GEMM for tiny shapes (no threads, no packing).
 
@@ -162,7 +162,7 @@ def serial_gemm[
     launch + per-worker buffers + packing) dwarfs the compute, running
     10-100x slower than this plain serial loop. MR=6, NR_VECS=2 measured
     best."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -175,7 +175,7 @@ def serial_gemm[
 
 
 def nopack_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -194,7 +194,7 @@ def nopack_gemm[
     block), so the cores carry equal rows. The workers start through `fork_join`, whose
     launch is about 5 us cheaper than `parallelize` (see fork_join.mojo):
     sq128 went from 21 to 15 us in f64."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -215,14 +215,14 @@ def nopack_gemm[
 
 
 def nopack_ncols_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
     band of C's columns, in whole vectors, and runs the M-row register tile
     over it reading A and B from source. With a few rows the packed kernel's
     wide j-tiles leave cores idle (5x192x777 is 2 j-tiles of 128), and
     packing B buys nothing since each B element is used M times either way."""
-    comptime CDT = compute_dtype[dtype]()
+    comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()

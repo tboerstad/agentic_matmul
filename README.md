@@ -51,6 +51,22 @@ beat the tile kernel there (docs/DESIGN.md "AMX fp16"). The tile kernel
 launches its workers through `fork_join`, and runs a product under 2^25 on
 two cores.
 
+`matmul_dispatch[dtype, precision]` takes a `Precision` mode
+(`matmul/precision.mojo`). `Precision.ACCURATE`, the default, matches torch's
+defaults: f64 and f32 compute in their own dtype, and f16 and bf16 accumulate
+in f32 on every route (the packed kernel keeps a narrow C's partial sums in an
+f32 staging copy across K-panels). f16 max_rel against an f64 reference is
+about 5e-4 at any K, the same as torch. `Precision.FAST` is opt-in: on an AMX
+part f32 runs through the bf16 tile kernel (A rounded to bf16 per block inside
+each worker, B as it packs, f32 accumulation), like
+`torch.set_float32_matmul_precision("medium")`, with the same error as torch
+there (max_rel 1e-3 to 6e-3); and f16 keeps native f16 accumulation on
+avx512fp16 targets (max_rel ~1% at K=3072, ~8% at K=8192). On the 4-core
+Granite Rapids VM FAST f32 ran 2.65x ACCURATE f32 and 1.34x torch "medium"
+(geomean over the 16 competitor shapes). On a part without AMX-FP16
+(measured with a `--target-cpu sapphirerapids` build) ACCURATE f16 runs at the
+f32 FMA rate, 0.46x the old f16-accumulating path, and FAST keeps that path.
+
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and
 `6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`).
@@ -116,7 +132,7 @@ matmul/           the library (a Mojo package)
   workspace.mojo    Scratch, reusable 64-byte aligned pack workspace
   sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
 bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
-tests/            correctness suites (test_basic, test_dispatch, test_dtypes)
+tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf)
 examples/         demo.mojo, the post-setup smoke test
 docs/             DESIGN.md, SOL.md, COMPARISON.md
 sol/              C speed-of-light tools (FMA peak + memory bandwidth)
@@ -441,6 +457,7 @@ bash sol/run.sh                          # measure this machine's SOL (FMA peak 
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
+mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route and dtype, f16 overflow check
 mojo build -I . -o /tmp/tfj tests/test_fork_join.mojo && /tmp/tfj  # the spin pool (compiled code only)
 bash tests/test_fork_join_exit.sh        # no crash when main returns right after a threaded call
 ```
