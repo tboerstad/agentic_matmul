@@ -19,6 +19,7 @@
 from matmul import Matrix, Precision, matmul_dispatch
 from matmul.amx import amx_bf16_usable, amx_f16_shape_ok, amx_usable
 from std.math import abs
+from std.utils.numerics import isnan
 
 
 def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
@@ -85,7 +86,9 @@ def check[
             for p in range(k):
                 dot += Float64(a[i, p]) * Float64(b[p, j])
             var e = abs(Float64(c[i, j]) - dot) / max(abs(dot), 1.0)
-            if e > max_rel:
+            # `e > max_rel` alone skips a NaN error, so a NaN output would
+            # pass. Once max_rel is NaN no compare replaces it, so it sticks.
+            if isnan(e) or e > max_rel:
                 max_rel = e
     var ok = max_rel < tol
     print("  dtype", dtype, precision, "M=", m, "N=", n, "K=", k,
