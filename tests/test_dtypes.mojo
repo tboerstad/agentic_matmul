@@ -136,6 +136,11 @@ def main() raises:
     check[DType.float32](3, 1100, 1029, 1e-3)  # 3 rows K split, K tail
     check[DType.float64](4, 1024, 1100, 1e-9)  # 4 rows K split, f64
     check[DType.float32](2, 3000, 192, 1e-4)   # 2 rows column split
+    check[DType.float32](2, 1000, 256, 1e-4)   # tiny, threaded column split
+    check[DType.float32](3, 700, 199, 1e-4)    # tiny column split, N tail
+    check[DType.float32](20, 150, 170, 1e-4)   # tiny, threaded M split
+    check[DType.float64](64, 16, 500, 1e-9)    # tiny M split, f64
+    check[DType.float64](8, 500, 128, 1e-9)    # tiny column split, f64
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails

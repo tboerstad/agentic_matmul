@@ -1749,3 +1749,16 @@ Two rows with B up to 4 MB also join the column-split no-pack kernel the
 3-8 row band uses (f32/f64): f32 2x3000x192 2.35x, 2x512x512 2.0x, f64
 1.5-1.7x. When PR 135 set the band the MR = 2 packed tile had won at 2 rows;
 since the spin-pool launcher the column split wins there too.
+
+## Threads just under the serial cutoff
+
+Below M*N*K = 2^19 everything ran serially. Since the spin-pool launcher a
+fork costs a few microseconds, and from 2^18 (2-3 rows) or 3 * 2^17 (more
+rows) four cores win: 2-8 rows with N at least 4 vectors take the
+column-split `nopack_ncols_gemm[8, 3]`, 16+ rows the M-split
+`nopack_gemm[6, 2]` (f32/f64, 32-register targets). Dispatch A/B, 8
+alternated rounds: f32 1.7-2.5x (2x1000x256 70 -> 142 GFLOPS, torch 113;
+8x500x128 2.55x), f64 2.0-6x (the serial 6x2 tile is weakest at 2 rows).
+Below the cutoffs serial held level or won (f32 4x256x256 0.71x,
+2x512x128 0.59x in the kernel sweep); 9-15 rows stay serial (9x200x200
+mixed).
