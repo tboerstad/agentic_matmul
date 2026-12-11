@@ -185,6 +185,9 @@ def main() raises:
     check[DType.float32](70, 40, 300, 1e-3)     # f32 N = 40, short row band
     check[DType.float64](101, 19, 333, 1e-9)    # f64 N 17-20: 2.5-vector tile
     check[DType.float32](103, 45, 513, 1e-3)    # f32 N 41-48: 9x3 tile, masked tail
+    check[DType.float32](403, 2001, 127, 1e-3)  # wide 2D grid, row blocked, all tails
+    check[DType.float32](1501, 1400, 127, 1e-3) # square-ish, row-blocked grid route
+    check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails

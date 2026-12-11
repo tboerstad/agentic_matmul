@@ -308,11 +308,6 @@ def pack_b_only_2d[
     var full_cost = full_tiles * NR_VECS
     var total_cost = full_cost + num_i_panels * last_vecs
 
-    # One private [k][NR] column buffer per worker (B packed lazily as the
-    # worker crosses into each column it owns).
-    var scratch = Scratch(num_workers * k * NR * size_of[Scalar[CDT]]())
-    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
-
     @always_inline
     def tile_at(cost: Int) {read full_tiles, read last_vecs, read full_cost} -> Int:
         # The first tile (column-major) whose work starts at or after `cost`.
@@ -320,12 +315,88 @@ def pack_b_only_2d[
             return ceildiv(cost, NR_VECS)
         return full_tiles + ceildiv(cost - full_cost, last_vecs)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, read m, read n, read k, read num_i_panels, read num_workers, read total_cost, read tile_at}:
+    # Row blocking. Walking a worker's columns one at a time down all the
+    # rows streams the whole of A through the cache once per column, and from
+    # about 2000 rows A no longer stays in L2 between columns (f32
+    # 2500x3000x127 ran 10% slower than at 1000 rows). When every column a
+    # worker owns fits in half of L2 once packed, the worker packs them all
+    # up front and sweeps them in groups of MB_PANELS row blocks instead, so
+    # the group's A rows stay cached across its columns. Past that budget
+    # (deeper K) the packed columns themselves spill, and the column walk
+    # stays.
+    comptime MB_PANELS = 8
+    var max_cols = 1
+    for w in range(num_workers):
+        var s = tile_at(total_cost * w // num_workers)
+        var e = tile_at(total_cost * (w + 1) // num_workers)
+        if s < e:
+            max_cols = max(max_cols, (e - 1) // num_i_panels - s // num_i_panels + 1)
+    var blocked = (
+        num_i_panels > MB_PANELS
+        and max_cols > 1
+        and max_cols * k * NR * size_of[Scalar[CDT]]() <= (1 << 20)
+    )
+    var buf_cols = max_cols if blocked else 1
+
+    # One private [k][NR] column buffer per worker (B packed lazily as the
+    # worker crosses into each column it owns), or buf_cols of them when
+    # row blocking.
+    var scratch = Scratch(num_workers * buf_cols * k * NR * size_of[Scalar[CDT]]())
+    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
+
+    @always_inline
+    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: UnsafePointer[Scalar[CDT], MutAnyOrigin]) {read c_view, read a_view, read m, read k}:
+        var i0 = ip * MR
+        var rows = min(MR, m - i0)
+        if rows == MR and cols == NR:
+            full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
+                bp_panel, k, True,
+            )
+        elif rows == MR:
+            # Partial trailing column with all MR rows live: the full
+            # KU-unrolled sweep, masking only the C store.
+            partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
+                bp_panel, k, cols, True,
+            )
+        else:
+            # M-remainder rows (and possibly a partial column too): the
+            # masked kernel reads A unpacked with a per-row guard and
+            # stores only the live rows/columns.
+            masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
+                c_view.sub(i0, jr), a_view.sub(i0, 0), bp_panel, k,
+                rows, cols, True,
+            )
+
+    def worker(worker_id: Int) {read b_view, mut bp_buf, read n, read k, read num_i_panels, read num_workers, read total_cost, read tile_at, read run_tile, read blocked, read buf_cols}:
         var start = tile_at(total_cost * worker_id // num_workers)
         var end = tile_at(total_cost * (worker_id + 1) // num_workers)
         if start >= end:
             return
-        var bp_panel = bp_buf + worker_id * k * NR
+        var bp_base = bp_buf + worker_id * buf_cols * k * NR
+        if blocked:
+            var col_s = start // num_i_panels
+            var col_e = (end - 1) // num_i_panels
+            for col in range(col_s, col_e + 1):
+                var jr = col * NR
+                _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                    b_view, bp_base + (col - col_s) * k * NR, 0, jr, k,
+                    min(NR, n - jr),
+                )
+            for g0 in range(0, num_i_panels, MB_PANELS):
+                for col in range(col_s, col_e + 1):
+                    var lo = max(g0, start - col * num_i_panels)
+                    var hi = min(
+                        min(g0 + MB_PANELS, num_i_panels),
+                        end - col * num_i_panels,
+                    )
+                    var jr = col * NR
+                    var cols = min(NR, n - jr)
+                    var bp_panel = bp_base + (col - col_s) * k * NR
+                    for ip in range(lo, hi):
+                        run_tile(ip, jr, cols, bp_panel)
+            return
         var cur_col = -1
         # Column-major flat index so the worker's contiguous slice walks whole
         # columns: it packs a column once on entry and reuses it down the rows.
@@ -336,31 +407,10 @@ def pack_b_only_2d[
             var cols = min(NR, n - jr)
             if col != cur_col:
                 _pack_b_slab[dtype, NR, NR_VECS, NELTS](
-                    b_view, bp_panel, 0, jr, k, cols
+                    b_view, bp_base, 0, jr, k, cols
                 )
                 cur_col = col
-            var i0 = ip * MR
-            var rows = min(MR, m - i0)
-            if rows == MR and cols == NR:
-                full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
-                    c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
-                    bp_panel, k, True,
-                )
-            elif rows == MR:
-                # Partial trailing column with all MR rows live: the full
-                # KU-unrolled sweep, masking only the C store.
-                partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
-                    c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
-                    bp_panel, k, cols, True,
-                )
-            else:
-                # M-remainder rows (and possibly a partial column too): the
-                # masked kernel reads A unpacked with a per-row guard and
-                # stores only the live rows/columns.
-                masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
-                    c_view.sub(i0, jr), a_view.sub(i0, 0), bp_panel, k,
-                    rows, cols, True,
-                )
+            run_tile(ip, jr, cols, bp_base)
 
     fork_join(worker, num_workers)
     scratch.release()
