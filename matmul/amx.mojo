@@ -891,9 +891,12 @@ def amx_bf16_gemm_geo[
                             var two_wide = cols1 > 0
                             var bpg = bp + g * tile_elems
                             # One K block: the tiles go straight to C, so
-                            # one 4 KB scratch block (L1-resident) serves
-                            # every j-tile.
-                            var scg = sc if num_kblocks == 1 else (
+                            # two 4 KB scratch blocks (L1-resident), taken in
+                            # turn, serve every j-tile. A single block made
+                            # each j-tile's tile stores wait on the previous
+                            # j-tile's narrowing loads (4096x48x64 0.85x,
+                            # 4096x33x64 0.93x; two blocks 0.98-1.01x).
+                            var scg = sc + (g % 2) * 1024 if num_kblocks == 1 else (
                                 sc + ((ib - ic) * group + g) * 1024
                             )
 
