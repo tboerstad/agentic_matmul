@@ -922,15 +922,24 @@ def matmul_dispatch[
     elif (
         dtype == DType.float64
         and not _IS_16_REG
-        and 9 <= m <= 128
-        and m < n <= 384
-        and k * n * size_of[Scalar[dtype]]() <= 1310720
+        and 9 <= m < n
+        and (
+            (m <= 128 and n <= 384 and k * n * 8 <= 1310720)
+            or (m <= 32 and k * n * 8 <= (1 << 21) and n % 512 != 0)
+        )
     ):
         # The f64 counterpart, on the column-split no-pack kernel (8 rows x
         # 3 vectors per tile), which beat the M split there: 64x192x192 125
         # -> 234 GFLOPS (torch ~200), 24x100x500 1.7x, 64x150x512 1.6x,
         # 9x255x512 1.8x, 32x384x384 1.4x. Past 128 rows, N = 384 or a
         # 1.25 MB B the packed routes held (24x500x256, 200x255x127).
+        # Up to 32 rows the column split also won past N = 384, to a 2 MB B
+        # (where the few-rows split route takes over): 24x800x200 1.2x,
+        # 9x1000x200 1.5x, 16x1500x100 1.25x, 16x640x400 1.35x; 64x800x200
+        # level. N in whole 512-column
+        # steps puts B's rows 4 KB apart, and the column split's walk down
+        # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
+        # 0.68x), so those stay packed.
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
