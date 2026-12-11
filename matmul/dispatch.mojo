@@ -10,6 +10,7 @@ behind every pick live in README.md and docs/DESIGN.md.
 
 from matmul.amx import amx_bf16_gemm, amx_shape_ok_for, amx_usable
 from matmul.cpu_cache import l2_cache_size
+from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
 from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
@@ -673,8 +674,11 @@ def matmul_dispatch[
         # f32 2x1000x256 69 -> 122 GFLOPS, 3x700x200 2.2x, 8x256x200 1.66x,
         # 20x150x170 1.5-1.9x. Below 2^18 (2-3 rows) and 3 * 2^17 (more
         # rows) serial held level or won (4x256x256 0.71x, 2x512x128 0.59x).
+        # Only while the pool is warm: a cold call spends 30-40 us waking
+        # helpers, longer than these jobs take serially (f32 20x150x170
+        # 12.8 us serial against 44 us cold).
         var mnk = m * n * k
-        if mnk < (1 << 19):
+        if mnk < (1 << 19) and mnk >= (1 << 17) and pool_is_warm():
             if (
                 2 <= m <= 8
                 and n >= 4 * NELTS

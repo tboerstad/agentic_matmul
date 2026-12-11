@@ -1762,3 +1762,13 @@ alternated rounds: f32 1.7-2.5x (2x1000x256 70 -> 142 GFLOPS, torch 113;
 Below the cutoffs serial held level or won (f32 4x256x256 0.71x,
 2x512x128 0.59x in the kernel sweep); 9-15 rows stay serial (9x200x200
 mixed).
+
+These jobs take 10-40 us serially, and a call into a cold pool spends
+30-40 us waking threads (f32 20x150x170 after 5 ms idle: 12.8 us serial,
+44 us threaded). So the band threads only while `pool_is_warm()` holds: a
+pooled call, or a call that asked, within 3/4 of the 0.5 ms spin window.
+In a burst the first call runs serially, the second wakes the pool, and the
+rest run threaded; calls spaced past the window stay serial. Cold calls
+after 5 ms idle now time the same as the serial route; warm the band keeps
+f32 1.3-2.0x, f64 2.2-4.8x. Under the JIT the pool is off, so the band is
+serial there.
