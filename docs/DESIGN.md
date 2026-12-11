@@ -1167,6 +1167,21 @@ review turned out to come from a host without AMX-FP16 (so it measured the
 AVX-512 FP16 path), and f16 keeps its old rule until an AMX-FP16 host
 re-measures it.
 
+### Ragged-N tail on the register tile
+
+A wider sweep against MKL and PyTorch (odd sizes and thin shapes off the
+focus set) found the no-pack paths' N remainder (n % NR columns) running one
+C row at a time with a single accumulator chain, plus scalar lanes for the
+last partial vector. A thin, ragged N spent nearly all its time there: f32
+3000x30x3000 ran 13 GFLOPS against MKL's 421. 100-cube and 200-cube f32
+(serial and small-box routes) lost 0.35-0.69x to PyTorch for the same
+reason. The remainder now runs on the same R-row register tile as the full
+columns, loading B through a lane mask, out of line so the full-tile loop
+compiles as before. The per-element K order is unchanged, so results are
+bit-identical. Sweep numbers (f32 GFLOPS, before -> after): 3000x30x3000
+13 -> 276-291, 200-cube 113-134 -> 331-332, 100-cube 78-99 -> 192-277. The
+focus shapes read 1.00-1.15x over 16 alternating rounds, on a noisy host.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:

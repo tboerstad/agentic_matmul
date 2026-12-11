@@ -67,7 +67,7 @@ def main() raises:
         check(ms[i], 100, 300)    # N=100, NOT a multiple of 16 (NR remainder)
     # Thin-N, tall-M branch (N <= 64, M >= 64 -> M-parallel _nopack_gemm). Cover
     # the NR_VECS=1 path (N < 2*NELTS), N at/over a multiple of 16, an N that is
-    # NOT a multiple of NR (scalar N-remainder strip), and M values that exercise
+    # NOT a multiple of NR (masked N-remainder tile), and M values that exercise
     # the MR=6 M-tail block, all across a K big enough to clear the wMNK cutoff.
     for i in range(len(ms)):
         check(ms[i], 16, 512)     # N=16, exactly one NR=16 panel
