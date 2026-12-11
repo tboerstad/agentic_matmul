@@ -2070,6 +2070,26 @@ Dispatch A/B vs 162, 8 rounds with an A/A copy: 3000x48x2000 1.22x,
 measured mixed at N 21-24 (9x3 spilled there), and f32 N 49-63 gained
 under 10% on a three-plus-half tile, so both keep their routes.
 
+## bf16 AMX: masked pack of a ragged panel, M split with few row blocks
+
+Two fixes for bf16 shapes whose N is not a multiple of 16 or whose M has
+fewer 32-row blocks than workers:
+
+- The VNNI pack copied the partial trailing 16-column panel one element
+  at a time, once per row pair. With N = 31 and K = 3000 that cost more
+  than the tile FMAs (80x31x3000 ran at 40% of N = 32). It now takes two
+  masked loads and one interleaved store, like the full panels.
+- With fewer 32-row blocks than workers the kernel always split N, and a
+  narrow N then had fewer j-tiles than that: 80x32x3000 ran on one
+  worker. It now splits M when M has more 32-row blocks than N has
+  32-column j-tiles.
+
+Dispatch A/B vs main, 8-14 rounds with an A/A copy: 80x31x3000 2.69x
+(237 -> 638 GFLOPS, torch ~470), 96x31x3000 2.45x, 100x31x2000 1.97x,
+80x32x3000 1.84-2.0x, 300x31x4096 1.62x, 80x64x3000 1.64x, 90x40x3000
+1.39x, 96x16x4096 1.28x, 40x31x8000 1.26x, 500x700x500 1.07x, 700x700x700
+1.05x; 4096x33x64, 4096x48x64, 2048x33x128, 1000x1000x31 level.
+
 ## f32 many rows, wide N, shallow K: pack all of B, split M
 
 With K at most 128 and B of 256-512 KB (the shallow-K no-pack branch takes
