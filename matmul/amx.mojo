@@ -193,8 +193,20 @@ def amx_shape_ok(m: Int, n: Int, k: Int) -> Bool:
     0.79-0.97x at M = 2..6 on a 2048-square B and 1.08-2.5x from M = 8 up
     (every shape tried), so M < 8 stays on the AVX-512 routes. Shared by
     matmul_dispatch and the benchmark's roofline pick so the two can never
-    disagree."""
-    return m * n * k >= (1 << 19) and m >= _AMX_MIN_M
+    disagree.
+
+    Below the 2^19 cutoff the serial AMX kernel still wins once M >= 32:
+    against the serial AVX-512 kernel on a 4-core Emerald Rapids it measured
+    2.0-2.4x on 32x32x32 and 33x33x33, 5.5x on 64x64x64 (90 -> 490 GFLOPS),
+    4-5x on 64x16x64 and 64x48x48, 1.67x on 64x64x16. With 8 or 16 rows it
+    lost (8x64x64 0.7x, 16x16x16 0.4x, 16x64x64 1.05-1.2x, too close), with
+    K = 8 too (64x64x8 0.95x, 32x200x8 0.78x: one zero-padded 32-deep step
+    for 8 real ones), and below 2^15 the tile setup does not pay. So shapes
+    with M >= 32, K >= 16 and MNK >= 2^15 take AMX too."""
+    var mnk = m * n * k
+    if m >= 32 and k >= 16 and mnk >= (1 << 15):
+        return True
+    return mnk >= (1 << 19) and m >= _AMX_MIN_M
 
 
 @always_inline

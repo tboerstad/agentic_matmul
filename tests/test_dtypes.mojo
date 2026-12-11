@@ -129,6 +129,11 @@ def main() raises:
     # routes above, so the same checks cover both machines.
     check[DType.bfloat16](64, 2064, 64, 0.02)   # AMX, 16-column N tail
     check[DType.bfloat16](32, 16, 1024, 0.02)   # AMX, single 16-column panel
+    # Small serial AMX below the 2^19 cutoff (M >= 32, K >= 16).
+    check[DType.bfloat16](32, 32, 32, 0.02)    # AMX small, one block
+    check[DType.bfloat16](33, 33, 33, 0.02)    # AMX small, M/N/K tails
+    check[DType.bfloat16](100, 20, 30, 0.02)   # AMX small, K tail < 32
+    check[DType.bfloat16](64, 64, 16, 0.02)    # AMX small, K = 16
     # Thin-M geometry (256-deep K blocks): M and K tails, N not a whole
     # number of j-tiles, several K blocks, an M = 33..128 page-aligned row.
     check[DType.bfloat16](13, 2050, 1100, 0.02)   # AMX thin M, M+N+K tails

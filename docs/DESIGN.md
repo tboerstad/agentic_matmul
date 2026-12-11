@@ -1603,3 +1603,13 @@ Dispatch A/B on a 4-core Emerald Rapids (8 alternated rounds): f32
 ragged B columns into a zero-padded buffer to avoid masked loads gained 11%
 on 3000x30x3000 but lost up to 0.36x on small shapes (serial copy before the
 launch).
+
+## bf16 AMX below the 2^19 cutoff
+
+The serial AMX kernel beats the serial AVX-512 kernel well below the old
+MNK >= 2^19 gate once there are 32 rows: 64x64x64 5.3-5.8x (90 -> 480
+GFLOPS), 64x48x48 3.3x, 128x128x16 2.3x, 32x32x32 1.8x, 100x20x30 1.9-2.1x
+(dispatch A/B, 8 alternated rounds, 4-core Emerald Rapids). `amx_shape_ok`
+now also takes M >= 32, K >= 16, MNK >= 2^15. Left out after measuring:
+8 and 16 rows (8x64x64 0.7-0.9x, 16x16x16 0.4x), K = 8 (64x64x8 0.95x,
+32x200x8 0.78x).
