@@ -1864,3 +1864,16 @@ and, when the kernel splits M, runs on the worker that owns the last block.
 Dispatch A/B, 6 alternated rounds: bf16 300x31x4096 1.36x, 200x24x2048
 1.69x, 1000x31x4096 1.12x, 300x64x4096 1.09x; shapes without an M tail
 level.
+
+## f64 small wide boxes and 2-row shallow K: column split
+
+An f64 grid against torch (median 0.93x) found two weak bands:
+- 9-128 rows with M < N <= 384 and B within 1.25 MB fell to the packed
+  column-parallel routes, which have few j-tiles there. They now take the
+  column-split no-pack kernel (8 rows x 3 vectors): 64x192x192 1.49x,
+  24x100x500 2.2x, 64x150x512 1.7x, 9x384x400 1.56x, 128x255x512 1.18x.
+- 2 rows with B past 4 MB but K under 256 (too shallow for the K split)
+  ran the MR = 2 packed tile at 40 GFLOPS on 2x3000x192 (torch ~100); the
+  column split runs 2x. f32 measured mixed there and keeps its route.
+Dispatch A/B, 6-8 alternated rounds; 24x500x256 and 200x255x127 (outside
+the gates) level.
