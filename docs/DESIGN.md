@@ -1826,3 +1826,12 @@ for f32 thin N of 17-24 (a Fable consult idea). Dispatch A/B, 6 alternated
 rounds with 10 rows: f32 1.15-1.30x (3000x24x640 321 -> 404, torch 375;
 129x24x640 1.30x, 20x24x3000 1.28x, 1000x18x50 1.29x); 12 rows then read
 1.02-1.06x over 10.
+
+## Threads under the serial cutoff: 9-15 rows
+
+The sub-2^19 threaded band (see "Threads just under the serial cutoff")
+left 9-15 rows serial after the M split measured mixed there. The column
+split wins instead: from N = 128, 9-15 rows take `nopack_ncols_gemm` in the
+band (warm pool only). Dispatch A/B, 6 alternated rounds: f32 1.22-1.72x
+(13x255x127 88 -> 146 GFLOPS, torch 122), f64 1.08-2.05x. Narrower N held
+level or lost (f64 12x100x300 0.90x, 15x64x400 0.97x) and stays serial.
