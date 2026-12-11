@@ -23,7 +23,12 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
 from matmul.precision import Precision
-from matmul.packed import pack_b_all_msplit, pack_b_only_2d, packed_gemm
+from matmul.packed import (
+    pack_b_all_msplit,
+    pack_b_only_2d,
+    packed_gemm,
+    packed_ksplit_gemm,
+)
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -670,6 +675,27 @@ def _tall_k[
                 elif n < 1024 and m * k * size_of[Scalar[dtype]]() <= (1 << 22):
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                     return
+            # The rest below 192 rows split K instead: few j-tiles over 4
+            # cores leave the last round lopsided (N=909 is 8 tiles, the
+            # last 13 wide; N=256 is 2 tiles, so half the cores idle), and
+            # split by K every core gets an equal share whatever N is.
+            # f32 73x909x3793 1.25x (335 -> 418 GFLOPS, torch 437),
+            # 79x1323x3380 1.13x, 100x256x5000 1.8x, 32x909x4000 1.2x;
+            # f64 40x320x5000 1.7x, 32x909x2048 1.2x. Median over 239 f32
+            # and 252 f64 grid shapes on this route: 1.21x and 1.13x. Few
+            # rows on wide N stay packed, where the tiles already share out
+            # and the partial sums cost more than they save: f32 32x2000x8000
+            # 0.92x, f64 8x512x2048 0.86x, f64 150x1500x3000 0.92x.
+            var ksplit: Bool
+            comptime if dtype == DType.float32:
+                ksplit = 8 <= m < 192 and (m > 32 or n < 2000) and n <= 3072
+            else:
+                ksplit = 16 < m < 192 and n < 1500
+            if ksplit and k >= 1024:
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](
+                    c, a, b
+                )
+                return
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         elif m < 192:

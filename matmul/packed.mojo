@@ -544,3 +544,128 @@ def pack_b_all_msplit[
 
     fork_join(worker, num_workers)
     scratch.release()
+
+
+@always_inline
+def _packed_kslice[
+    MR: Int, NR: Int, KC: Int, KU: Int, TILE_N: Int, dtype: DType,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    cw: Tile[dtype, c_org],
+    a_view: Tile[dtype, a_org],
+    b_view: Tile[dtype, b_org],
+    ap: UnsafePointer[Scalar[dtype], MutUntrackedOrigin],
+    bp: UnsafePointer[Scalar[dtype], MutUntrackedOrigin],
+    k0: Int,
+    k1: Int,
+    num_full_panels: Int,
+):
+    """One worker of `packed_ksplit_gemm`: all of `cw` (C or a partial)
+    over the K slice [k0, k1), packed K-panel by K-panel."""
+    comptime NELTS = simd_width_of[dtype]()
+    comptime NR_VECS = NR // NELTS
+    var m = a_view.rows
+    var n = cw.cols
+    for pc in range(k0, k1, KC):
+        var kc = min(KC, k1 - pc)
+        for ip in range(num_full_panels):
+            _pack_a_panel[dtype, MR](a_view, ap + ip * MR * kc, ip * MR, pc, kc)
+        for j0 in range(0, n, TILE_N):
+            var tile_n = min(TILE_N, n - j0)
+            _pack_b_slab[dtype, NR, NR_VECS, NELTS](b_view, bp, pc, j0, kc, tile_n)
+            _packed_jtile[MR, NR_VECS, NELTS, NR, KU, False, True](
+                cw, a_view, ap, ap, bp, m, a_view.cols, pc, kc, j0, tile_n,
+                num_full_panels, pc == k0,
+            )
+
+
+def packed_ksplit_gemm[
+    dtype: DType, MR: Int, NR: Int, KC: Int, KU: Int, TILE_N: Int,
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """Packed C = A * B with K split across the cores: each worker runs the
+    packed j-tile sweep of `packed_gemm` over all of C for its own K slice,
+    into a private partial C (worker 0 straight into C), and a second pass
+    sums the partials into C, each worker taking a band of rows.
+
+    `packed_gemm` splits only N, so a few dozen rows over a deep K hand
+    every core a handful of j-tiles: N=909 is 8 tiles of 128 columns (the
+    last 13 wide) over 4 cores, and N=1280 is 10 tiles, so cores sit idle
+    in the last round. Split by K the work divides evenly whatever N is,
+    each core still packs and streams only its quarter of B, and the extra
+    cost is the M x N partial sums. Unlike `ksplit_gemm` (no pack, for
+    small M x N) B is packed per K-panel, so the slice's B need not stay in
+    L2 across the row blocks. For storage dtypes that compute natively
+    (f32, f64): the partials are kept in the storage dtype."""
+    comptime CDT = compute_dtype[dtype]()
+    comptime assert CDT == dtype, "packed_ksplit_gemm keeps partials in the storage dtype"
+    comptime NELTS = simd_width_of[CDT]()
+    comptime NR_VECS = NR // NELTS
+    comptime ALIGN = 64 // size_of[Scalar[dtype]]()
+
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var num_full_panels = m // MR
+
+    # At most one worker per 64-deep slice, so every worker (worker 0 above
+    # all, which writes C itself) owns a nonempty slice.
+    var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
+    var mn = m * n
+    var bp_per = ceildiv(min(TILE_N, n), NR) * KC * NR + KU * NR
+    var ap_per = ceildiv(m, MR) * MR * KC
+    var per = (bp_per + ap_per + ALIGN - 1) & ~(ALIGN - 1)
+    var parts_off = nw * per
+    var scratch = Scratch(
+        (parts_off + max(1, (nw - 1) * mn)) * size_of[Scalar[dtype]]() + 64
+    )
+    var buf = scratch.ptr.bitcast[Scalar[dtype]]()
+    var parts = buf + parts_off
+    # The pass flag sits past the partials. Both passes run through one
+    # closure type, so the helpers that ran the K slices stay spinning for
+    # the reduction (a second closure type would send them away and spawn
+    # new ones).
+    var phase = (parts + max(1, (nw - 1) * mn)).bitcast[Int]()
+    phase[0] = 0
+
+    def job(wid: Int) {read c_view, read a_view, read b_view, read buf, read parts, read phase, read m, read n, read k, read nw, read mn, read per, read bp_per, read num_full_panels}:
+        if phase[0] == 0:
+            # K slices on 64-element boundaries, so each A row slice starts on a
+            # cache line when A's rows do.
+            var steps = ceildiv(k, 64)
+            var k0 = min(k, ((wid * steps) // nw) * 64)
+            var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
+            var bp = buf + wid * per
+            var ap = bp + bp_per
+            if wid == 0:
+                _packed_kslice[MR, NR, KC, KU, TILE_N](
+                    c_view, a_view, b_view, ap, bp, k0, k1, num_full_panels
+                )
+            else:
+                _packed_kslice[MR, NR, KC, KU, TILE_N](
+                    Tile(parts + (wid - 1) * mn, m, n, n), a_view, b_view, ap, bp,
+                    k0, k1, num_full_panels,
+                )
+        else:
+            # Sum the partials into C, each worker one band of rows.
+            for r in range((wid * m) // nw, ((wid + 1) * m) // nw):
+                var crow = c_view.row(r)
+                for w in range(1, nw):
+                    var src = parts + (w - 1) * mn + r * n
+                    var e = 0
+                    while e + NELTS <= n:
+                        (crow + e).store(
+                            (crow + e).load[width=NELTS]()
+                            + (src + e).load[width=NELTS]()
+                        )
+                        e += NELTS
+                    while e < n:
+                        crow[e] = crow[e] + src[e]
+                        e += 1
+
+    fork_join(job, nw)
+    phase[0] = 1
+    fork_join(job, nw)
+    scratch.release()
