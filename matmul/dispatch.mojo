@@ -664,7 +664,19 @@ def matmul_dispatch[
         else:
             # Narrow N: the NR=16 / TILE_N=16 tile (KU=4) so a small N still splits
             # into enough j-tiles to fill the cores.
-            packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
+            comptime if dtype == DType.float32 or dtype == DType.float64:
+                # With 256+ rows and K >= 512 a few j-tiles cannot fill the
+                # cores (f32 N = 129 is 5 of them), and the pack-B-only 2D
+                # grid splits the rows too: f32 1024x129x4096 159 -> 371
+                # GFLOPS, 256x192x4096 2.0x, 2048x150x2048 2.6x; f64
+                # 1000x100x1000 2.7x, 2048x96x2048 2.9x. Shorter K or fewer
+                # rows stay (f64 8192x100x256 0.68x, 200x70x5000 0.65x).
+                if k >= 512 and m >= 256:
+                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                else:
+                    packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
+            else:
+                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
     elif n <= m or (
         not _IS_16_REG and k > n and 8 * n <= 9 * m and 8 * k <= 9 * n
     ):

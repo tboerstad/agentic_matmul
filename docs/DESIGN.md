@@ -1661,3 +1661,14 @@ writes whole, contiguous C rows into its own L2 (the N split gave each a
 6 alternated rounds: 1024x1024x32 2.4x (517 -> 1223 GFLOPS, torch about
 980), 4096x512x32 2.75x, 2048x2048x64 1.54x, 1024x1024x96 1.24x (scratch
 only); focus set 0.98-1.13x (sq128 rechecked 1.05x over 16 rounds).
+
+## Mid N (one to three NR panels past the thin-N cut) on the 2D grid
+
+On 32-register targets f32 N = 129-192 and f64 N = 65-192 went to the packed
+kernel on the narrow 6 x 2-vector tile, parallel over N only. With a few
+j-tiles (f32 N = 129 is 5) the cores starve: f32 1024x129x4096 ran 143
+GFLOPS against 521 at N = 128. With M >= 256 and K >= 512 those shapes now
+take the pack-B-only 2D grid, which also splits rows: f32 2.1-2.5x
+(1024x129x4096 143 -> 361, 4096x192x4096 2.5x), f64 1.3-3.1x (2048x96x2048
+89 -> 273). Measured outside the gate: f64 8192x100x256 0.68x and
+200x70x5000 0.65x, so short K and fewer rows keep the packed kernel.

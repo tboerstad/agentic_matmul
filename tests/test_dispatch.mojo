@@ -94,6 +94,8 @@ def main() raises:
     check(500, 3, 129)    # N = 3 row-dot
     check(513, 515, 517)  # near-square, K > N > M: square-ish route
     check(64, 64, 4096)   # K-split
+    check(1000, 100, 1000)  # mid N on the 2D pack-B-only grid
+    check(301, 150, 517)    # mid N 2D grid, M/N/K tails
     check(37, 50, 3001)   # K-split, M/N/K tails
     check(300, 1100, 1100)
     check(384, 1100, 1100)
