@@ -67,29 +67,45 @@ def _nopack_block_tail[
     i: Int,
     j: Int,
 ):
-    """The last n - j < NR columns of rows [i, i+R) on the same R-row
-    register tile, with B rows read through a lane mask. The columns used to
-    run one C row at a time with a single accumulator chain (and scalar
-    lanes for a ragged width), which made a thin ragged N crawl: f32
-    3000x30x3000 ran 13 GFLOPS against MKL's 421. Same K order per element
-    as before, so the result is unchanged. Out of line so the full-tile
-    loop in `_nopack_block` compiles exactly as it did without it (inlined,
-    f64 sq128-sq300 lost 6-17%)."""
+    """The last n - j < NR columns of rows [i, i+R) on an R-row register
+    tile of just the vectors they need, with B rows read through a lane
+    mask. The columns used to run one C row at a time with a single
+    accumulator chain (and scalar lanes for a ragged width), which made a
+    thin ragged N crawl: f32 3000x30x3000 ran 13 GFLOPS against MKL's 421.
+    Same K order per element as before, so the result is unchanged. Out of
+    line so the full-tile loop in `_nopack_block` compiles exactly as it did
+    without it (inlined, f64 sq128-sq300 lost 6-17%)."""
+    var nv = (c.cols - j + NELTS - 1) // NELTS
+    comptime for v in range(1, NR_VECS + 1):
+        if nv == v:
+            _masked_tail_tile[dtype, cdtype, R, v, NELTS](c, a, b, i, j)
+
+
+@always_inline
+def _masked_tail_tile[
+    dtype: DType, cdtype: DType, R: Int, NV: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+    j: Int,
+):
+    """`_nopack_block_tail` on an R x NV-vector tile."""
     var cols = c.cols - j
     var k = a.cols
     var lane = SIMD[DType.int32, NELTS]()
     comptime for e in range(NELTS):
         lane[e] = Int32(e)
-    var masks = InlineArray[SIMD[DType.bool, NELTS], NR_VECS](
-        uninitialized=True
-    )
-    comptime for nr in range(NR_VECS):
+    var masks = InlineArray[SIMD[DType.bool, NELTS], NV](uninitialized=True)
+    comptime for nr in range(NV):
         masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
-    var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+    var tile = RegisterTile[cdtype, R, NV, NELTS]()
     for p in range(k):
         var bp = b.addr(p, j)
-        var bv = InlineArray[SIMD[cdtype, NELTS], NR_VECS](uninitialized=True)
-        comptime for nr in range(NR_VECS):
+        var bv = InlineArray[SIMD[cdtype, NELTS], NV](uninitialized=True)
+        comptime for nr in range(NV):
             bv[nr] = masked_load[NELTS](
                 bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
             ).cast[cdtype]()

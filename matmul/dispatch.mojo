@@ -231,14 +231,13 @@ def _small_box[
     reading A unpacked beats re-reading all of B per MR-row block, as long as
     N splits into enough NR-tiles to fill the cores.
 
-    The no-pack M-parallel kernel handles its N-remainder (n % NR) one row at
-    a time with a single accumulator chain, so a wide remainder runs latency-
-    bound at ~1/8 of the tile throughput and dominates the whole GEMM once it
-    is a big enough slice of N (f32 sq300: a 44-wide remainder of N=300 sank
-    the route to 0.25 vs linalg; the packed 2D grid runs it at 0.95). Shapes
-    whose remainder is at least N/8 go to `_square_ish` too; its masked
-    partial-panel microkernel keeps the remainder at full register-tile
-    throughput.
+    Shapes whose N-remainder (n % NR) is at least N/8 go to `_square_ish`
+    too. That gate dates from when the no-pack kernel ran its remainder one
+    row at a time with a single accumulator chain (f32 sq300: a 44-wide
+    remainder of N=300 sank the route to 0.25 vs linalg; the packed 2D grid
+    ran it at 0.95). The remainder now runs on a masked register tile
+    (`_nopack_block_tail` in nopack.mojo), so the gate may no longer be
+    needed; it has not been re-measured.
 
     The genuinely small clean-N boxes keep the no-pack M-parallel kernel at
     MR=6 (24 accumulators, deepest ILP) for every M: its row-band tail runs

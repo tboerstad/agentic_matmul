@@ -35,6 +35,18 @@ def f16_amx_tol(k: Int) -> Float64:
     return 0.02 + 1e-5 * Float64(k)
 
 
+def ragged_n[dtype: DType](tol: Float64) raises:
+    """Shapes whose N leaves a ragged remainder on the no-pack routes
+    (serial, thin-N, small box). A negative `tol` means the f16 K-scaled
+    tolerance."""
+    var ms = [3000, 100, 200, 64, 70, 67, 263]
+    var ns = [30, 100, 200, 1, 17, 33, 135]
+    var ks = [3000, 100, 200, 700, 700, 600, 200]
+    for i in range(len(ms)):
+        var t = tol if tol >= 0 else f16_amx_tol(ks[i])
+        check[dtype](ms[i], ns[i], ks[i], t)
+
+
 def check[dtype: DType](m: Int, n: Int, k: Int, tol: Float64) raises:
     var a = Matrix[dtype](m, k)
     var b = Matrix[dtype](k, n)
@@ -81,6 +93,9 @@ def main() raises:
     check[DType.float32](6, 2048, 512, 1e-4)      # wide-N small box
     check[DType.float32](6, 4099, 1100, 1e-4)     # wide-N, N and K-panel tails
     check[DType.float32](6, 301, 2050, 1e-4)      # tall-K, N and K-panel tails
+    # Ragged N on the no-pack register tile (masked B loads), including a
+    # partial last vector and tails of 1, 2, 3 and 4 vectors.
+    ragged_n[DType.float32](1e-4)
     check[DType.bfloat16](6, 2048, 512, 0.02)     # wide-N small box, widened
     check[DType.bfloat16](6, 301, 2050, 0.02)     # tall-K, widened packed A
     # bf16 stores in bf16 and computes in f32 (docs/SOL.md idea 2): the packed
@@ -96,7 +111,8 @@ def main() raises:
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
     check[DType.bfloat16](4, 2048, 512, 0.02)   # small batch (MR = M = 4)
     check[DType.bfloat16](128, 16, 512, 0.02)   # thin-N M-parallel no-pack
-    check[DType.bfloat16](128, 50, 512, 0.02)   # thin-N with scalar N tail
+    check[DType.bfloat16](128, 50, 512, 0.02)   # thin-N with a masked N tail
+    ragged_n[DType.bfloat16](0.02)
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails
     check[DType.bfloat16](320, 320, 320, 0.02)  # 2D grid, clean columns
@@ -171,7 +187,8 @@ def main() raises:
     check[DType.float16](1, 999, 777, 0.01)     # decode GEMV, odd n and k
     check[DType.float16](4, 2048, 512, 0.01)    # small batch (MR = M = 4)
     check[DType.float16](128, 16, 512, 0.01)    # thin-N M-parallel no-pack
-    check[DType.float16](128, 50, 512, 0.01)    # thin-N with scalar N tail
+    check[DType.float16](128, 50, 512, 0.01)    # thin-N with a masked N tail
+    ragged_n[DType.float16](-1.0)
     check[DType.float16](128, 128, 128, 0.01)   # small box
     check[DType.float16](256, 128, 512, 0.01)   # narrow-N / tall box
     check[DType.float16](300, 300, 300, f16_amx_tol(300))   # square-ish, M/N tails
