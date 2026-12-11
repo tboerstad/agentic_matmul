@@ -61,6 +61,7 @@ def main() raises:
     check(1001, 2, 333)   # N = 2 row-dot, row and K tails
     check(37, 4, 5000)    # N = 4 row-dot
     check(500, 3, 129)    # N = 3 row-dot
+    check(513, 515, 517)  # near-square, K > N > M: square-ish route
     check(300, 1100, 1100)
     check(384, 1100, 1100)
     # Small-N branch (N <= 192 -> narrow NR=16/TILE_N=16 tile). Cover N values

@@ -1613,3 +1613,20 @@ GFLOPS), 64x48x48 3.3x, 128x128x16 2.3x, 32x32x32 1.8x, 100x20x30 1.9-2.1x
 now also takes M >= 32, K >= 16, MNK >= 2^15. Left out after measuring:
 8 and 16 rows (8x64x64 0.7-0.9x, 16x16x16 0.4x), K = 8 (64x64x8 0.95x,
 32x200x8 0.78x).
+
+## Near-squares with K a little above N
+
+A shape like 513x515x517 (N > M, K > N) fell through the cascade to the
+tall-K tile, which is built for K well past N (down projections). Those
+near-squares (N and K each within 9/8 of the dimension before) now take
+the square-ish path: f32 513x515x517 1.45x (358 -> 520 GFLOPS), 300x310x320
+1.46x, 256x280x300 1.73x, f64 1.2-1.7x; 2000x2100x2200 and 1024x1100x1200
+level (6 alternated rounds, 4-core Emerald Rapids). Near-squares with
+N >= K keep the wide-N path, which measured slightly ahead there
+(400x420x400 0.87-0.90x when moved). bf16 runs on AMX and is unaffected.
+16-register (AVX2) targets keep the old routing: there it measured mixed
+(300x310x320 1.14x, 256x280x300 0.92x).
+
+Note on PR 130 (small bf16 AMX): the first AMX call in a process pays the
+one-time tile permission and setup, about 100-140 us; a small shape can now
+be that first call.
