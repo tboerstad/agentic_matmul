@@ -2159,3 +2159,20 @@ it, is faster. Gate vs main (alternated built binaries, A/A copy): sq300
 1.13-1.17x, 500x400x400 1.12x. sq384 was the largest f32 loss vs torch
 (0.83x). sq490 and sq500 (B ~1 MB) lost on it, and so did N 450 and up near the 800 KB cut (460x450x450 0.87x in review), so N is capped at 448. M is capped at 5/4 N, because
 768x384x384 and 1000x400x400 read level.
+
+## K split: 257-512 rows, and few rows past three quarters of the L2s
+
+`_ksplit_fits` stopped at 256 rows. Up to 32K C elements (so at most 128
+columns from 257 rows), the K split still wins once B is large: f32
+372x82x5132 1.56-1.89x, 300x100x5000 2.6x, 500x64x8000 1.7x; f64
+372x82x5132 1.8x, 300x100x5000 1.8x, 500x60x6000 1.3x. Smaller B lost (f32
+400x64x4000 0.90x at 1 MB, f64 500x60x4000 0.87x at 1.9 MB), so from 257
+rows B must pass 3/4 of the L2 (f32) or all of it (f64).
+
+The 5-32 row route stopped at three quarters of the summed L2 (6 MB here).
+Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
+(it was 0.69x of torch), 5x500x8000 2.0x, 32x256x8000 1.6x, 16x385x5000
+1.5x, 24x300x8000 1.4x, 8x700x6000 1.2x, 12x400x8000 1.15x. B is capped at
+24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
+7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
+20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
