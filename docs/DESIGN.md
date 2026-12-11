@@ -1905,3 +1905,15 @@ earlier. The sub-2^19 warm-pool band now starts at 2^17 (2-3 rows) and
 31x300x31 1.49x (torch ~85, ours 56 -> 84), 2x512x200 1.85x, 3x300x200
 1.76x, 40x80x100 1.67x, 8x128x200 1.65x; 32x64x64 and 100x40x40 (below the
 new cutoffs) level. f32 compiles as before.
+
+## Thin N with a big B: 2D grid
+
+`_thin_n` runs M-parallel no-pack tiles that read B from source. From 6
+vectors of N with B past half the L2, every core's row blocks re-stream B
+from L3. Those shapes (f32/f64, 32-register targets, column panel within
+the L2) now take `pack_b_only_2d[6, 4*NELTS]`, which packs B once per
+column panel and splits rows and columns. Dispatch A/B, 6 alternated
+rounds: f64 3000x64x4096 2.42x, 300x64x4096 2.24x, 640x64x3000 1.69x,
+640x64x8000 1.65x, 1000x48x4096 1.46x; f32 300x128x4096 1.77x,
+1000x100x3000 1.30x, 640x128x3000 1.12x. Level: B under 1 MB, f64 N = 40,
+f32 3000x64x4096 (4 vectors).

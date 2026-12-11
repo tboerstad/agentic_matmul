@@ -235,6 +235,22 @@ def _thin_n[
         else:
             nopack_gemm[dtype, 6, 2](c, a, b)
     else:
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            # From 6 vectors of N with B past half the L2, each core's 6-row
+            # blocks re-stream B from L3: the 2D grid packs B once per
+            # column panel and splits rows and columns. f64 640x64x3000
+            # 1.45x, 300x64x4096 2.3x, 1000x48x4096 1.7x; f32 300x128x4096
+            # 1.75x, 1000x100x3000 1.45x. Narrower N lost (f64 640x40x3000
+            # 0.62x), and a column panel must fit the L2.
+            var size = size_of[Scalar[dtype]]()
+            var k = a.cols
+            if (
+                n >= 6 * NELTS
+                and k * n * size > (1 << 20)
+                and k * 4 * NELTS * size <= (1 << 21)
+            ):
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                return
         if n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
