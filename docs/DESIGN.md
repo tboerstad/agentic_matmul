@@ -2069,3 +2069,19 @@ Dispatch A/B vs 162, 8 rounds with an A/A copy: 3000x48x2000 1.22x,
 1.25x, 20x48x3000 1.32x, 4096x45x300 1.19x; N = 40 and 49 unchanged. f64
 measured mixed at N 21-24 (9x3 spilled there), and f32 N 49-63 gained
 under 10% on a three-plus-half tile, so both keep their routes.
+
+## f32 many rows, wide N, shallow K: pack all of B, split M
+
+With K at most 128 and B of 256-512 KB (the shallow-K no-pack branch takes
+B up to 256 KB), writing C costs about as much as the FMAs, and the
+column-major 2D grid steps down C a whole row block per tile.
+`pack_b_all_msplit` packs all of B once (the workers share the packing by
+column panels), then splits M: each worker walks its row blocks across
+every column panel, writing C in long row runs while the packed B stays
+in its L2. Gated to f32 with M and N at least 1000. Dispatch A/B vs 163,
+10 rounds with an A/A copy: 3000x3000x40 1.22-1.31x, 4000x4000x32
+1.28x, 8000x1000x128 1.15x, 3000x1000x100 1.10x, 1000x4000x32 1.08x.
+Lost or level, left out: a B past 512 KB (2500x3000x127 0.95x,
+500x4000x64 0.85x), N under 1000 (1000x600x128 0.90x). Fable suggested
+the loop interchange; its C-prefetch variant on the 2D grid measured
+level and was dropped.

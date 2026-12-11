@@ -16,7 +16,7 @@ from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
-from matmul.packed import pack_b_only_2d, packed_gemm
+from matmul.packed import pack_b_all_msplit, pack_b_only_2d, packed_gemm
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -926,6 +926,23 @@ def matmul_dispatch[
         # 6-row block re-reads (4096x4096x128 0.37x, 2048x2048x64 0.95x);
         # f64 measured level, so it keeps its routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 8 <= k <= 128
+        and m >= 1000
+        and n >= 1000
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 19)
+    ):
+        # Past that B (256-512 KB) with many rows: writing C costs as much
+        # as the FMAs at this K, and the column-major 2D grid steps down C a
+        # row block per tile. Packing all of B once and splitting M writes
+        # C in long row runs: 3000x3000x40 1.2x, 4000x4000x32 1.3x,
+        # 8000x1000x128 1.15x, 4000x2000x64 1.1x, 3000x1000x100 1.1x. A B
+        # past 512 KB no longer stays in L2 beside A and C (2500x3000x127,
+        # B 1.5 MB, 0.95x; 500x4000x64 0.85x), and so did a narrower N,
+        # where the routes below already split C well (1000x600x128 0.90x).
+        pack_b_all_msplit[dtype, 6, 4 * NELTS, 2](c, a, b)
     elif (
         dtype == DType.bfloat16
         and not _IS_16_REG
