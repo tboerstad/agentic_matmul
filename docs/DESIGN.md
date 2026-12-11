@@ -2015,3 +2015,9 @@ the K split at any K, other N the column split as before. Dispatch A/B vs
 158, 10 rounds with an A/A copy: 12x1024x1024 1.82x, 8x768x1024 1.77x,
 12x768x700 1.50x, 12x768x1024 1.46x (0.71x of torch before), 16x768x1024
 1.38x, 16x1024x700 1.31x. f64 is unchanged.
+
+Review found f32 12x768x1535 at 0.77x: N = 768 with K just under 2N ran
+the column split with too deep a K. For f32 N in 256-column steps the K
+split now takes over from K = 5/3 N (12x768x1535 1.60x vs 158, 16x768x1535
+1.42x, 12x768x1400 1.42x). Other N keep the 2N cut: moving it to 5/3 N
+cost 16x700x1200 0.84x.
