@@ -2160,6 +2160,32 @@ it, is faster. Gate vs main (alternated built binaries, A/A copy): sq300
 (0.83x). sq490 and sq500 (B ~1 MB) lost on it, and so did N 450 and up near the 800 KB cut (460x450x450 0.87x in review), so N is capped at 448. M is capped at 5/4 N, because
 768x384x384 and 1000x400x400 read level.
 
+## Tall K below 192 rows: packed K split
+
+Below 192 rows the tall-K packed path splits only N, in 8*NELTS-wide j-tiles.
+With a handful of tiles the last round is lopsided: f32 N=909 is 8 tiles (the
+last 13 columns wide), N=1280 is 10, and N=256 is 2, so half the cores idle.
+A balanced column split at vector granularity did not help: the narrow
+2-vector panels it leaves run below the full tile's rate (73x909x3793 0.92x).
+
+`packed_ksplit_gemm` splits K instead. Each core packs A and B for its own
+64-aligned quarter of K, KC=512 panel by panel, and runs the packed j-tile
+sweep over all of C into a private partial (core 0 straight into C). A second
+pass sums the partials by row bands. Both passes go through one closure type
+with a phase flag, so the spinning helpers stay for the sum. KC 128-256 with
+full-width B slabs (a Fable idea) read level or slower than KC=512 with
+128-column slabs.
+
+In-process A/B over 485 grid shapes per dtype, median on the routed shapes
+1.21x (f32) and 1.13x (f64). Alternated built binaries vs main (A/A copy), 36
+random shapes, 8-191 rows, K 1024-9000: f32 up to 1.89x (21x553x4892), 1.82x
+(48x595x3709), 1.59x (132x357x6728), with none below 0.97; f64 up to 1.75x
+(129x293x6244), with none below the A/A spread. f32 73x909x3793 went from
+0.80x of torch to about level. Even wide splits keep the packed path, where
+the partial sums cost more than they save: f32 at most 32 rows with N >= 2000
+(32x2000x8000 0.92x), f64 at most 16 rows or N >= 1500 (8x512x2048 0.86x,
+150x1500x3000 0.92x).
+
 ## K split: 257-512 rows, and few rows past three quarters of the L2s
 
 `_ksplit_fits` stopped at 256 rows. Up to 32K C elements (so at most 128
