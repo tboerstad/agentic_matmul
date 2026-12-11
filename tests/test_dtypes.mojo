@@ -213,6 +213,7 @@ def main() raises:
     check[DType.float32](1501, 1400, 127, 1e-3) # square-ish, row-blocked grid route
     check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
+    check[DType.float64](703, 701, 699, 1e-9)   # f64 square-ish, uneven columns: 2D grid
     check[DType.float32](431, 401, 397, 1e-3)   # f32 near-square, no-pack M split, all tails
     check[DType.float32](448, 448, 448, 1e-3)   # f32 near-square at the top of the B cut
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
