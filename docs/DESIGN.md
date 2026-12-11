@@ -1917,3 +1917,13 @@ rounds: f64 3000x64x4096 2.42x, 300x64x4096 2.24x, 640x64x3000 1.69x,
 640x64x8000 1.65x, 1000x48x4096 1.46x; f32 300x128x4096 1.77x,
 1000x100x3000 1.30x, 640x128x3000 1.12x. Level: B under 1 MB, f64 N = 40,
 f32 3000x64x4096 (4 vectors).
+
+Review found the grid starving with few rows (f32 33x96x3000 0.33x) and
+small losses just past the gates (f64 640x48x3000 0.84x, f32 200x128x2049
+0.85x). The route now needs 256 rows (768 for f32 at 6 vectors of N,
+where 300x96x3000 lost 0.80x and 640x96x3000 0.89x), B above 1.125 MB,
+and B above 1.25 MB for f64 below 8 vectors. Rechecked vs 153, 8-10
+rounds with an A/A copy: f32 300x128x4096 1.86x, 300x128x8192 1.48x,
+1000x100x3000 1.36x, 640x128x3000 1.28x; f64 3000x64x4096 2.38x,
+300x64x4096 2.20x, 640x64x3000 1.69x, 1000x48x4096 1.48x; the three
+flagged shapes and 64-256 rows route as before.
