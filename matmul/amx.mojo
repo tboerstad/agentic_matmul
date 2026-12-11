@@ -610,6 +610,24 @@ def _amx_store_c_tile[
 
 
 @always_inline
+def _amx_store_c_pair[
+    dtype: DType, c_org: MutOrigin, s_org: MutOrigin
+](
+    c: Tile[dtype, c_org],
+    scratch: UnsafePointer[Float32, s_org],
+    i0: Int,
+    j0: Int,
+    rows: Int,
+):
+    """Narrow two side-by-side 16x16 f32 scratch tiles (the second 256
+    floats on) into 32 columns of C: one 64-byte store per row."""
+    for r in range(rows):
+        var lo = (scratch + r * 16).load[width=16]()
+        var hi = (scratch + 256 + r * 16).load[width=16]()
+        c.addr(i0 + r, j0).store(offset=0, val=lo.join(hi).cast[dtype]())
+
+
+@always_inline
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin
 ](
@@ -894,7 +912,12 @@ def amx_bf16_gemm_geo[
                             _tile_store[1](scg + 256, 64)
                             _tile_store[2](scg + 512, 64)
                             _tile_store[3](scg + 768, 64)
-                            if last:
+                            if last and rem == 32:
+                                _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                _amx_store_c_pair(
+                                    c_view, scg + 512, i0 + 16, j0, rows1
+                                )
+                            elif last:
                                 _amx_store_c_tile(
                                     c_view, scg, i0, j0, rows0, cols0
                                 )

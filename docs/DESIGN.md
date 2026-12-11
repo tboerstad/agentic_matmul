@@ -1557,3 +1557,14 @@ M = 96, 1.11x at M = 128, 1.23x on 16x4096x11008, 1.28x on 64x4096x1024.
 Left out after measuring: N = 512 (0.88-0.91x, a worker's 4 j-tiles already
 fit one default group), M = 33-128 on unaligned rows (0.97x on 64x4000x2048,
 0.88x on 128x11008x4096). The focus set is unchanged (0.97-1.09x, noise).
+
+## AMX: one 64-byte C store per row
+
+The AMX kernel narrowed each 16x16 f32 scratch tile into C on its own: 16
+stores of 32 bytes, half a cache line each. A full 32-column block now goes
+out as one 64-byte store per row (the two side-by-side tiles joined before
+the cast). Shallow-K shapes are bound by writing C: 2048x2048x32 1.4-1.6x,
+1024x1024x32 1.2x, 4096x4096x128 1.23x, 2048x2048x64 1.28x; the bf16 focus
+set 0.98-1.07x (8 alternated rounds). Deferring each block's narrowing by one
+j-tile, so the vector loads do not follow the tile stores directly, measured
+0.95-1.09x on top and was left out.
