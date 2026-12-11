@@ -1693,7 +1693,9 @@ Emerald Rapids, 6-8 alternated rounds: f32 1.2-4x (5x192x777 66 -> 250,
 Below 64 rows a thin N (up to 8 vectors) fell past `_thin_n` to the
 N-parallel packed kernel, which with N <= 128 has one j-tile or so: f32
 33x16x1500 ran on one core at 29 GFLOPS. On 32-register targets 9-63 rows
-now take `_thin_n` too (M-parallel no-pack). Dispatch A/B, 5 alternated
+now take `_thin_n` too (M-parallel no-pack) while B is at most 2 MB; past
+that every core streams all of B for its few rows and the packed kernel,
+which splits B, won (f32 12x128x20000 0.70x, f64 32x64x100000 0.69x). Dispatch A/B, 5 alternated
 rounds: f32 1.8-9x (33x16x1500 29 -> 178), f64 level to 5x, f16 2-13x.
 Shapes that read 0.81-0.95x (16x128x8192, 63x128x4096, 9x16x2000) take
 routes this change does not touch, and an A/A run of one binary against a

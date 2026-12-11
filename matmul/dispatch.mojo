@@ -657,10 +657,20 @@ def matmul_dispatch[
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)
-    elif n <= 8 * NELTS and (m >= 64 or (m >= 9 and not _IS_16_REG)):
+    elif n <= 8 * NELTS and (
+        m >= 64
+        or (
+            m >= 9
+            and not _IS_16_REG
+            and k * n * size_of[Scalar[dtype]]() <= (1 << 21)
+        )
+    ):
         # 9-63 rows used to fall to the N-parallel packed kernel, one j-tile
         # per core at most (f32 33x16x1500 ran on one core, 32 GFLOPS); the
-        # M-parallel no-pack kernel spreads the rows instead.
+        # M-parallel no-pack kernel spreads the rows instead. Up to a 2 MB
+        # B: past it every core streams all of B for its few rows, and the
+        # packed kernel, which splits B, won (f32 12x128x20000 0.70x, f64
+        # 32x64x100000 0.69x).
         _thin_n(c, a, b)
     elif (
         dtype == DType.float32
