@@ -8,7 +8,13 @@ SHARED_A) that measured fastest for its shape band; the measurement tables
 behind every pick live in README.md and docs/DESIGN.md.
 """
 
-from matmul.amx import amx_bf16_gemm, amx_shape_ok_for, amx_usable
+from matmul.amx import (
+    amx_bf16_gemm,
+    amx_bf16_usable,
+    amx_f32_shape_ok,
+    amx_shape_ok_for,
+    amx_usable,
+)
 from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
@@ -16,6 +22,7 @@ from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
+from matmul.precision import Precision
 from matmul.packed import pack_b_all_msplit, pack_b_only_2d, packed_gemm
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
@@ -37,37 +44,37 @@ comptime _IS_16_REG = (
 @always_inline
 def _prefill[
     dtype: DType, KC: Int, TILE_N: Int, SHARED_A: Bool = False,
-    PACK_A: Bool = True,
+    PACK_A: Bool = True, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """The packed GEMM at its standard 6 x (4*NELTS) register tile (KU=2).
     KC, TILE_N, SHARED_A and PACK_A are the only levers that vary across
     shapes, so naming the rest here keeps each dispatch branch a one-liner."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    packed_gemm[dtype, 6, 4 * NELTS, KC, 2, TILE_N, SHARED_A, PACK_A](c, a, b)
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    packed_gemm[dtype, 6, 4 * NELTS, KC, 2, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
 @always_inline
 def _prefill_kc[
-    dtype: DType, TILE_N: Int, SHARED_A: Bool = False, PACK_A: Bool = True
+    dtype: DType, TILE_N: Int, SHARED_A: Bool = False, PACK_A: Bool = True, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], kc: Int):
     """Run `_prefill` at the comptime KC rung nearest the runtime cache-aware
     `kc`. KC must be a compile-time constant for the micro-kernel, so the
     measured rungs {512, 1024, 2048, 4096} are spelled out here, snapping
     down."""
     if kc >= 4096:
-        _prefill[dtype, 4096, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill[dtype, 4096, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
     elif kc >= 2048:
-        _prefill[dtype, 2048, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill[dtype, 2048, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
     elif kc >= 1024:
-        _prefill[dtype, 1024, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill[dtype, 1024, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
     else:
-        _prefill[dtype, 512, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill[dtype, 512, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
 @always_inline
 def _prefill_16[
     dtype: DType, KC: Int, TILE_N: Int, SHARED_A: Bool = False,
-    PACK_A: Bool = True, MR: Int = 4,
+    PACK_A: Bool = True, MR: Int = 4, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """The packed GEMM at a 16-register AVX2 tile (KU=4). The default is
     4 x (3*NELTS), keeping 12 accumulators and 3 B vectors in 16 YMM
@@ -75,15 +82,15 @@ def _prefill_16[
     accumulators, for M = 6: the 4-row tile would run two of the six rows
     through the masked tail kernel."""
     comptime assert MR == 4 or MR == 6, "MR is 4 or 6"
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
     comptime NR = (12 // MR) * NELTS
-    packed_gemm[dtype, MR, NR, KC, 4, TILE_N, SHARED_A, PACK_A](c, a, b)
+    packed_gemm[dtype, MR, NR, KC, 4, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
 @always_inline
 def _prefill_kc_16[
     dtype: DType, TILE_N: Int, KC_CAP: Int, SHARED_A: Bool = False,
-    PACK_A: Bool = True,
+    PACK_A: Bool = True, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Run `_prefill_16` at the deepest KC rung in {512, 1024, 2048} that is
     at most min(K, KC_CAP), snapping down like `_prefill_kc`. KC_CAP is a
@@ -93,12 +100,12 @@ def _prefill_kc_16[
     var k = a.cols
     comptime if KC_CAP >= 2048:
         if k >= 2048:
-            _prefill_16[dtype, 2048, TILE_N, SHARED_A, PACK_A](c, a, b)
+            _prefill_16[dtype, 2048, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
             return
     if k >= 1024:
-        _prefill_16[dtype, 1024, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill_16[dtype, 1024, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
     else:
-        _prefill_16[dtype, 512, TILE_N, SHARED_A, PACK_A](c, a, b)
+        _prefill_16[dtype, 512, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
 # ===========================================================================
@@ -110,7 +117,7 @@ def _prefill_kc_16[
 # ===========================================================================
 
 
-def _l2_resident_kc[dtype: DType](tile_n: Int, k: Int) -> Int:
+def _l2_resident_kc[dtype: DType, FAST: Bool = False](tile_n: Int, k: Int) -> Int:
     """Cache-aware KC for the packed GEMM's large-M band: size the packed-B
     tile (TILE_N x KC) to HALF the per-core L2, then cap the panel depth at
     16 KB per packed column (KC=2048 in f64, the depth the band was tuned
@@ -124,7 +131,7 @@ def _l2_resident_kc[dtype: DType](tile_n: Int, k: Int) -> Int:
     The packed tile is sized in COMPUTE-dtype elements: bf16 packs its B
     panels as f32, so its resident tile has f32 bytes even though the source
     matrix is bf16."""
-    comptime elem = size_of[Scalar[compute_dtype[dtype]()]]()
+    comptime elem = size_of[Scalar[compute_dtype[dtype, FAST]()]]()
     var cap = 16384 // elem
     var l2 = l2_cache_size()
     if l2 == 0:
@@ -144,7 +151,7 @@ def _box_l2_budget() -> Int:
     return l2 // 3
 
 
-def _box_fits_l2[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+def _box_fits_l2[dtype: DType, FAST: Bool = False](m: Int, n: Int, k: Int) -> Bool:
     """True for a small M-dominant box (m >= 64, m >= n) whose B = k*n stays
     L2-resident, where the no-pack M-parallel kernel beats the packed path.
     Two-tier on 32-register targets: a compile-time 512 KB cut (no cpuid on
@@ -155,7 +162,7 @@ def _box_fits_l2[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
     Routing bytes use the COMPUTE dtype so bf16 and widened f16 take the same
     route as f32 on every shape."""
-    var b_bytes = k * n * size_of[Scalar[compute_dtype[dtype]()]]()
+    var b_bytes = k * n * size_of[Scalar[compute_dtype[dtype, FAST]()]]()
     comptime if _IS_16_REG:
         return m >= 64 and m >= n and b_bytes <= _box_l2_budget()
     else:
@@ -226,40 +233,40 @@ def _grid_row_blocked[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 
 def _small_batch[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Small-batch decode (2 <= M <= 5): the packed micro-kernel with MR = M,
     so the packed B panel is streamed once and reused across all M rows (a
     per-row GEMV would re-stream B, ~2x slower at M=4). 16-register x86 runs
     it at MR x 2*NELTS with KU=4 (at most 10 accumulators)."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
     comptime if _IS_16_REG:
         comptime for MR in range(2, 6):
             if a.rows == MR:
-                packed_gemm[dtype, MR, 2 * NELTS, 256, 4, 8 * NELTS](c, a, b)
+                packed_gemm[dtype, MR, 2 * NELTS, 256, 4, 8 * NELTS, FAST=FAST](c, a, b)
                 return
     else:
         comptime for MR in range(2, 6):
             if a.rows == MR:
-                packed_gemm[dtype, MR, 4 * NELTS, 256, 2, 8 * NELTS](c, a, b)
+                packed_gemm[dtype, MR, 4 * NELTS, 256, 2, 8 * NELTS, FAST=FAST](c, a, b)
                 return
 
 
 @always_inline
 def _thin_n[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Thin-N tall-M (N <= 8*NELTS, M >= 64): parallelize over M-row blocks
     (the packed kernel parallelizes only over N and starves the cores). Reads
     A/B from source; a thin N stays cache-resident, so packing buys nothing.
     16-register x86 keeps to the 6x1 and 6x2 tiles (6x4 is 24 accumulators)."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
     var n = c.cols
     comptime if _IS_16_REG:
         if n < 2 * NELTS:
-            nopack_gemm[dtype, 6, 1](c, a, b)
+            nopack_gemm[dtype, 6, 1, FAST=FAST](c, a, b)
         else:
-            nopack_gemm[dtype, 6, 2](c, a, b)
+            nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
     else:
         comptime if dtype == DType.float32 or dtype == DType.float64:
             # From 6 vectors of N with B past half the L2, each core's 6-row
@@ -292,16 +299,16 @@ def _thin_n[
                 and k * n * size > bar
                 and k * 4 * NELTS * size <= (1 << 21)
             ):
-                pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 return
         if n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
-            nopack_gemm[dtype, 12, 1](c, a, b)
+            nopack_gemm[dtype, 12, 1, FAST=FAST](c, a, b)
         elif n <= NELTS:
-            nopack_gemm[dtype, 6, 1](c, a, b)
+            nopack_gemm[dtype, 6, 1, FAST=FAST](c, a, b)
         elif n % (4 * NELTS) == 0:
-            nopack_gemm[dtype, 6, 4](c, a, b)
+            nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
         elif (
             (dtype == DType.float32 or dtype == DType.float64)
             and NELTS >= 8  # AVX-512 widths; NEON's 2-4 lanes untested
@@ -337,7 +344,7 @@ def _thin_n[
             # pass: 3000x48x2000 1.2x, 3000x44x2000 1.24x, 1000x41x1000
             # 1.2x, 500x48x640 1.25x. f64 measured mixed (9x3 spilled at
             # f64 N = 24), and N 49-63 gained under 10% on a 3 + half tile.
-            nopack_gemm[dtype, 9, 3](c, a, b)
+            nopack_gemm[dtype, 9, 3, FAST=FAST](c, a, b)
         else:
             # A ragged N runs its last n % NR columns on a masked tile of
             # just the vectors they need, so a wider NR costs nothing there.
@@ -346,16 +353,16 @@ def _thin_n[
             # spills; f64 6x4 +10-20%.
             comptime if NELTS == 8:
                 if n == 2 * NELTS:
-                    nopack_gemm[dtype, 6, 2](c, a, b)
+                    nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 else:
-                    nopack_gemm[dtype, 6, 4](c, a, b)
+                    nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
             else:
-                nopack_gemm[dtype, 10, 2](c, a, b)
+                nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
 
 
 @always_inline
 def _small_box[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Small M-dominant box whose B is L2-resident (see _box_fits_l2).
 
@@ -386,38 +393,38 @@ def _small_box[
     (4 x 3*NELTS in f64, 6 x 2*NELTS in f32), and for the widened dtypes
     (bf16, f16) the packed kernel with A widened once into a shared pack.
     docs/DESIGN.md "16-register x86 (AVX2)"."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    comptime WIDEN = compute_dtype[dtype]() != dtype
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    comptime WIDEN = compute_dtype[dtype, FAST]() != dtype
     comptime if _IS_16_REG:
         comptime if WIDEN:
             # Widening A once into a shared pack avoids repeated per-load conversion.
-            packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
+            packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True, FAST=FAST](c, a, b)
         else:
             # The 2D grid runs here at any K. The L2 budget bounds K*N, so a K
             # past 2048 means a narrow N (at most 42 columns in f64 on a 2 MB
             # L2), and on that band the grid measured 1.8-2.5x over the narrow
             # packed tile at K = 2100-2400 (docs/DESIGN.md).
             comptime if NELTS == 4:
-                pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
+                pack_b_only_2d[dtype, 4, 3 * NELTS, 4, FAST=FAST](c, a, b)
             else:
-                pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
+                pack_b_only_2d[dtype, 6, 2 * NELTS, 4, FAST=FAST](c, a, b)
     else:
         var n = c.cols
         var k = a.cols
         # Compute-dtype bytes, like _box_fits_l2, so bf16 routes as f32 here too.
-        var b_bytes = k * n * size_of[Scalar[compute_dtype[dtype]()]]()
+        var b_bytes = k * n * size_of[Scalar[compute_dtype[dtype, FAST]()]]()
         var n_rem = n % (4 * NELTS)
         if b_bytes > (3 << 17) and ceildiv(n, 4 * NELTS) >= num_physical_cores():
-            _square_ish(c, a, b)
+            _square_ish[FAST=FAST](c, a, b)
         elif n_rem * 8 >= n:
-            _square_ish(c, a, b)
+            _square_ish[FAST=FAST](c, a, b)
         else:
-            nopack_gemm[dtype, 6, 4](c, a, b)
+            nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
 
 
 @always_inline
 def _square_ish[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Square-ish (192 < N <= M): pack-B-only, TileK = min(K, 2048).
 
@@ -441,25 +448,25 @@ def _square_ish[
     shared widened A). Larger shapes take the packed 4 x 3*NELTS tile with
     TILE_N = NR and KC = min(K, 1024) snapped to a rung, pack-B-only in
     f64/f32 and shared-A for the widened dtypes."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    comptime WIDEN = compute_dtype[dtype]() != dtype
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    comptime WIDEN = compute_dtype[dtype, FAST]() != dtype
     var m = a.rows
     var n = c.cols
     var k = a.cols
     comptime if _IS_16_REG:
         comptime if WIDEN:
             if n <= 384 and k <= 2048:
-                packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
+                packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True, FAST=FAST](c, a, b)
             else:
-                _prefill_kc_16[dtype, 3 * NELTS, 1024, True, True](c, a, b)
+                _prefill_kc_16[dtype, 3 * NELTS, 1024, True, True, FAST=FAST](c, a, b)
         else:
             if n <= 384 and k <= 2048:
                 comptime if NELTS == 4:
-                    pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
+                    pack_b_only_2d[dtype, 4, 3 * NELTS, 4, FAST=FAST](c, a, b)
                 else:
-                    pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
+                    pack_b_only_2d[dtype, 6, 2 * NELTS, 4, FAST=FAST](c, a, b)
             else:
-                _prefill_kc_16[dtype, 3 * NELTS, 1024, False, False](c, a, b)
+                _prefill_kc_16[dtype, 3 * NELTS, 1024, False, False, FAST=FAST](c, a, b)
     else:
         var num_workers = num_physical_cores()
         var num_cols = ceildiv(n, 4 * NELTS)
@@ -480,14 +487,14 @@ def _square_ish[
             grid_makespan * parts <= col_makespan * slack
             or _grid_row_blocked[dtype](m, n, k)
         ):
-            pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         else:
-            _prefill_kc[dtype, 4 * NELTS, False, False](c, a, b, min(k, 2048))
+            _prefill_kc[dtype, 4 * NELTS, False, False, FAST=FAST](c, a, b, min(k, 2048))
 
 
 @always_inline
 def _wide_n[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Wide-N (N >= K, up-proj-like): the N-balanced 6x32 tile (TILE_N=8*NELTS).
     The older 8x24 tile only for very wide N with tiny M. Small M packs A per
@@ -512,8 +519,8 @@ def _wide_n[
     exactly: its small box takes the `_small_batch` tile one row further
     (6 x 2*NELTS, A packed per worker) and the rest of its f64/f32 band takes
     6x2 where larger M takes 4x3."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    comptime WIDEN = compute_dtype[dtype]() != dtype
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    comptime WIDEN = compute_dtype[dtype, FAST]() != dtype
     var m = a.rows
     var n = c.cols
     var k = a.cols
@@ -523,19 +530,19 @@ def _wide_n[
                 # One exact 6-row panel with A packed per worker: 1.33-1.45x
                 # over the 2D grid in f64/f32, tie or WIN for bf16/f16.
                 # docs/DESIGN.md "M = 6 on the 6-row tile".
-                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 8 * NELTS](c, a, b)
+                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 8 * NELTS, FAST=FAST](c, a, b)
                 return
             comptime if WIDEN:
                 if m >= 192:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True, FAST=FAST](c, a, b)
                 else:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, False, True](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, False, True, FAST=FAST](c, a, b)
             else:
                 # 4x3 in f64 and f32 alike. The other 2D-grid routes pick 6x2
                 # for f32. On this band 4x3 measured at least as fast (tie on
                 # four f32 shapes, 1.3x ahead at M=7). docs/DESIGN.md
                 # "16-register x86 (AVX2)".
-                pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
+                pack_b_only_2d[dtype, 4, 3 * NELTS, 4, FAST=FAST](c, a, b)
         elif m <= 192:
             # The narrow TILE_N keeps at least two j-tiles per core when N is
             # short of that on the wide one. Reaching the narrow rung needs
@@ -545,9 +552,9 @@ def _wide_n[
             # are unmeasured. docs/DESIGN.md "16-register x86 (AVX2)".
             comptime if WIDEN:
                 if n >= 16 * NELTS * num_physical_cores() * 2:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 16 * NELTS](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 16 * NELTS, FAST=FAST](c, a, b)
                 else:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 4 * NELTS](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 4 * NELTS, FAST=FAST](c, a, b)
             else:
                 var wide = n >= 24 * NELTS * num_physical_cores() * 2
                 if m == 6:
@@ -555,18 +562,18 @@ def _wide_n[
                     # its 2-row masked tail. docs/DESIGN.md "M = 6 on the
                     # 6-row tile".
                     if wide:
-                        _prefill_16[dtype, 512, 24 * NELTS, False, False, 6](c, a, b)
+                        _prefill_16[dtype, 512, 24 * NELTS, False, False, 6, FAST=FAST](c, a, b)
                     else:
-                        _prefill_16[dtype, 512, 6 * NELTS, False, False, 6](c, a, b)
+                        _prefill_16[dtype, 512, 6 * NELTS, False, False, 6, FAST=FAST](c, a, b)
                 elif wide:
-                    _prefill_16[dtype, 512, 24 * NELTS, False, False](c, a, b)
+                    _prefill_16[dtype, 512, 24 * NELTS, False, False, FAST=FAST](c, a, b)
                 else:
-                    _prefill_16[dtype, 512, 6 * NELTS, False, False](c, a, b)
+                    _prefill_16[dtype, 512, 6 * NELTS, False, False, FAST=FAST](c, a, b)
         else:
-            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN](c, a, b)
+            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN, FAST=FAST](c, a, b)
     else:
         if n >= 9 * 1024 and m <= 32:
-            packed_gemm[dtype, 8, 3 * NELTS, 256, 2, 9 * NELTS](c, a, b)
+            packed_gemm[dtype, 8, 3 * NELTS, 256, 2, 9 * NELTS, FAST=FAST](c, a, b)
         elif k <= 2048 and k * n <= (1 << 20):
             # Small cache-resident wide box (B = k*n stays in L3, at any M): the
             # packed path packs B per j-tile per worker, and that packing + launch
@@ -575,28 +582,28 @@ def _wide_n[
             # stores C once (k <= 2048 is one K-panel), and balances the column x
             # row-block tile grid across cores. The k*n cut keeps every wide
             # headline shape on the packed prefill path.
-            pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         elif k <= 2048 and m > 192 and _grid_row_blocked[dtype](m, n, k):
             # A bigger B still takes the grid when it runs row blocked
             # (shallow K): f32 2000x6000x127 1.18x, 768x4096x200 1.24x,
             # 4096x4096x128 1.14x over the packed path.
-            pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         elif m <= 192:
-            _prefill[dtype, 256, 8 * NELTS](c, a, b)
+            _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         else:
             # m > 192: a single C-stored-once k-panel (KC = min(K, cap) at the
             # detected L2, see _l2_resident_kc) on the finer heavy-band tile.
             # f64 and f32 pack only B and read A from source, like the square-ish
             # and tall-K heavy bands. The widened dtypes keep the shared A pack,
             # so A is widened to f32 once.
-            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN](
-                c, a, b, _l2_resident_kc[dtype](4 * NELTS, k)
+            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN, FAST=FAST](
+                c, a, b, _l2_resident_kc[dtype, FAST=FAST](4 * NELTS, k)
             )
 
 
 @always_inline
 def _tall_k[
-    dtype: DType
+    dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Tall-K (N < K, down-proj-like): the 6x(4*NELTS) register tile whose
     masked M-remainder tail beats 8x24 at every M. Small M (< 192) packs A per
@@ -616,8 +623,8 @@ def _tall_k[
     4 cores). M = 6 runs the same rungs on the 6 x 2*NELTS tile, which fits
     it with no masked tail. M > 192 takes the same heavy-band pick as
     wide-N."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    comptime WIDEN = compute_dtype[dtype]() != dtype
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    comptime WIDEN = compute_dtype[dtype, FAST]() != dtype
     var m = a.rows
     var n = c.cols
     var k = a.cols
@@ -626,15 +633,15 @@ def _tall_k[
             var wide = n >= 12 * NELTS * num_physical_cores() * 2
             if m == 6:
                 if wide:
-                    _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN, 6](c, a, b)
+                    _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN, 6, FAST=FAST](c, a, b)
                 else:
-                    _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN, 6](c, a, b)
+                    _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN, 6, FAST=FAST](c, a, b)
             elif wide:
-                _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN](c, a, b)
+                _prefill_16[dtype, 512, 12 * NELTS, False, WIDEN, FAST=FAST](c, a, b)
             else:
-                _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN](c, a, b)
+                _prefill_16[dtype, 512, 6 * NELTS, False, WIDEN, FAST=FAST](c, a, b)
         else:
-            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN](c, a, b)
+            _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN, FAST=FAST](c, a, b)
     else:
         comptime if dtype == DType.float32 or dtype == DType.float64:
             # Below M=192 the packed kernel splits only N, in 8*NELTS-wide
@@ -658,21 +665,21 @@ def _tall_k[
                     var tiles = ceildiv(n, 8 * NELTS)
                     var cores = num_physical_cores()
                     if 10 * tiles < 9 * cores * ceildiv(tiles, cores):
-                        pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                        pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                 elif n < 1024 and m * k * size_of[Scalar[dtype]]() <= (1 << 22):
-                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                     return
         if m <= 64:
-            _prefill[dtype, 256, 8 * NELTS](c, a, b)
+            _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         elif m < 192:
-            _prefill[dtype, 512, 8 * NELTS](c, a, b)
+            _prefill[dtype, 512, 8 * NELTS, FAST=FAST](c, a, b)
         elif m <= 256:
             # KC=512 single L1-resident k-panel, finer TILE_N.
-            _prefill[dtype, 512, 4 * NELTS, True](c, a, b)
+            _prefill[dtype, 512, 4 * NELTS, True, FAST=FAST](c, a, b)
         else:
-            _prefill_kc[dtype, 4 * NELTS, False, False](
-                c, a, b, _l2_resident_kc[dtype](4 * NELTS, k)
+            _prefill_kc[dtype, 4 * NELTS, False, False, FAST=FAST](
+                c, a, b, _l2_resident_kc[dtype, FAST=FAST](4 * NELTS, k)
             )
 
 
@@ -682,7 +689,7 @@ def _tall_k[
 
 
 def matmul_dispatch[
-    dtype: DType = DType.float64
+    dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Compute C = A * B, routed to the kernel + tile that measured fastest
     for the shape. This cascade is the authoritative dispatch map; each
@@ -730,9 +737,17 @@ def matmul_dispatch[
     The N<=M and M>=N gates keep square-ish and the no-pack routes off every
     wide headline shape (the LLM up/down projections are N >> M), where those
     kernels are catastrophic. The full rationale + measurements are in
-    README.md and docs/DESIGN.md."""
-    comptime NELTS = simd_width_of[compute_dtype[dtype]()]()
-    comptime WIDEN = compute_dtype[dtype]() != dtype
+    README.md and docs/DESIGN.md.
+
+    `precision` (see matmul/precision.mojo): ACCURATE, the default, keeps
+    f32/f64 in their own dtype and accumulates f16/bf16 in f32. FAST runs f32
+    through the bf16 AMX tiles on AMX parts and lets f16 accumulate in f16
+    on avx512fp16 targets; everything else is the same in both modes."""
+    # Only f16 has a FAST variant of the cascade's kernels (native f16
+    # arithmetic); every other dtype instantiates them once.
+    comptime FAST = precision == Precision.FAST and dtype == DType.float16
+    comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    comptime WIDEN = compute_dtype[dtype, FAST]() != dtype
     var m = a.rows
     var n = c.cols
     var k = a.cols
@@ -751,7 +766,14 @@ def matmul_dispatch[
     # AMX-FP16 parts (partial tiles are zero-padded). Every other dtype,
     # machine, and shape falls through to the cascade unchanged.
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
-        if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
+        if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
+            amx_bf16_gemm(c, a, b)
+            return
+    # f32 under Precision.FAST: the same bf16 tile kernel, with A rounded to
+    # bf16 in a pre-pass and B as it packs, accumulating in f32 (torch's
+    # set_float32_matmul_precision("medium")).
+    comptime if precision == Precision.FAST and dtype == DType.float32:
+        if amx_f32_shape_ok(m, n, k) and amx_bf16_usable():
             amx_bf16_gemm(c, a, b)
             return
 
@@ -817,10 +839,10 @@ def matmul_dispatch[
                 and n >= (4 * NELTS if m <= 8 else 128)
                 and mnk >= ((1 << (18 - SH)) if m <= 3 else (3 << (17 - SH)))
             ):
-                nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+                nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 return
             if m >= 16 and mnk >= (3 << (17 - SH)):
-                nopack_gemm[dtype, 6, 2](c, a, b)
+                nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 return
 
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
@@ -830,9 +852,9 @@ def matmul_dispatch[
     if m * n * k < (1 << 19) and not (
         m == 1 and m * n * k >= (1 << 18) and pool_is_warm()
     ):
-        serial_gemm[dtype, 6, 2](c, a, b)
+        serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
     elif m == 1:
-        decode_gemv(c, a, b)
+        decode_gemv[FAST=FAST](c, a, b)
     elif (
         (dtype == DType.float32 or dtype == DType.float64)
         and not _IS_16_REG
@@ -885,7 +907,7 @@ def matmul_dispatch[
         # 2 rows joined later in f32/f64, after the spin-pool launcher made
         # the column split cheap: 2x1000x256 2.2x, 2x129x1024 2.7x,
         # 2x3000x192 2.6x over the MR = 2 packed tile.
-        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif (
         (dtype == DType.float32 or dtype == DType.float64)
         and not _IS_16_REG
@@ -929,9 +951,9 @@ def matmul_dispatch[
             ):
                 ksplit_gemm[dtype, 6, 4](c, a, b)
                 return
-        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif m <= 5:
-        _small_batch(c, a, b)
+        _small_batch[FAST=FAST](c, a, b)
     elif n <= 8 * NELTS and (
         m >= 64
         or (
@@ -946,7 +968,7 @@ def matmul_dispatch[
         # B: past it every core streams all of B for its few rows, and the
         # packed kernel, which splits B, won (f32 12x128x20000 0.70x, f64
         # 32x64x100000 0.69x).
-        _thin_n(c, a, b)
+        _thin_n[FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -961,7 +983,7 @@ def matmul_dispatch[
         # lost (4096x512x4 0.88x), and so did a B past 256 KB, which each
         # 6-row block re-reads (4096x4096x128 0.37x, 2048x2048x64 0.95x);
         # f64 measured level, so it keeps its routes.
-        nopack_gemm[dtype, 6, 4](c, a, b)
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -981,7 +1003,7 @@ def matmul_dispatch[
         # where the routes below already split C well (1000x600x128 0.90x).
         # Near the 512 KB cap it pays from about 1.5M C elements (1000x1024x128
         # 0.92-0.95x in review, 1500x1024x128 level, 1000x3000x40 1.22x).
-        pack_b_all_msplit[dtype, 6, 4 * NELTS, 2](c, a, b)
+        pack_b_all_msplit[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
     elif (
         dtype == DType.bfloat16
         and not _IS_16_REG
@@ -993,7 +1015,7 @@ def matmul_dispatch[
         # 640x255x8 70 -> 255 GFLOPS, 640x255x4 4.6x, 300x3000x4 1.7x over
         # the routes below. From 16 rows: with 16-63 rows the routes below
         # ran 0.53x of AMX (63x8000x12), this kernel level with it.
-        nopack_gemm[dtype, 6, 4](c, a, b)
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -1008,7 +1030,7 @@ def matmul_dispatch[
         # From N = 512 on the column-parallel kernels have enough j-tiles
         # and won; f64 measured mixed (64x192x192 1.43x, 200x255x127 0.90x)
         # and keeps its routes.
-        nopack_gemm[dtype, 6, 4](c, a, b)
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -1023,7 +1045,7 @@ def matmul_dispatch[
         # -> 550), 200x200x600 1.25x, 800x160x800 1.15x, 1000x256x400 1.1x,
         # 300x256x500 1.08x. Level: 128x200x600, 500x192x700, 2000x200x300.
         # A larger B lost (600x300x700, 500x250x600 at 600 KB).
-        nopack_gemm[dtype, 6, 4](c, a, b)
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -1051,7 +1073,7 @@ def matmul_dispatch[
         # 2D grid packs B for a job of a few tens of us): 24x800x200 1.4x,
         # 20x2000x40 1.45x, 24x1200x256 1.3x. N in 512-column steps stays
         # packed there (4 KB-apart B rows, see the K split notes).
-        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float64
         and not _IS_16_REG
@@ -1073,7 +1095,7 @@ def matmul_dispatch[
         # steps puts B's rows 4 KB apart, and the column split's walk down
         # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
         # 0.68x), so those stay packed.
-        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
         and not _IS_16_REG
@@ -1090,24 +1112,24 @@ def matmul_dispatch[
         # B budget lost too (460x450x450 0.87x, sq450 0.92-0.97x), so N stops
         # at 448 (sq448 and 560x448x448 still win 1.14x and 1.31x). Taller boxes
         # (768x384x384, 1000x400x400) read level and keep the packed routes.
-        nopack_gemm[dtype, 6, 4](c, a, b)
-    elif _box_fits_l2[dtype](m, n, k):
-        _small_box(c, a, b)
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+    elif _box_fits_l2[dtype, FAST=FAST](m, n, k):
+        _small_box[FAST=FAST](c, a, b)
     elif n <= 192:
         comptime if _IS_16_REG:
             comptime if WIDEN:
                 if m >= 192:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, True, True, FAST=FAST](c, a, b)
                 else:
-                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 512, 4, 2 * NELTS, FAST=FAST](c, a, b)
             else:
                 if k <= 2048 and m >= 64:
                     comptime if NELTS == 4:
-                        pack_b_only_2d[dtype, 4, 3 * NELTS, 4](c, a, b)
+                        pack_b_only_2d[dtype, 4, 3 * NELTS, 4, FAST=FAST](c, a, b)
                     else:
-                        pack_b_only_2d[dtype, 6, 2 * NELTS, 4](c, a, b)
+                        pack_b_only_2d[dtype, 6, 2 * NELTS, 4, FAST=FAST](c, a, b)
                 else:
-                    packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS, FAST=FAST](c, a, b)
         else:
             # Narrow N: the NR=16 / TILE_N=16 tile (KU=4) so a small N still splits
             # into enough j-tiles to fill the cores.
@@ -1121,11 +1143,11 @@ def matmul_dispatch[
                 # so does K past 4096, where the grid's single K panel spills
                 # (256x160x20000 0.72-0.77x, f64 300x129x8192 0.87x).
                 if 512 <= k <= 4096 and m >= 256:
-                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 else:
-                    packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
+                    packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS, FAST=FAST](c, a, b)
             else:
-                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
+                packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS, FAST=FAST](c, a, b)
     elif n <= m or (
         not _IS_16_REG and k > n and 8 * n <= 9 * m and 8 * k <= 9 * n
     ):
@@ -1136,8 +1158,8 @@ def matmul_dispatch[
         # the wide-N path, which measured ahead (400x420x400 0.87-0.90x
         # moved). 32-register targets only: on AVX2 it measured mixed
         # (300x310x320 1.14x, 256x280x300 0.92x).
-        _square_ish(c, a, b)
+        _square_ish[FAST=FAST](c, a, b)
     elif n >= k:
-        _wide_n(c, a, b)
+        _wide_n[FAST=FAST](c, a, b)
     else:
-        _tall_k(c, a, b)
+        _tall_k[FAST=FAST](c, a, b)

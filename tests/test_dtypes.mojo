@@ -7,14 +7,17 @@
 # actually produce: the no-pack keepers, the tail-heavy square-ish evictions,
 # and the 2D-grid picks. It also carries the bf16 route coverage, since bf16
 # rides the f32-shaped dispatch (it computes in f32; see compute_dtype in
-# matmul/microkernel.mojo), and the f16 coverage, which rides it too on x86
-# without avx512fp16. The reference is a float64 naive matmul over the
-# same dtype-rounded inputs, with a relative tolerance scaled for the
-# lower-precision storage.
+# matmul/microkernel.mojo), and the f16 coverage, which rides it too (f16
+# accumulates in f32 under the default Precision.ACCURATE). The f16 routes
+# run again under Precision.FAST, where avx512fp16 targets accumulate in
+# f16, and so do f32 shapes, which FAST sends through the bf16 AMX tiles on
+# AMX parts. The reference is a float64 naive matmul over the same
+# dtype-rounded inputs, with a relative tolerance scaled for the
+# lower-precision storage (and, under FAST, the lower-precision compute).
 #
 # Run from the repo root: mojo -I . tests/test_dtypes.mojo
-from matmul import Matrix, matmul_dispatch
-from matmul.amx import amx_f16_shape_ok, amx_usable
+from matmul import Matrix, Precision, matmul_dispatch
+from matmul.amx import amx_bf16_usable, amx_f16_shape_ok, amx_usable
 from std.math import abs
 from std.utils.numerics import isnan
 
@@ -25,18 +28,34 @@ def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
             m[i, j] = Scalar[dtype]((i * m.cols + j * 7 + 3) % seed) * 0.1 - 0.5
 
 
+# f16 under Precision.ACCURATE accumulates in f32 on every route, so the
+# only error left is the single f16 rounding of C (2^-11 relative) plus the
+# f32 sum: max_rel lands near 0.0005 at any K.
+comptime F16_ACCURATE_TOL = 0.001
+
+
 def f16_amx_tol(k: Int) -> Float64:
-    """Tolerance for the f16 shapes the AMX gate takes. The tile kernel
+    """Tolerance for the f16 shapes the FAST AMX gate takes. The tile kernel
     accumulates in f32 (max_rel near 0.0005), but on a part without AMX-FP16
-    these shapes run the native AVX-512 FP16 kernels, whose f16 running sum
-    loses precision with K (0.013 at K=3071, 0.079 at K=8192 on an Emerald
-    Rapids box), so there the bound grows with K."""
+    these shapes run the native AVX-512 FP16 kernels under FAST, whose f16
+    running sum loses precision with K (0.013 at K=3071, 0.079 at K=8192 on
+    an Emerald Rapids box), so there the bound grows with K."""
     if amx_usable[DType.float16]():
         return 0.01
     return 0.02 + 1e-5 * Float64(k)
 
 
-def ragged_n[dtype: DType](tol: Float64) raises:
+def f16_tol[precision: Precision](fast_tol: Float64) -> Float64:
+    """`fast_tol` under FAST (f16 accumulation where native), the f32
+    accumulation bound under ACCURATE."""
+    comptime if precision == Precision.FAST:
+        return fast_tol
+    return F16_ACCURATE_TOL
+
+
+def ragged_n[
+    dtype: DType, precision: Precision = Precision.ACCURATE
+](tol: Float64) raises:
     """Shapes whose N leaves a ragged remainder on the no-pack routes
     (serial, thin-N, small box), and N = 1..4 (the row-dot route, with
     row and K tails). A negative `tol` means the f16 K-scaled
@@ -45,17 +64,19 @@ def ragged_n[dtype: DType](tol: Float64) raises:
     var ns = [30, 100, 200, 1, 17, 33, 135, 1, 1, 1, 2, 4, 3]
     var ks = [3000, 100, 200, 700, 700, 600, 200, 7, 4100, 33, 333, 5000, 129]
     for i in range(len(ms)):
-        var t = tol if tol >= 0 else f16_amx_tol(ks[i])
-        check[dtype](ms[i], ns[i], ks[i], t)
+        var t = tol if tol >= 0 else f16_tol[precision](f16_amx_tol(ks[i]))
+        check[dtype, precision](ms[i], ns[i], ks[i], t)
 
 
-def check[dtype: DType](m: Int, n: Int, k: Int, tol: Float64) raises:
+def check[
+    dtype: DType, precision: Precision = Precision.ACCURATE
+](m: Int, n: Int, k: Int, tol: Float64) raises:
     var a = Matrix[dtype](m, k)
     var b = Matrix[dtype](k, n)
     var c = Matrix[dtype](m, n)
     fill(a, 17)
     fill(b, 13)
-    matmul_dispatch(c, a, b)
+    matmul_dispatch[dtype, precision](c, a, b)
 
     # Naive f64 reference over the same (dtype-rounded) inputs.
     var max_rel = Float64(0)
@@ -70,7 +91,7 @@ def check[dtype: DType](m: Int, n: Int, k: Int, tol: Float64) raises:
             if isnan(e) or e > max_rel:
                 max_rel = e
     var ok = max_rel < tol
-    print("  dtype", dtype, "M=", m, "N=", n, "K=", k,
+    print("  dtype", dtype, precision, "M=", m, "N=", n, "K=", k,
           "| max_rel=", max_rel, "|", "OK" if ok else "FAIL")
     if not ok:
         raise Error("mismatch")
@@ -272,38 +293,56 @@ def main() raises:
     check[DType.bfloat16](64, 1024, 16, 0.02)     # AMX, K=16, whole A blocks
     check[DType.bfloat16](95, 1024, 16, 0.02)     # AMX, K=16, 31-row tail block
 
-    # float16 storage: computes in f32 on x86 targets without avx512fp16
-    # (native f16 arithmetic on avx512fp16). Cover every dispatch route:
-    # tiny serial, decode GEMV, small batch, thin-N, small box, narrow-N,
-    # square-ish (incl. 2D grid), wide-N, and tall-K, with M/N/K remainders
-    # and multi-k-panel accumulation. The f32-computed path lands near
-    # max_rel 0.0008. Native f16 accumulation rounds the running sum at
-    # every K-step and reads up to 0.006 on these shapes, so the tolerance
-    # is 0.01.
-    check[DType.float16](33, 47, 51, 0.01)      # tiny serial (odd dims)
-    check[DType.float16](1, 2048, 512, 0.01)    # decode GEMV, n % nw chunks
-    check[DType.float16](1, 999, 777, 0.01)     # decode GEMV, odd n and k
-    check[DType.float16](4, 2048, 512, 0.01)    # small batch (MR = M = 4)
-    check[DType.float16](128, 16, 512, 0.01)    # thin-N M-parallel no-pack
-    check[DType.float16](128, 50, 512, 0.01)    # thin-N with a masked N tail
-    ragged_n[DType.float16](-1.0)
-    check[DType.float16](128, 128, 128, 0.01)   # small box
-    check[DType.float16](256, 128, 512, 0.01)   # narrow-N / tall box
-    check[DType.float16](300, 300, 300, f16_amx_tol(300))   # square-ish, M/N tails
-    check[DType.float16](320, 320, 320, 0.01)   # square-ish, clean columns
-    check[DType.float16](64, 100, 300, 0.01)    # narrow-N (n % NR)
-    check[DType.float16](512, 480, 512, 0.01)   # square-ish
-    check[DType.float16](513, 479, 600, 0.01)   # square-ish, M+N tails
-    check[DType.float16](96, 2048, 768, 0.01)   # wide-N packed prefill
-    check[DType.float16](257, 2048, 1100, 0.01) # wide-N heavy, k-panels + M tail
-    check[DType.float16](257, 512, 2048, 0.01)  # tall-K heavy, M tail + k-panels
-    check[DType.float16](512, 512, 2048, 0.01)  # square-ish (N <= M), deep K
-    check[DType.float16](96, 512, 2048, 0.01)   # tall-K small M (A packed per worker)
-    check[DType.float16](97, 301, 2050, 0.01)   # tall-K small M, narrow TILE_N + tails
-    check[DType.float16](64, 1024, 512, 0.01)   # wide-N small box, per-worker A
-    check[DType.float16](200, 1024, 512, 0.01)  # wide-N small box, shared A
-    check[DType.float16](6, 2048, 512, 0.01)    # M = 6 wide-N small box
-    check[DType.float16](6, 301, 2050, 0.01)    # M = 6 tall-K, N and K tails
+    f16_routes[Precision.ACCURATE]()
+    f16_routes[Precision.FAST]()
+    fast_f32()
+    # Small threaded shapes (2 workers from 2^23 to below 2^25) with every tail.
+    check[DType.float16](256, 256, 496, f16_amx_tol(496))   # AMX, 2 workers, top of the range
+    check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2^25 exactly: first 4-worker product
+    check[DType.float16](300, 300, 300, f16_amx_tol(300))   # AMX, 2 workers, all tails
+    check[DType.float16](129, 130, 517, f16_amx_tol(517))   # AMX, 2 workers, odd tails
+    print("all passed")
+
+
+def f16_routes[P: Precision]() raises:
+    """Every f16 dispatch route under precision P."""
+
+    @always_inline
+    def T(fast_tol: Float64) -> Float64:
+        return f16_tol[P](fast_tol)
+
+    # float16 storage. Cover every dispatch route: tiny serial, decode GEMV,
+    # small batch, thin-N, small box, narrow-N, square-ish (incl. 2D grid),
+    # wide-N, and tall-K, with M/N/K remainders and multi-k-panel
+    # accumulation. Under ACCURATE every route accumulates in f32 and lands
+    # near max_rel 0.0005 (F16_ACCURATE_TOL). Under FAST, avx512fp16 targets
+    # accumulate in f16, which rounds the running sum at every K-step and
+    # reads up to 0.006 on these shapes, so the FAST tolerance (the T()
+    # argument) is 0.01, K-scaled on the deep shapes.
+    check[DType.float16, P](33, 47, 51, T(0.01))      # tiny serial (odd dims)
+    check[DType.float16, P](1, 2048, 512, T(0.01))    # decode GEMV, n % nw chunks
+    check[DType.float16, P](1, 999, 777, T(0.01))     # decode GEMV, odd n and k
+    check[DType.float16, P](4, 2048, 512, T(0.01))    # small batch (MR = M = 4)
+    check[DType.float16, P](128, 16, 512, T(0.01))    # thin-N M-parallel no-pack
+    check[DType.float16, P](128, 50, 512, T(0.01))    # thin-N with a masked N tail
+    ragged_n[DType.float16, P](-1.0)
+    check[DType.float16, P](128, 128, 128, T(0.01))   # small box
+    check[DType.float16, P](256, 128, 512, T(0.01))   # narrow-N / tall box
+    check[DType.float16, P](300, 300, 300, T(f16_amx_tol(300)))   # square-ish, M/N tails
+    check[DType.float16, P](320, 320, 320, T(0.01))   # square-ish, clean columns
+    check[DType.float16, P](64, 100, 300, T(0.01))    # narrow-N (n % NR)
+    check[DType.float16, P](512, 480, 512, T(0.01))   # square-ish
+    check[DType.float16, P](513, 479, 600, T(0.01))   # square-ish, M+N tails
+    check[DType.float16, P](96, 2048, 768, T(0.01))   # wide-N packed prefill
+    check[DType.float16, P](257, 2048, 1100, T(0.01)) # wide-N heavy, k-panels + M tail
+    check[DType.float16, P](257, 512, 2048, T(0.01))  # tall-K heavy, M tail + k-panels
+    check[DType.float16, P](512, 512, 2048, T(0.01))  # square-ish (N <= M), deep K
+    check[DType.float16, P](96, 512, 2048, T(0.01))   # tall-K small M (A packed per worker)
+    check[DType.float16, P](97, 301, 2050, T(0.01))   # tall-K small M, narrow TILE_N + tails
+    check[DType.float16, P](64, 1024, 512, T(0.01))   # wide-N small box, per-worker A
+    check[DType.float16, P](200, 1024, 512, T(0.01))  # wide-N small box, shared A
+    check[DType.float16, P](6, 2048, 512, T(0.01))    # M = 6 wide-N small box
+    check[DType.float16, P](6, 301, 2050, T(0.01))    # M = 6 tall-K, N and K tails
     # AMX-FP16 tile-kernel shapes (tdpfp16ps, same kernel and edge
     # handling as bf16 above, behind the stricter f16 gate in
     # matmul/amx.mojo amx_f16_shape_ok: M >= 64, K >= 128, N >= 128,
@@ -315,31 +354,59 @@ def main() raises:
               (64, 11007, 2048), (64, 520, 3071), (64, 520, 8192), (2081, 300, 4129),
               (65, 1000, 333), (95, 2048, 129), (300, 300, 1100), (64, 2048, 2048),
               (256, 256, 512), (256, 256, 496), (300, 300, 300), (129, 130, 517)]:
+        comptime if P == Precision.ACCURATE:
+            break  # ACCURATE gives f16 bf16's (wider) AMX gate
         if not amx_f16_shape_ok(s[0], s[1], s[2]):
             raise Error("f16 AMX test shape is outside the gate")
     for s in [(63, 2048, 2048), (1024, 2048, 96), (64, 64, 4096), (64, 256, 256)]:
+        comptime if P == Precision.ACCURATE:
+            break
         if amx_f16_shape_ok(s[0], s[1], s[2]):
             raise Error("f16 outside-gate test shape is inside the gate")
-    check[DType.float16](64, 2064, 128, f16_amx_tol(128))   # AMX, 16-column N tail
-    check[DType.float16](64, 2063, 128, f16_amx_tol(128))   # AMX, 15-column partial tail
-    check[DType.float16](64, 271, 1024, f16_amx_tol(1024))   # AMX, 16 + 15 partial panels
-    check[DType.float16](96, 2048, 2048, f16_amx_tol(2048))  # AMX, prefill-like
-    check[DType.float16](64, 11007, 2048, f16_amx_tol(2048)) # AMX, short last group + tail
-    check[DType.float16](64, 520, 3071, f16_amx_tol(3071))   # AMX, deepest single K block, K tail
-    check[DType.float16](64, 520, 8192, f16_amx_tol(8192))   # AMX, 4 K blocks, 8-col tail
-    check[DType.float16](2081, 300, 4129, f16_amx_tol(4129)) # AMX, M blocks + 1-row tail block
-    check[DType.float16](65, 1000, 333, f16_amx_tol(333))   # AMX, 1-row A tail, odd K
-    check[DType.float16](95, 2048, 129, f16_amx_tol(129))   # AMX, 31-row A tail, K tail of 1
-    check[DType.float16](300, 300, 1100, f16_amx_tol(1100))  # AMX, N=300 deep-K branch, all tails
-    check[DType.float16](64, 2048, 2048, f16_amx_tol(2048))  # AMX, smallest M the gate takes
+    check[DType.float16, P](64, 2064, 128, T(f16_amx_tol(128)))   # AMX, 16-column N tail
+    check[DType.float16, P](64, 2063, 128, T(f16_amx_tol(128)))   # AMX, 15-column partial tail
+    check[DType.float16, P](64, 271, 1024, T(f16_amx_tol(1024)))   # AMX, 16 + 15 partial panels
+    check[DType.float16, P](96, 2048, 2048, T(f16_amx_tol(2048)))  # AMX, prefill-like
+    check[DType.float16, P](64, 11007, 2048, T(f16_amx_tol(2048))) # AMX, short last group + tail
+    check[DType.float16, P](64, 520, 3071, T(f16_amx_tol(3071)))   # AMX, deepest single K block, K tail
+    check[DType.float16, P](64, 520, 8192, T(f16_amx_tol(8192)))   # AMX, 4 K blocks, 8-col tail
+    check[DType.float16, P](2081, 300, 4129, T(f16_amx_tol(4129))) # AMX, M blocks + 1-row tail block
+    check[DType.float16, P](65, 1000, 333, T(f16_amx_tol(333)))   # AMX, 1-row A tail, odd K
+    check[DType.float16, P](95, 2048, 129, T(f16_amx_tol(129)))   # AMX, 31-row A tail, K tail of 1
+    check[DType.float16, P](300, 300, 1100, T(f16_amx_tol(1100)))  # AMX, N=300 deep-K branch, all tails
+    check[DType.float16, P](64, 2048, 2048, T(f16_amx_tol(2048)))  # AMX, smallest M the gate takes
     # Just outside the f16 gate: these keep the AVX-512 FP16 routes.
-    check[DType.float16](63, 2048, 2048, 0.01)  # M below 64
-    check[DType.float16](1024, 2048, 96, 0.01)  # K below 128
-    check[DType.float16](64, 64, 4096, 0.07)    # N below 128 (native f16 sum, deep K)
-    check[DType.float16](64, 256, 256, 0.01)    # product below 2^23
-    # Small threaded shapes (2 workers from 2^23 to below 2^25) with every tail.
-    check[DType.float16](256, 256, 496, f16_amx_tol(496))   # AMX, 2 workers, top of the range
-    check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2^25 exactly: first 4-worker product
-    check[DType.float16](300, 300, 300, f16_amx_tol(300))   # AMX, 2 workers, all tails
-    check[DType.float16](129, 130, 517, f16_amx_tol(517))   # AMX, 2 workers, odd tails
-    print("all passed")
+    check[DType.float16, P](63, 2048, 2048, T(0.01))  # M below 64
+    check[DType.float16, P](1024, 2048, 96, T(0.01))  # K below 128
+    check[DType.float16, P](64, 64, 4096, T(0.07))    # N below 128 (native f16 sum, deep K)
+    check[DType.float16, P](64, 256, 256, T(0.01))    # product below 2^23
+    # Deep K off the tile unit: where f16 accumulation drifts most (FAST
+    # 0.079 at K=8192), ACCURATE must hold the f32-accumulation bound.
+    check[DType.float16, P](6, 701, 8192, T(0.02 + 1e-5 * 8192))
+    check[DType.float16, P](33, 40, 8192, T(0.02 + 1e-5 * 8192))
+    check[DType.float16, P](4, 2048, 4096, T(0.02 + 1e-5 * 4096))  # small batch, 16 K-panels
+    comptime if P == Precision.ACCURATE:
+        # bf16 too accumulates in f32 across the packed K-panels (staged C):
+        # only C's single bf16 rounding (2^-9) is left.
+        check[DType.bfloat16](6, 701, 8192, 0.005)
+        check[DType.bfloat16](4, 2048, 4096, 0.005)
+        check[DType.bfloat16](5, 300, 3001, 0.005)
+
+
+def fast_f32() raises:
+    """F32 under Precision.FAST. On an AMX part the tile kernel's gate takes
+    these shapes, rounds A and B to bf16 and accumulates in f32 (torch's
+    "medium"): about 2^-9 relative per product, max_rel ~0.003 on this
+    data, so the bound is bf16's 0.02. A copies into a padded block, so the
+    M and K tails need no special edges; B's N tail packs masked. Off AMX
+    FAST f32 is ACCURATE f32 and these pass at f32 accuracy."""
+    print("f32 FAST on the bf16 tile path:", amx_bf16_usable())
+    for s in [(64, 64, 64), (33, 33, 33), (100, 77, 45), (513, 515, 517),
+              (1024, 1024, 1024), (300, 31, 1000), (64, 2063, 64),
+              (2081, 40, 4129), (64, 11007, 2048), (13, 2050, 1100),
+              (1000, 1000, 100), (700, 777, 9), (96, 2048, 2048)]:
+        check[DType.float32, Precision.FAST](s[0], s[1], s[2], 0.02)
+    # Shapes FAST leaves on the f32 routes (no AMX gate): f32 accuracy.
+    check[DType.float32, Precision.FAST](4, 2048, 512, 1e-4)
+    check[DType.float32, Precision.FAST](1, 999, 777, 1e-4)
+    check[DType.float32, Precision.FAST](20, 20, 20, 1e-4)
