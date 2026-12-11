@@ -835,7 +835,7 @@ def matmul_dispatch[
                 1024 if m <= 16 else (512 if dtype == DType.float64 else 640)
             )
         )
-        and (k >= 2 * n or n % (128 if dtype == DType.float64 else 256) != 0)
+        and (k >= 2 * n or dtype == DType.float32 or n % 128 != 0)
         and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= _split_b_max()
         and ceildiv(k, 64) >= num_physical_cores()
     ):
@@ -849,14 +849,24 @@ def matmul_dispatch[
         # 6x700x1000 2.2x, 9x600x1500 2.0x, 5x1000x1500 1.95x,
         # 24x500x2000 1.7x. From 17 rows a wide N lost (f32 32x1000x1500
         # 0.84x, 32x768x2000 0.79x, 32x760x2000 0.78x), so N stops at 640
-        # there, and at 1024 for 9-16 rows (16x2000x700 0.80-1.08x). An N in whole 256-column steps splits evenly into the packed
-        # kernel's j-tiles, and the column split lost it (16x1024x1024
-        # 0.60x); with a deep K the K split still wins (32x512x2000 1.44x).
+        # there, and at 1024 for 9-16 rows (16x2000x700 0.80-1.08x).
+        # f32 B rows a whole 2 KB apart put a column chunk of B in a few
+        # cache sets, and the column split lost (16x1024x1024 0.60x); the K
+        # split reads whole rows and wins there at any K (12x1024x1024 1.9x,
+        # 16x1024x700 1.4x, 24x512x1024 1.5x). Other N in 256-column steps
+        # keep the column split (12x768x1024 1.6x over the packed route).
+        # For those f32 N the K split takes over from K = 5/3 N (12x768x1535
+        # ran 0.77x on the column split, 1.5x on the K split; from 1.25 N it
+        # cost 12x768x1024 0.88x). Other N keep the 2N cut (16x700x1200 lost
+        # 0.84x on the K split, 6x700x1000 0.80x).
         # f64 j-tiles are half as wide, so there whole 128-column steps stay
         # packed (f64 20x640x1000 0.74x, 32x640x800 0.82x), and f64 with 17-32
         # rows stops at N = 512 (24x600x1000 0.83-1.13x, 24x500x900 1.19x).
         comptime if dtype == DType.float32 or dtype == DType.float64:
-            if k >= 2 * n:
+            if k >= 2 * n or (
+                dtype == DType.float32
+                and (n % 512 == 0 or (n % 256 == 0 and 3 * k >= 5 * n))
+            ):
                 ksplit_gemm[dtype, 6, 4](c, a, b)
                 return
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
