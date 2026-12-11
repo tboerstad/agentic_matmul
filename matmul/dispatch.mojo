@@ -207,6 +207,24 @@ def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 
 @always_inline
+def _grid_row_blocked[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """True when `pack_b_only_2d[dtype, 6, 4 * NELTS, _]` will run row
+    blocked: each worker's packed columns (at most its share of the columns
+    plus one shared boundary column) fit in 1 MB and there are more than 8
+    row blocks. Mirrors the gate inside `pack_b_only_2d`, using the column
+    share as an upper bound on the columns a worker touches. f32 only: f64
+    read level within this host's noise, and the widened dtypes were not
+    measured on this route."""
+    comptime if dtype != DType.float32:
+        return False
+    comptime NR = 4 * simd_width_of[compute_dtype[dtype]()]()
+    var cols = ceildiv(ceildiv(n, NR), num_physical_cores()) + 1
+    return (
+        ceildiv(m, 6) > 8
+        and cols * k * NR * size_of[Scalar[compute_dtype[dtype]()]]() <= (1 << 20)
+    )
+
+
 def _small_batch[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -448,7 +466,13 @@ def _square_ish[
         var num_i_panels = ceildiv(m, 6)
         var col_makespan = ceildiv(num_cols, num_workers) * num_i_panels
         var grid_makespan = ceildiv(num_cols * num_i_panels, num_workers)
-        if k <= 2048 and grid_makespan * 8 <= col_makespan * 7:
+        # The grid also wins on even column splits whenever it runs row
+        # blocked (see `pack_b_only_2d`): f32 4000x3000x127 1.15x,
+        # 3000x3000x200 1.12x, 2048x2048x128 1.09x over the packed path.
+        if k <= 2048 and (
+            grid_makespan * 8 <= col_makespan * 7
+            or _grid_row_blocked[dtype](m, n, k)
+        ):
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
         else:
             _prefill_kc[dtype, 4 * NELTS, False, False](c, a, b, min(k, 2048))
@@ -544,6 +568,11 @@ def _wide_n[
             # stores C once (k <= 2048 is one K-panel), and balances the column x
             # row-block tile grid across cores. The k*n cut keeps every wide
             # headline shape on the packed prefill path.
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+        elif k <= 2048 and m > 192 and _grid_row_blocked[dtype](m, n, k):
+            # A bigger B still takes the grid when it runs row blocked
+            # (shallow K): f32 2000x6000x127 1.18x, 768x4096x200 1.24x,
+            # 4096x4096x128 1.14x over the packed path.
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
         elif m <= 192:
             _prefill[dtype, 256, 8 * NELTS](c, a, b)
