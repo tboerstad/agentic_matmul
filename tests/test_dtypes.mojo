@@ -165,6 +165,7 @@ def main() raises:
     check[DType.float64](77, 9, 500, 1e-9)     # f64 8+4 lane, masked
     check[DType.float64](13, 11, 2000, 1e-9)   # f64 8+4 lane, few rows
     check[DType.float64](7, 1000, 513, 1e-9)    # f64 5-8 rows, B 4 MB: column split
+    check[DType.float64](31, 300, 31, 1e-9)     # f64 tiny band, lower cutoff
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails

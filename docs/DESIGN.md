@@ -1895,3 +1895,13 @@ f64 is half the elements f32 gets. f64 now keeps the 4 MB bound there.
 Dispatch A/B with an A/A copy, 6 alternated rounds: 8x1000x500 1.86x,
 5x1000x500 1.83x, 8x640x512 1.80x, 6x700x700 1.70x; 7x512x1000 (just
 under 4 MB) and 6x1000x1000 (past it) level.
+
+## f64 tiny band: cutoffs one power of two lower
+
+f64 does twice the work per element at half the vector lanes, so a job of
+a given M*N*K runs about twice as long serially and threads pay off
+earlier. The sub-2^19 warm-pool band now starts at 2^17 (2-3 rows) and
+3 * 2^16 (more rows) for f64. Dispatch A/B, 6 alternated rounds: f64
+31x300x31 1.49x (torch ~85, ours 56 -> 84), 2x512x200 1.85x, 3x300x200
+1.76x, 40x80x100 1.67x, 8x128x200 1.65x; 32x64x64 and 100x40x40 (below the
+new cutoffs) level. f32 compiles as before.
