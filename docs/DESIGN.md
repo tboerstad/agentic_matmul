@@ -1887,3 +1887,11 @@ second half or more empty. Dispatch A/B, 6 alternated rounds: f64
 2000x12x2000 1.75x, 1000x11x1000 1.74x, 777x10x640 1.63x, 3000x9x500 1.51x,
 4096x12x300 1.47x, 20x12x5000 1.23x; N = 8 and 13 and squares level. f32
 compiles to the same code as before.
+
+## f64 5-8 rows: column split up to a 4 MB B
+
+The 3-8 row column split took B up to 2 MB at 5-8 rows, in bytes, which in
+f64 is half the elements f32 gets. f64 now keeps the 4 MB bound there.
+Dispatch A/B with an A/A copy, 6 alternated rounds: 8x1000x500 1.86x,
+5x1000x500 1.83x, 8x640x512 1.80x, 6x700x700 1.70x; 7x512x1000 (just
+under 4 MB) and 6x1000x1000 (past it) level.
