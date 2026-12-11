@@ -1982,7 +1982,7 @@ The f64 small wide box (9-128 rows, N up to 384, B up to 1.25 MB) takes
 the column split. Up to 32 rows it also wins past N = 384, up to a 2 MB B
 (where the few-rows split route takes over). Dispatch A/B vs 156, 10
 rounds with an A/A copy: 9x1000x200 1.54x, 9x3000x80 1.46x, 16x1500x100
-1.35x, 16x640x400 1.31x, 24x2048x64 1.24x, 20x640x409 1.23x, 24x800x200
+1.35x, 16x640x400 1.31x, 20x640x409 1.23x, 24x800x200
 1.19-1.22x, 24x600x300 1.21x, 20x900x280 1.16x, 32x640x200 1.11x. N in
 whole 512-column steps puts B's rows 4 KB apart: walking down a column
 chunk of B then keeps hitting the same cache sets, and the column split
