@@ -2210,7 +2210,8 @@ all of B from L3 once per row block. Once B passes the L2 they slow down as it
 grows: f32 432x79xK ran 212 GFLOPS at K=4000 and 109 at K=10000 (torch 428 on
 432x79x7239, the largest loss in the SOL survey). Split by K, each core keeps
 its quarter of B in its L2. f32 takes the no-pack `ksplit_gemm[6, 4]` from 257
-rows with B between the L2 and the summed L2s. f64 takes the packed K split
+rows with B between the L2 and three quarters of the summed L2s (near the full
+sum it lost, 300x192x10900 0.76x). f64 takes the packed K split
 from 128 rows, N >= 64, K >= 5000 (at K=4000 it lost, 700x144x4000 0.83x;
 N=50 lost too, 300x50x7000 0.81x).
 

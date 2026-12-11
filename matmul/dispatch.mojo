@@ -835,7 +835,7 @@ def matmul_dispatch[
         # the M-parallel thin routes stream all of B from L3 once per row
         # block, and slow down as B grows (f32 432x79xK: 212 GFLOPS at
         # K=4000, 109 at 10000). Split by K each core keeps its slice of B
-        # in L2. f32 (no-pack split, B 2-8 MB): 432x79x7000 2.9x,
+        # in L2. f32 (no-pack split, B 2-6 MB): 432x79x7000 2.9x,
         # 700x144x7000 2.6x, 1400x192x7000 2.1x, 300x144x4000 1.3x, while
         # 432x192x4000 read 0.98x. f64 (packed split, K >= 5000, from 128
         # rows): 432x79x6000 2.1x, 700x144x6000 2.0x, 1400x100x7000 1.8x,
@@ -845,9 +845,12 @@ def matmul_dispatch[
         comptime if dtype == DType.float32:
             var l2 = l2_cache_size()
             l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+            # Up to three quarters of the summed L2s: near the full sum the
+            # slices crowd out the partials (300x192x10900, B 8.4 MB:
+            # 0.76x in review), where 6.1 MB still won 1.6x.
             if (
                 m > 256 and 48 <= n <= 192
-                and l2 < thin_b <= l2 * num_physical_cores()
+                and l2 < thin_b <= _split_b_max()
                 and ceildiv(k, 64) >= num_physical_cores()
             ):
                 ksplit_gemm[dtype, 6, 4](c, a, b)
