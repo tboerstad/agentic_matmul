@@ -1160,6 +1160,14 @@ against PR 121: sq300 1.34x, sq320 1.28x, sq256 1.05x, and every other shape
 0.97-1.07x. sq300 had been the largest bf16 loss to MKL (0.86x). f16 keeps
 the old rule, because this host has no AMX-FP16 to re-measure it.
 
+Review on a Granite Rapids host (AMX-FP16) moved two things. 128x128x256,
+exactly 2^22, lost there with four workers (0.83x of serial), while EMR had
+it at 1.71x. Those shapes ran serially before this pass, so the bf16 cut now
+includes 2^22. And f16 follows bf16: on that host, every core beat the
+two-worker band (sq256-sq320 1.29-1.33x, 64x512x512 1.70x, 96x384x384
+1.44x), so the band is gone for f16 too. f16 keeps its serial cut at 2^23,
+which sits below its AMX gate.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
