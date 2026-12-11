@@ -250,6 +250,7 @@ def nopack_ncols_gemm[
 @no_inline
 def _zy_block[
     dtype: DType, R: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    NZ: Int = 1,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -262,33 +263,39 @@ def _zy_block[
     where a 16-lane one takes both halves of the fused pair, so a 24-wide
     row costs 1.5 FMA slots per K-step instead of the 2 that two 16-lane
     vectors (one a quarter empty) cost. Columns 16..N-1 go through a lane
-    mask when N < 24."""
+    mask when N < 24. With NZ full-width vectors per row (NZ = 2 for
+    2W < N <= 2.5W) the half-width one covers columns NZ*W onward."""
     comptime Z = simd_width_of[dtype]()
     comptime Y = Z // 2
+    comptime ZW = NZ * Z
     var n = c.cols
     var k = a.cols
     var lane = SIMD[DType.int32, Y]()
     comptime for e in range(Y):
         lane[e] = Int32(e)
-    var mask = lane.lt(SIMD[DType.int32, Y](Int32(n - Z)))
-    var z = InlineArray[SIMD[dtype, Z], R](fill=0)
+    var mask = lane.lt(SIMD[DType.int32, Y](Int32(n - ZW)))
+    var z = InlineArray[SIMD[dtype, Z], R * NZ](fill=0)
     var y = InlineArray[SIMD[dtype, Y], R](fill=0)
     for p in range(k):
         var bp = b.addr(p, 0)
-        var bz = bp.load[width=Z]()
-        var by = masked_load[Y](bp + Z, mask, SIMD[dtype, Y](0))
+        var bz = InlineArray[SIMD[dtype, Z], NZ](fill=0)
+        comptime for v in range(NZ):
+            bz[v] = bp.load[width=Z](v * Z)
+        var by = masked_load[Y](bp + ZW, mask, SIMD[dtype, Y](0))
         var ap = a.addr(i, p)
         comptime for r in range(R):
             var av = ap[r * a.stride]
-            z[r] = SIMD[dtype, Z](av).fma(bz, z[r])
+            comptime for v in range(NZ):
+                z[r * NZ + v] = SIMD[dtype, Z](av).fma(bz[v], z[r * NZ + v])
             y[r] = SIMD[dtype, Y](av).fma(by, y[r])
     comptime for r in range(R):
         var cp = c.addr(i + r, 0)
-        cp.store(offset=0, val=z[r])
-        masked_store[Y](y[r], cp + Z, mask)
+        comptime for v in range(NZ):
+            cp.store(offset=v * Z, val=z[r * NZ + v])
+        masked_store[Y](y[r], cp + ZW, mask)
 
 
-def nopack_zy_gemm[dtype: DType, R: Int](
+def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1](
     mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]
 ):
     """M-parallel no-pack GEMM for f32 (dtype must be f32; generic only so
@@ -309,10 +316,10 @@ def nopack_zy_gemm[dtype: DType, R: Int](
         for i in range(i0, i1, R):
             var r = min(R, i1 - i)
             if r == R:
-                _zy_block[dtype, R](c_view, a_view, b_view, i)
+                _zy_block[dtype, R, NZ=NZ](c_view, a_view, b_view, i)
             else:
                 comptime for t in range(1, R):
                     if r == t:
-                        _zy_block[dtype, t](c_view, a_view, b_view, i)
+                        _zy_block[dtype, t, NZ=NZ](c_view, a_view, b_view, i)
 
     fork_join(worker, num_workers)
