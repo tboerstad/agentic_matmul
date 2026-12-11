@@ -390,21 +390,20 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     With the first `fork_join`, two workers beat four from 2^23 to 2^25
     (64x512x512: 28 vs 33 us).
 
-    Since the spin pool and sticky items (PRs 120-121), measured in separate
-    alternating processes, four workers beat two and serial everywhere in
-    that band. bf16 on a 4-core Emerald Rapids: sq300 1.35x and sq256 1.43x
-    over two, 64x512x512 1.84x, 96x384x384 1.59x; sq160 1.37x over serial,
-    while serial still wins below 2^22 (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
-    0.92x). On a Granite Rapids, bf16 sq256/sq300 1.59x and 64x512x512
-    1.75x, but 128x128x256 (exactly 2^22) lost (0.83x of serial), so the
-    bf16 cut includes 2^22. f16 on Granite Rapids (AMX-FP16), every core
-    against the old two-worker band: sq256-sq320 1.29-1.33x, 64x512x512
-    1.70x, 96x384x384 1.44x; f16 keeps its serial cut at 2^23, below its
-    AMX gate."""
-    var cut = (1 << 22) if dtype == DType.bfloat16 else (1 << 23) - 1
-    if m * n * k <= cut:
-        return 1
-    return num_physical_cores()
+    Since the spin pool and sticky items (PRs 120-121), bf16 measured in
+    separate alternating processes on a 4-core Emerald Rapids: four workers
+    beat two and serial from just above 2^22 up (sq300 1.35x and sq256 1.43x
+    over two, 64x512x512 1.84x, 96x384x384 1.59x; sq160 1.37x over serial),
+    while serial still wins below (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
+    0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
+    at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
+
+    f16 keeps the earlier rule: its AMX path needs AMX-FP16, and no host
+    with it has re-measured the band since the spin pool."""
+    comptime if dtype == DType.bfloat16:
+        if m * n * k <= (1 << 22):
+            return 1
+        return num_physical_cores()
     if m * n * k < (1 << 23):
         return 1
     if m * n * k < (1 << 25) and m >= 64:
