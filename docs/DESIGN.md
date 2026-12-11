@@ -1814,3 +1814,15 @@ A pointer increments). Dispatch A/B, 6 alternated rounds: f32 3000x64x500
 measuring: the 10x2 tile (spilled, 2048x100x200 0.71x), the masked tail
 (0.62-0.72x on 10x2), a runtime K >= 32 gate (cost f64 40% through codegen
 alone), f64 (1.02-1.04x) and f16 (read 0.82-0.85x on small shapes).
+
+## f32 thin N of 17-24 columns: a 16 + 8 lane tile
+
+On two-FMA-unit server cores a 16-lane FMA takes the fused port pair while
+an 8-lane FMA takes one port, so a 24-wide row costs 1.5 FMA slots per
+K-step on one 16-lane plus one 8-lane accumulator, where the 10x2 tile's
+two 16-lane vectors (one a quarter empty) cost 2. `nopack_zy_gemm` runs
+12-row blocks of that tile (masked 8-lane load and store below 24 columns)
+for f32 thin N of 17-24 (a Fable consult idea). Dispatch A/B, 6 alternated
+rounds with 10 rows: f32 1.15-1.30x (3000x24x640 321 -> 404, torch 375;
+129x24x640 1.30x, 20x24x3000 1.28x, 1000x18x50 1.29x); 12 rows then read
+1.02-1.06x over 10.

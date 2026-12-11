@@ -19,7 +19,7 @@ from matmul.microkernel import (
 from matmul.tile import Tile
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
-from std.sys.intrinsics import masked_load
+from std.sys.intrinsics import masked_load, masked_store
 
 
 @no_inline
@@ -245,3 +245,71 @@ def nopack_ncols_gemm[
             )
 
     fork_join(worker, nw)
+
+
+@no_inline
+def _zy_block[
+    dtype: DType, R: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+):
+    """Rows [i, i+R) of an f32 C with 16 < N <= 24: one 16-lane and one
+    8-lane accumulator per row. An 8-lane FMA takes one of the two FMA ports
+    where a 16-lane one takes both halves of the fused pair, so a 24-wide
+    row costs 1.5 FMA slots per K-step instead of the 2 that two 16-lane
+    vectors (one a quarter empty) cost. Columns 16..N-1 go through a lane
+    mask when N < 24."""
+    var n = c.cols
+    var k = a.cols
+    var lane = SIMD[DType.int32, 8]()
+    comptime for e in range(8):
+        lane[e] = Int32(e)
+    var mask = lane.lt(SIMD[DType.int32, 8](Int32(n - 16)))
+    var z = InlineArray[SIMD[dtype, 16], R](fill=0)
+    var y = InlineArray[SIMD[dtype, 8], R](fill=0)
+    for p in range(k):
+        var bp = b.addr(p, 0)
+        var bz = bp.load[width=16]()
+        var by = masked_load[8](bp + 16, mask, SIMD[dtype, 8](0))
+        var ap = a.addr(i, p)
+        comptime for r in range(R):
+            var av = ap[r * a.stride]
+            z[r] = SIMD[dtype, 16](av).fma(bz, z[r])
+            y[r] = SIMD[dtype, 8](av).fma(by, y[r])
+    comptime for r in range(R):
+        var cp = c.addr(i + r, 0)
+        cp.store(offset=0, val=z[r])
+        masked_store[8](y[r], cp + 16, mask)
+
+
+def nopack_zy_gemm[dtype: DType, R: Int](
+    mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]
+):
+    """M-parallel no-pack GEMM for f32 (dtype must be f32; generic only so
+    dispatch can call it from its dtype-generic body) with 16 < N <= 24 on the mixed
+    16 + 8 lane tile of `_zy_block` (dispatch's thin-N route). Row bands as
+    in `nopack_gemm`; the band's last short block runs on a tile of its own
+    height."""
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var num_workers = num_physical_cores()
+    var rows_per = ceildiv(m, num_workers)
+
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
+        var i0 = worker_id * rows_per
+        var i1 = min(m, i0 + rows_per)
+        for i in range(i0, i1, R):
+            var r = min(R, i1 - i)
+            if r == R:
+                _zy_block[dtype, R](c_view, a_view, b_view, i)
+            else:
+                comptime for t in range(1, R):
+                    if r == t:
+                        _zy_block[dtype, t](c_view, a_view, b_view, i)
+
+    fork_join(worker, num_workers)
