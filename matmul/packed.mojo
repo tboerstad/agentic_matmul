@@ -414,3 +414,73 @@ def pack_b_only_2d[
 
     fork_join(worker, num_workers)
     scratch.release()
+
+
+def pack_b_all_msplit[
+    dtype: DType, MR: Int, NR: Int, KU: Int
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """Pack all of B once (the workers share the packing by column panels),
+    then split M: each worker walks its row blocks, every column panel per
+    row block, so C is written row block by row block in long runs.
+
+    For a shallow K with many rows and wide N: the column-major 2D grid
+    (`pack_b_only_2d`) steps down C a whole row block per tile, and with K
+    this short writing C costs as much as the FMAs. Here the packed B
+    (K x N) must stay cache-resident for every worker, so callers gate it
+    to a B within the L2."""
+    comptime CDT = compute_dtype[dtype]()
+    comptime NELTS = simd_width_of[CDT]()
+    comptime NR_VECS = NR // NELTS
+
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var num_cols = ceildiv(n, NR)
+    var num_i_panels = ceildiv(m, MR)
+    var num_workers = num_physical_cores()
+
+    var scratch = Scratch(num_cols * k * NR * size_of[Scalar[CDT]]())
+    var bp_all = scratch.ptr.bitcast[Scalar[CDT]]()
+
+    def packer(worker_id: Int) {read b_view, mut bp_all, read n, read k, read num_cols, read num_workers}:
+        var c0 = num_cols * worker_id // num_workers
+        var c1 = num_cols * (worker_id + 1) // num_workers
+        for col in range(c0, c1):
+            var jr = col * NR
+            _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                b_view, bp_all + col * k * NR, 0, jr, k, min(NR, n - jr)
+            )
+
+    fork_join(packer, num_workers)
+
+    def worker(worker_id: Int) {read c_view, read a_view, mut bp_all, read m, read n, read k, read num_cols, read num_i_panels, read num_workers}:
+        var p0 = num_i_panels * worker_id // num_workers
+        var p1 = num_i_panels * (worker_id + 1) // num_workers
+        for ip in range(p0, p1):
+            var i0 = ip * MR
+            var rows = min(MR, m - i0)
+            for col in range(num_cols):
+                var jr = col * NR
+                var cols = min(NR, n - jr)
+                var bp_panel = bp_all + col * k * NR
+                if rows == MR and cols == NR:
+                    full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
+                        bp_panel, k, True,
+                    )
+                elif rows == MR:
+                    partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                        c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
+                        bp_panel, k, cols, True,
+                    )
+                else:
+                    masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
+                        c_view.sub(i0, jr), a_view.sub(i0, 0), bp_panel, k,
+                        rows, cols, True,
+                    )
+
+    fork_join(worker, num_workers)
+    scratch.release()

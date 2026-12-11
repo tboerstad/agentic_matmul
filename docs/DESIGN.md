@@ -2096,3 +2096,45 @@ built binaries, with an A/A copy), f32: 2500x3000x127 1.13x, 4000x3000x127
 8000x1000x128 1.06x, 2048x2048x128 1.05x, 4096x4096x64 1.04x; level on
 2048^3, 1000x1024x1024 and 600x640x1600. f64 on routes already on the grid:
 2500x3000x127 1.24x, the rest level.
+
+## bf16 AMX: masked pack of a ragged panel, M split with few row blocks
+
+Two fixes for bf16 shapes whose N is not a multiple of 16 or whose M has
+fewer 32-row blocks than workers:
+
+- The VNNI pack copied the partial trailing 16-column panel one element
+  at a time, once per row pair. With N = 31 and K = 3000 that cost more
+  than the tile FMAs (80x31x3000 ran at 40% of N = 32). It now takes two
+  masked loads and one interleaved store, like the full panels.
+- With fewer 32-row blocks than workers the kernel always split N, and a
+  narrow N then had fewer j-tiles than that: 80x32x3000 ran on one
+  worker. It now splits M when M has more 32-row blocks than N has
+  32-column j-tiles.
+
+Dispatch A/B vs main, 8-14 rounds with an A/A copy: 80x31x3000 2.69x
+(237 -> 638 GFLOPS, torch ~470), 96x31x3000 2.45x, 100x31x2000 1.97x,
+80x32x3000 1.84-2.0x, 300x31x4096 1.62x, 80x64x3000 1.64x, 90x40x3000
+1.39x, 96x16x4096 1.28x, 40x31x8000 1.26x, 500x700x500 1.07x, 700x700x700
+1.05x; 4096x33x64, 4096x48x64, 2048x33x128, 1000x1000x31 level.
+
+## f32 many rows, wide N, shallow K: pack all of B, split M
+
+With K at most 128 and B of 256-512 KB (the shallow-K no-pack branch takes
+B up to 256 KB), writing C costs about as much as the FMAs, and the
+column-major 2D grid steps down C a whole row block per tile.
+`pack_b_all_msplit` packs all of B once (the workers share the packing by
+column panels), then splits M: each worker walks its row blocks across
+every column panel, writing C in long row runs while the packed B stays
+in its L2. Gated to f32 with M and N at least 1000. Dispatch A/B vs 163,
+10 rounds with an A/A copy: 3000x3000x40 1.22-1.31x, 4000x4000x32
+1.28x, 8000x1000x128 1.15x, 3000x1000x100 1.10x, 1000x4000x32 1.08x.
+Lost or level, left out: a B past 512 KB (2500x3000x127 0.95x,
+500x4000x64 0.85x), N under 1000 (1000x600x128 0.90x). Fable suggested
+the loop interchange; its C-prefetch variant on the 2D grid measured
+level and was dropped.
+
+Review found 1000x1024x128 (B at the 512 KB cap, 1M C elements) at
+0.92-0.95x. With B past 384 KB the route now needs 1.5M C elements
+(3 << 19), which keeps 1000x3000x40 (1.10-1.22x) and moves 1000x1024x128
+back to its old route; 1000x1600x80 and 1600x1000x120, just past the new
+floor, read level.
