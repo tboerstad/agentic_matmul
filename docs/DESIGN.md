@@ -1804,3 +1804,13 @@ consult on the thin-N losses). Dispatch A/B, 6 alternated rounds: f32
 4096x13x100 1.28x, 4096x13x300 1.12x, 300x31x31 1.54x, 64x13x64 1.30x;
 f16 300x31x31 5.1x, 33x47x51 1.5x. The packed kernels keep the scalar
 `store_masked`: switching them read 0.96-0.97x on f32 500^3 and 700^3.
+
+## No-pack full tiles: 4 K-steps per iteration in f32
+
+`_nopack_block`'s full-tile loop now runs 4 K-steps per iteration for f32
+tiles of up to 6 rows (Fable consult: the loop was one K-step with per-row
+A pointer increments). Dispatch A/B, 6 alternated rounds: f32 3000x64x500
+1.11x, 100x255x512 1.06x, 24x255x512 1.06x, others level. Left out after
+measuring: the 10x2 tile (spilled, 2048x100x200 0.71x), the masked tail
+(0.62-0.72x on 10x2), a runtime K >= 32 gate (cost f64 40% through codegen
+alone), f64 (1.02-1.04x) and f16 (read 0.82-0.85x on small shapes).

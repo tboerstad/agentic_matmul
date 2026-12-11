@@ -45,7 +45,22 @@ def _nopack_block[
     var j = 0
     while j + NR <= n:
         var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
-        for p in range(k):
+        # Unrolled 4 K-steps for tiles of up to 6 rows (f32 3000x64x500
+        # 1.10x, 100x255x512 1.07x). Taller tiles keep one step: the 10x2
+        # tile spilled once unrolled (2048x100x200 0.71x). A runtime gate on
+        # K here (skip the unroll below K = 32) cost f64 40% through codegen
+        # alone (3000x64x500 0.63x), so every K takes the same loop.
+        # f32 only: f64 read 1.02-1.04x and f16 0.82-0.85x on small shapes
+        # (128^3, 33x47x51).
+        comptime KU = 4 if (R <= 6 and dtype == DType.float32) else 1
+        var k4 = k - k % KU
+        for p0 in range(0, k4, KU):
+            comptime for u in range(KU):
+                tile.rank1_update(
+                    load_a_col[R, cdtype](a.addr(i, p0 + u), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p0 + u, j)),
+                )
+        for p in range(k4, k):
             tile.rank1_update(
                 load_a_col[R, cdtype](a.addr(i, p), a.stride),
                 load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
