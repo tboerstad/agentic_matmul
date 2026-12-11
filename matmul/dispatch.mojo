@@ -685,8 +685,10 @@ def matmul_dispatch[
                 # grid splits the rows too: f32 1024x129x4096 159 -> 371
                 # GFLOPS, 256x192x4096 2.0x, 2048x150x2048 2.6x; f64
                 # 1000x100x1000 2.7x, 2048x96x2048 2.9x. Shorter K or fewer
-                # rows stay (f64 8192x100x256 0.68x, 200x70x5000 0.65x).
-                if k >= 512 and m >= 256:
+                # rows stay (f64 8192x100x256 0.68x, 200x70x5000 0.65x), and
+                # so does K past 4096, where the grid's single K panel spills
+                # (256x160x20000 0.72-0.77x, f64 300x129x8192 0.87x).
+                if 512 <= k <= 4096 and m >= 256:
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
                 else:
                     packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS](c, a, b)
