@@ -777,6 +777,18 @@ def matmul_dispatch[
         # f64 measured level, so it keeps its routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
     elif (
+        dtype == DType.bfloat16
+        and not _IS_16_REG
+        and k < 16
+        and m >= 16
+    ):
+        # bf16 with K under 16 that the AMX gate turned away (see
+        # `amx_shape_ok`): the M-parallel no-pack kernel, widening on load.
+        # 640x255x8 70 -> 255 GFLOPS, 640x255x4 4.6x, 300x3000x4 1.7x over
+        # the routes below. From 16 rows: with 16-63 rows the routes below
+        # ran 0.53x of AMX (63x8000x12), this kernel level with it.
+        nopack_gemm[dtype, 6, 4](c, a, b)
+    elif (
         dtype == DType.float32
         and not _IS_16_REG
         and 9 <= m < n < 256

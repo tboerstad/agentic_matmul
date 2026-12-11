@@ -206,6 +206,21 @@ def amx_shape_ok(m: Int, n: Int, k: Int) -> Bool:
     var mnk = m * n * k
     if m >= 32 and k >= 16 and mnk >= (1 << 15):
         return True
+    # A K step is 32 deep and a shorter K pads to it, so below K = 8 the
+    # tile unit runs mostly on zeros: the M-parallel no-pack kernel ran
+    # 1.3-11x faster (2048x777x2 16 -> 170 GFLOPS, 4096x512x4 1.3x). At
+    # K = 8-15 AMX still won on a big C and lost on a small one
+    # (640x255x8 0.39x, 2048x777x8 level, 1000x1000x12 1.45x ahead), so
+    # there it needs M * N >= 2^19, or 2^18 from K = 12 (48x8000x12 kept
+    # AMX 1.1-1.5x ahead, 63x4096x15 lost it 0.55x).
+    if k < 8 or (k < 16 and m * n < (1 << (18 if k >= 12 else 19))):
+        return False
+    # 8 rows with N up to 640 and B within the column-split kernel's 2 MB
+    # bound: AMX packs all of B for 8 rows, and the column split ran
+    # 2-4x faster (8x640x512 90 -> 359, 8x127x3000 2.0x, 8x255x2048 2.0x).
+    # Wider N kept AMX ahead (8x1024x1024 0.62x, 8x4096x256 0.94x).
+    if m <= 8 and n <= 640 and k * n * 2 <= (1 << 21):
+        return False
     return mnk >= (1 << 19) and m >= _AMX_MIN_M
 
 

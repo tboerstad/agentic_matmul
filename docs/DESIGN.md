@@ -1835,3 +1835,19 @@ split wins instead: from N = 128, 9-15 rows take `nopack_ncols_gemm` in the
 band (warm pool only). Dispatch A/B, 6 alternated rounds: f32 1.22-1.72x
 (13x255x127 88 -> 146 GFLOPS, torch 122), f64 1.08-2.05x. Narrower N held
 level or lost (f64 12x100x300 0.90x, 15x64x400 0.97x) and stays serial.
+
+## bf16: AMX off for shallow K and 8-row narrow N
+
+An AMX K step is 32 deep and a shorter K pads to it, and the kernel packs
+all of B whatever M is. Two bf16 bands lost badly to it (bf16 grid vs
+torch: 2048x777x2 0.24x, 8x127x3000 0.47x, 8x640x512 0.71x):
+- K < 8, K 8-11 with M * N < 2^19, or K 12-15 with M * N < 2^18: `amx_shape_ok`
+  now refuses, and with
+  M >= 16 dispatch runs the M-parallel no-pack kernel (6 x 4 vectors,
+  widening on load). 2048x777x2 20 -> 158 GFLOPS, 300x3000x4 3.6x,
+  640x255x8 2.35x, 4096x512x4 1.27x.
+- 8 rows with N <= 640 and B within 2 MB: the column-split kernel.
+  8x127x3000 2.8x, 8x640x512 2.8x, 8x255x2048 3.2x. Wider N kept AMX
+  (8x1024x1024 0.62x, 8x4096x256 0.94x in the kernel sweep).
+Dispatch A/B, 6-8 alternated rounds. Shapes left on AMX (2048x777x8,
+1000x1000x12, 8x1024x1024) read level against an A/A copy.
