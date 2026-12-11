@@ -376,13 +376,14 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     vs 24 us).
 
     bf16 also splits M when N is narrow. Split by N, each worker gets a few
-    16-column j-tiles, so every A tile it loads feeds only those few tile
+    16-column panels, so every A tile it loads feeds only those few tile
     multiplies and the kernel waits on A loads; split by M, each worker runs
-    every j-tile on its rows and reuses each A tile across all of them.
-    Measured in separate alternating processes on a 4-core Emerald Rapids
-    against the N split: under 4 j-tiles per worker (N < 256 on 4 cores)
+    every panel on its rows and reuses each A tile across all of them.
+    Counting 16-column panels per worker, measured in separate alternating
+    processes on a 4-core Emerald Rapids against the N split: under 4 per
+    worker (N < 256 on 4 cores)
     it wins at any K (4096x64x512 3.5x, 2048x32x1024 3.9x, 2048x128x512
-    2.0x, 2048x64x11008 1.9x, 1024x128x8192 1.04x); under 8 j-tiles per
+    2.0x, 2048x64x11008 1.9x, 1024x128x8192 1.04x); under 8 per
     worker (N < 512) it wins while the packed B fits half the L2
     (4096x256x256 1.6x, 2048x384x512 1.6x, 4096x480x512 1.2x), and loses
     past it (1024x448x2048, 1.8 MB of B: 0.89x) and on squares, where the
@@ -394,14 +395,13 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     and with 128 rows each and a short K that cost more than the A reuse
     returned (512x128x256 0.83x in review; M = 768 and 1024 at N = 128 won
     1.16x and 1.17-1.28x).
-    f16 keeps the old rule
-    until an AMX-FP16 host measures it."""
+    f16 keeps the old rule until an AMX-FP16 host measures it."""
     if ceildiv(m, 32) < workers:
         return False
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     comptime if dtype == DType.bfloat16:
-        var j_tiles = ceildiv(n, 16)
+        var panels = ceildiv(n, 16)
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
             pass
@@ -410,9 +410,9 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
         # K) to amortize packing all of B: 512x128x256 lost (0.83x).
         elif ceildiv(n, 32) >= workers and m < 768 and k < 2048:
             pass
-        elif j_tiles < 4 * workers:
+        elif panels < 4 * workers:
             return True
-        elif j_tiles < 8 * workers and m >= 2 * n and k * n * 2 <= l2_eff // 2:
+        elif panels < 8 * workers and m >= 2 * n and k * n * 2 <= l2_eff // 2:
             return True
     if (n * 2) % 64 == 0:
         return False
@@ -758,8 +758,12 @@ def amx_bf16_gemm_geo[
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
-        var jt0 = 0 if split_m else worker_id * per
-        var jt1 = min(jt0 + per, num_j_tiles)
+        # Balanced column ranges: no worker more than one j-tile ahead
+        # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
+        var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
+        var jt1 = num_j_tiles if split_m else (
+            (worker_id + 1) * num_j_tiles
+        ) // num_workers
         # Balanced row-block ranges: no worker more than one block ahead.
         var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
         var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
