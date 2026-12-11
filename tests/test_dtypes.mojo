@@ -189,6 +189,9 @@ def main() raises:
     check[DType.float32](1501, 1400, 127, 1e-3) # square-ish, row-blocked grid route
     check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
+    check[DType.float32](373, 83, 5131, 1e-3)   # K split, 257-512 rows, odd tails
+    check[DType.float64](301, 101, 4999, 1e-9)  # f64 K split, 257-512 rows
+    check[DType.float32](7, 385, 5017, 1e-3)    # K split, few rows, B past 6 MB
     check[DType.float32](431, 401, 397, 1e-3)   # f32 near-square, no-pack M split, all tails
     check[DType.float32](448, 448, 448, 1e-3)   # f32 near-square at the top of the B cut
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
