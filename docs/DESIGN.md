@@ -2120,5 +2120,5 @@ split (`nopack_gemm[6, 4]`), which re-reads B per row block and never packs
 it, is faster. Gate vs main (alternated built binaries, A/A copy): sq300
 1.08x, sq320 1.08x, sq352 1.12x, sq384 1.07-1.09x, sq416 1.17-1.20x, sq448
 1.13-1.17x, 500x400x400 1.12x. sq384 was the largest f32 loss vs torch
-(0.83x). sq490 and sq500 (B ~1 MB) lost on it. M is capped at 5/4 N, because
+(0.83x). sq490 and sq500 (B ~1 MB) lost on it, and so did N 450 and up near the 800 KB cut (460x450x450 0.87x in review), so N is capped at 448. M is capped at 5/4 N, because
 768x384x384 and 1000x400x400 read level.

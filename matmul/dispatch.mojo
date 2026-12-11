@@ -1042,6 +1042,7 @@ def matmul_dispatch[
         dtype == DType.float32
         and not _IS_16_REG
         and 288 < n <= m
+        and n <= 448
         and 4 * m <= 5 * n
         and k * n * size_of[Scalar[dtype]]() <= (200 << 12)
     ):
@@ -1049,8 +1050,9 @@ def matmul_dispatch[
         # The M split re-reads B from L2 once per row block, and at this size
         # that beats packing it: sq384 ran at 0.83x of torch on the packed
         # grid, and this route is 1.07-1.20x faster from sq300 to sq448.
-        # sq490 and sq500 lost 6-20% on it. sq480 read 1.04-1.07 but swung
-        # with host noise, so the cut sits below it. Taller boxes
+        # sq490 and sq500 lost 6-20% on it, and from N 450 the top of the
+        # B budget lost too (460x450x450 0.87x, sq450 0.92-0.97x), so N stops
+        # at 448 (sq448 and 560x448x448 still win 1.14x and 1.31x). Taller boxes
         # (768x384x384, 1000x400x400) read level and keep the packed routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
