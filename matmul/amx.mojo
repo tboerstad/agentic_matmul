@@ -381,21 +381,29 @@ def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     return k * n * 2 <= budget
 
 
-def _amx_workers(m: Int, n: Int, k: Int) -> Int:
+def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape on: all cores, or the calling thread
-    alone for a small product. One core's tile unit runs about 1 TFLOPS in
-    this kernel, so a 128-cube GEMM is ~7 us of work while waking the
-    workers costs 10-20 us: serial ran it 2x faster (525 vs 262 GFLOPS). The
-    two tie at a 256-cube (m*n*k = 2^24) and the cores win from there, so
-    the cut sits one octave below the tie. (Measured with the old
-    `parallelize` launch.)
+    alone for a small product.
 
-    Since the launch moved to `fork_join`, two workers beat four by 10-25%
-    from 2^22 to 2^25 (64x512x512: 28 vs 33 us; 128x512x512: 39 vs 45 us):
-    below 2^25 the shape is too small to feed four tile units, so those
-    shapes run on two. Thin-M bf16 (M < 64) keeps all cores: its work is
-    all in N, and two workers lost there (8x4096x512 bf16 0.67x, 16x2048x512
-    0.79x of four, alternating processes)."""
+    History: with the old `parallelize` launch, waking the workers cost
+    10-20 us, so serial won below 2^23 (a 128-cube ran 525 vs 262 GFLOPS).
+    With the first `fork_join`, two workers beat four from 2^23 to 2^25
+    (64x512x512: 28 vs 33 us).
+
+    Since the spin pool and sticky items (PRs 120-121), bf16 measured in
+    separate alternating processes on a 4-core Emerald Rapids: four workers
+    beat two and serial from just above 2^22 up (sq300 1.35x and sq256 1.43x
+    over two, 64x512x512 1.84x, 96x384x384 1.59x; sq160 1.37x over serial),
+    while serial still wins below (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
+    0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
+    at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
+
+    f16 keeps the earlier rule: its AMX path needs AMX-FP16, and no host
+    with it has re-measured the band since the spin pool."""
+    comptime if dtype == DType.bfloat16:
+        if m * n * k <= (1 << 22):
+            return 1
+        return num_physical_cores()
     if m * n * k < (1 << 23):
         return 1
     if m * n * k < (1 << 25) and m >= 64:
@@ -671,7 +679,7 @@ def amx_bf16_gemm_geo[
     var num_j_tiles = ceildiv(n, 32)
     var num_workers = workers_req
     if num_workers <= 0:
-        num_workers = _amx_workers(m, n, k)
+        num_workers = _amx_workers[dtype](m, n, k)
     var split_m = num_workers > 1 and _amx_split_m(m, n, k, num_workers)
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B

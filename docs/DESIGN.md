@@ -1146,6 +1146,27 @@ Two things measured on the way that did not ship:
   the large shapes and +7% on cold f32 decode, but -4% on hot bf16 decode
   over 12 rounds, so it is left out for now.
 
+### Seventh pass: bf16 AMX on every core from 2^22
+
+The two-worker band (2^23 to 2^25) and the serial cut at 2^23 dated from
+before the spin pool, when waking four workers cost more than the tile work
+of a small shape. With the pool and sticky items, four workers beat two and
+serial on every bf16 shape tried from 2^22 up (separate alternating
+processes, 4-core Emerald Rapids): over two workers, sq300 1.35x, sq256
+1.43x, 64x512x512 1.84x, and 96x384x384 1.59x; over serial, sq160 1.37x,
+128x128x256 1.71x, and 32x512x256 2.96x. Serial still wins below 2^22: a
+144-cube measured 0.92x with four workers, sq128 0.70x. In the full bench
+against PR 121: sq300 1.34x, sq320 1.28x, sq256 1.05x, and every other shape
+0.97-1.07x. sq300 had been the largest bf16 loss to MKL (0.86x). f16 keeps
+the old rule, because this host has no AMX-FP16 to re-measure it.
+
+In review, 128x128x256 (exactly 2^22) read 0.83x with four workers over 20
+rounds on the same host type, against 1.71x here. Those shapes ran serially
+before this pass, so the bf16 cut now includes 2^22. A first f16 result from
+review turned out to come from a host without AMX-FP16 (so it measured the
+AVX-512 FP16 path), and f16 keeps its old rule until an AMX-FP16 host
+re-measures it.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
