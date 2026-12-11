@@ -522,6 +522,22 @@ def _tall_k[
         else:
             _prefill_kc_16[dtype, 3 * NELTS, 2048, WIDEN, WIDEN](c, a, b)
     else:
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            # Below M=192 the packed kernel splits only N, in 8*NELTS-wide
+            # j-tiles. When those tiles do not share out evenly over the
+            # cores (N=640 in f32 is 5 tiles on 4 cores), the last round
+            # leaves cores idle. The 2D grid splits columns x row blocks
+            # instead: f32 33x640x2048 229 -> 362 GFLOPS, 64x384x2048 1.8x,
+            # 170x1100x3001 1.4x. Its single K panel per column is k*4*NELTS
+            # elements, so it stays at K <= 3072, past which it lost (f32
+            # 20x777x8192 0.57x). With tiles that share out within 90% the
+            # packed kernel held level or won (N=1024, 1536, 2200, 3000).
+            if m < 192 and k <= 3072:
+                var tiles = ceildiv(n, 8 * NELTS)
+                var cores = num_physical_cores()
+                if 10 * tiles < 9 * cores * ceildiv(tiles, cores):
+                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                    return
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS](c, a, b)
         elif m < 192:

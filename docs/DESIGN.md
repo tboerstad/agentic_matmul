@@ -1720,3 +1720,17 @@ Those shapes (9 <= M < N < 256) now take `nopack_gemm[6, 4]` too: 24x255x512
 3.1x, 64x150x512 2.1x, 64x192x192 2.0x, 128x255x512 1.9x (8 alternated
 rounds). f64 measured mixed (64x192x192 1.43x, 200x255x127 0.90x) and keeps
 its routes.
+
+## Tall K with few rows: 2D grid when N tiles split unevenly
+
+Below M = 192 the tall-K route runs the packed kernel split over N only, in
+8*NELTS-wide j-tiles. When the tile count does not share out evenly over
+the cores (f32 N = 640 is 5 tiles on 4 cores, N = 384 is 3), the last
+round leaves cores idle. f32/f64 on 32-register targets now take
+`pack_b_only_2d[6, 4*NELTS]` there, which splits columns x row blocks, when
+the tiles would fill less than 90% of the cores' rounds and K <= 3072.
+Dispatch A/B, 8 alternated rounds: f32 33x640x2048 1.60x (torch 0.53x ->
+0.86x), 64x384x2048 1.57x, 150x256x1024 2.5x, 191x640x2048 1.7x,
+129x777x2048 1.27x; f64 1.1-1.65x. Level: N with even tiles (1024, 2200),
+K past 3072 (48x777x4096; the 2D grid's single K panel lost 0.57x at
+K = 8192), and M = 192.
