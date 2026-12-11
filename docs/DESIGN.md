@@ -1708,3 +1708,13 @@ rounds: 640x255x8 4.0x (53 -> 210 GFLOPS, torch 157), 300x300x16 3.4x,
 2048x255x16 2.9x, 640x640x32 1.27x, 1024x1024x32 1.15x. Left out after
 measuring: K = 4 (4096x512x4 0.88x), B past 256 KB (4096x4096x128 0.37x,
 each 6-row block re-reads B), and f64 (level).
+
+## f32 small boxes with N a little above M
+
+`_box_fits_l2` takes M-dominant boxes (M >= N) to the M-parallel no-pack
+kernel. With N in 129-255 above M and an L2-resident B (<= 512 KB), f32 fell
+to the column-parallel kernels, which have 2-4 j-tiles for 4 cores there.
+Those shapes (9 <= M < N < 256) now take `nopack_gemm[6, 4]` too: 24x255x512
+3.1x, 64x150x512 2.1x, 64x192x192 2.0x, 128x255x512 1.9x (8 alternated
+rounds). f64 measured mixed (64x192x192 1.43x, 200x255x127 0.90x) and keeps
+its routes.

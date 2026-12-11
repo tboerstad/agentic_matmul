@@ -677,6 +677,21 @@ def matmul_dispatch[
         # 6-row block re-reads (4096x4096x128 0.37x, 2048x2048x64 0.95x);
         # f64 measured level, so it keeps its routes.
         nopack_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 9 <= m < n < 256
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 19)
+    ):
+        # A small box with N a little past the thin-N cut but above M (so
+        # `_box_fits_l2`'s m >= n leaves it out): the column-parallel kernels
+        # have 2-4 j-tiles for 4 cores here, and the M-parallel no-pack
+        # kernel over an L2-resident B spreads the rows instead. f32
+        # 24x255x512 3.1x, 13x150x512 1.9x, 64x150x512 2.1x, 64x192x192 2x.
+        # From N = 512 on the column-parallel kernels have enough j-tiles
+        # and won; f64 measured mixed (64x192x192 1.43x, 200x255x127 0.90x)
+        # and keeps its routes.
+        nopack_gemm[dtype, 6, 4](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
     elif n <= 192:
