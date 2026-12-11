@@ -925,7 +925,7 @@ def matmul_dispatch[
         and 9 <= m < n
         and (
             (m <= 128 and n <= 384 and k * n * 8 <= 1310720)
-            or (m <= 32 and k * n * 8 <= (1 << 21))
+            or (m <= 32 and k * n * 8 <= (1 << 21) and n % 512 != 0)
         )
     ):
         # The f64 counterpart, on the column-split no-pack kernel (8 rows x
@@ -936,7 +936,10 @@ def matmul_dispatch[
         # Up to 32 rows the column split also won past N = 384, to a 2 MB B
         # (where the few-rows split route takes over): 24x800x200 1.2x,
         # 9x1000x200 1.5x, 16x1500x100 1.25x, 16x640x400 1.35x, 24x2048x64
-        # 1.3x; 32x1024x200 and 64x800x200 level.
+        # 1.3x; 32x1024x200 and 64x800x200 level. N in whole 512-column
+        # steps puts B's rows 4 KB apart, and the column split's walk down
+        # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
+        # 0.68x), so those stay packed.
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
