@@ -784,52 +784,47 @@ def _amx_pad_k_tail[
                 dst[r * 32 + p] = src[p]
 
 
-def _amx_convert_a[
+@always_inline
+def _amx_convert_block[
     dtype: DType, tdt: DType, a_org: ImmutOrigin, d_org: MutOrigin
 ](
     a: Tile[dtype, a_org],
     dst: UnsafePointer[Scalar[tdt], d_org],
-    kp: Int,
-    mblocks: Int,
-    workers: Int,
+    i0: Int,
+    k0: Int,
+    kc: Int,
 ):
-    """Round A (f32) to the tile dtype into a copy with rows `kp` elements
-    apart (K rounded up to 32) and 32 * mblocks rows, zero-padded past K and
-    past the last row, so every A tile the sweep loads is whole. The rows
-    are split over `workers` threads; this is the only pass over A in the
-    f32 source dtype (B is rounded as it packs)."""
+    """Round the 32-row A block from row i0, K columns k0 .. k0+kc (kc a
+    whole number of 32-deep steps), from f32 to the tile dtype into `dst`,
+    rows kc elements apart. Rows past A's last and columns past K come out
+    zero, so every tile the sweep loads from the block is whole and the
+    block needs neither padded A tail."""
     var m = a.rows
     var k = a.cols
-    var rows = 32 * mblocks
     var lane = SIMD[DType.int32, 16]()
     comptime for e in range(16):
         lane[e] = Int32(e)
-
-    def convert_rows(wid: Int) {read a, read dst, read kp, read m, read k, read rows, read workers, read lane}:
-        var r0 = (wid * rows) // workers
-        var r1 = ((wid + 1) * rows) // workers
-        var full = k - k % 32
-        for r in range(r0, r1):
-            var d = dst + r * kp
-            if r >= m:
-                memset_zero(d, kp)
-                continue
-            var src = a.addr(r, 0)
-            for j in range(0, full, 32):
-                var lo = (src + j).load[width=16]()
-                var hi = (src + j + 16).load[width=16]()
-                (d + j).store(offset=0, val=lo.join(hi).cast[tdt]())
-            if full < kp:
-                var left = k - full
-                var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(left)))
-                var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(left - 16)))
-                var lo = masked_load[16](src + full, m_lo, SIMD[dtype, 16](0))
-                var hi = masked_load[16](
-                    src + full + 16, m_hi, SIMD[dtype, 16](0)
-                )
-                (d + full).store(offset=0, val=lo.join(hi).cast[tdt]())
-
-    fork_join(convert_rows, workers)
+    for r in range(32):
+        var d = dst + r * kc
+        if i0 + r >= m:
+            memset_zero(d, kc)
+            continue
+        var src = a.addr(i0 + r, k0)
+        var left = k - k0  # live columns from k0 on
+        var full = min(kc, left - left % 32) if left > 0 else 0
+        for j in range(0, full, 32):
+            var lo = (src + j).load[width=16]()
+            var hi = (src + j + 16).load[width=16]()
+            (d + j).store(offset=0, val=lo.join(hi).cast[tdt]())
+        if full < kc:
+            var rem = left - full  # 0 .. 31 live columns in this step
+            var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(rem)))
+            var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(rem - 16)))
+            var lo = masked_load[16](src + full, m_lo, SIMD[dtype, 16](0))
+            var hi = masked_load[16](src + full + 16, m_hi, SIMD[dtype, 16](0))
+            (d + full).store(offset=0, val=lo.join(hi).cast[tdt]())
+            if full + 32 < kc:
+                memset_zero(d + full + 32, kc - full - 32)
 
 
 def _amx_tile_dtype[dtype: DType]() -> DType:
@@ -905,8 +900,9 @@ def amx_bf16_gemm_geo[
     # cover the padded depth, and the one partial step (k % 32 columns) reads
     # A from a zero-padded copy.
     var kp = 32 * ceildiv(k, 32)
-    # f32 converts A to bf16 into a copy padded to whole 32-row blocks and
-    # 32-deep K steps, so it needs neither the padded A tail nor the K tail.
+    # f32 rounds each A block to bf16 as the sweep reaches it, into a
+    # per-worker block padded to 32 rows and whole 32-deep K steps, so it
+    # needs neither the padded A tail nor the K tail.
     comptime CONVERT_A = TDT != dtype
     var k_rem = 0 if CONVERT_A else k % 32
     var kc_len = min(32 * max(1, ceildiv(kc_req, 32)), kp)
@@ -930,11 +926,11 @@ def amx_bf16_gemm_geo[
     var bp_per_worker = group * tile_elems
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
-    var ac_elems = 32 * mblocks * kp if CONVERT_A else 0
+    var ac_per_worker = 32 * kc_len if CONVERT_A else 0
     var scratch = Scratch(
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
         + 2 * mt_elems
-        + 2 * ac_elems
+        + 2 * num_workers * ac_per_worker
     )
     var bp_buf = scratch.ptr.bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
@@ -946,10 +942,13 @@ def amx_bf16_gemm_geo[
     # every worker needs it before its first row block.
     var pad_in_worker = split_m
     comptime if CONVERT_A:
-        _amx_convert_a(a_view, ac_buf, kp, mblocks, num_workers)
-        _amx_sweep(
-            c_view, Tile(ac_buf.as_immutable(), 32 * mblocks, kp, kp),
-            b_view, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k,
+        # a_view is never read for tiles here (the blocks come from ac_buf);
+        # the bitcast view only gives the sweep its tile-dtype type.
+        _amx_sweep[CONVERT_A=True](
+            c_view,
+            Tile(ac_buf.as_immutable(), 0, kc_len, kc_len),
+            b_view, a_view, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf,
+            pad_in_worker, m, n, k,
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
             sc_per_worker,
@@ -962,7 +961,7 @@ def amx_bf16_gemm_geo[
         if m_rem > 0 and not pad_in_worker:
             _amx_pad_a_tail(a_view, mt_d, kp)
         _amx_sweep(
-            c_view, a_view, b_view, bp_d, kt_d, mt_d, sc_buf,
+            c_view, a_view, b_view, b_view, bp_d, bp_d, kt_d, mt_d, sc_buf,
             pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
             split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
             tile_elems, bp_per_worker, sc_per_worker,
@@ -977,10 +976,15 @@ def _amx_sweep[
     c_org: MutOrigin,
     a_org: ImmutOrigin,
     b_org: ImmutOrigin,
+    s_org: ImmutOrigin,
+    //,
+    CONVERT_A: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
     b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
     bp_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
     kt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
     mt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
@@ -1007,9 +1011,16 @@ def _amx_sweep[
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
-    rows are `a_view.stride` elements apart); B and C in the storage dtype."""
+    rows are `a_view.stride` elements apart); B and C in the storage dtype.
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
+    With CONVERT_A each worker rounds the A block it is about to sweep from
+    `a_src` (f32) into its own 32 x kc block at `ac_buf`, once per group and
+    K block, and loads the tiles from there. A shared converted copy made in
+    a pass before the sweep cost more than the tiles on the small shapes:
+    the second fork_join, and every worker then pulling the other workers'
+    rows of the copy across cores (256^3 38 us against bf16's 10 us)."""
+
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -1027,6 +1038,7 @@ def _amx_sweep[
         var bp = bp_buf + worker_id * bp_per_worker
         var kt = kt_buf + worker_id * 1024
         var sc = sc_buf + worker_id * sc_per_worker
+        var ablk = ac_buf + worker_id * 32 * kc_len
         var a_stride = a_view.stride * 2  # bytes per A row
         var half = tile_elems // 2  # bf16 elements per packed 16-column panel
 
@@ -1058,6 +1070,8 @@ def _amx_sweep[
                         var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
                         var two_tall = rows1 > 0
                         var padded_block = m_rem > 0 and ib == mblocks - 1
+                        comptime if CONVERT_A:
+                            _amx_convert_block(a_src, ablk, i0, k0, kc)
                         # Steps read straight from A; the K tail step (if
                         # this K block holds it) comes from the padded copy.
                         var src_steps = steps
@@ -1095,25 +1109,32 @@ def _amx_sweep[
 
                             # K sweep: 32 bf16 (16 pairs) per step; C tiles
                             # stay in registers for the whole K block.
-                            if padded_block:
+                            comptime if CONVERT_A:
                                 for s in range(steps):
                                     _amx_k_step(
-                                        mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                        ablk + s * 32, 16 * kc, 2 * kc,
                                         bpg + s * 512, half, two_tall, two_wide,
                                     )
                             else:
-                                for s in range(src_steps):
-                                    _amx_k_step(
-                                        a_view.addr(i0, k0 + s * 32),
-                                        16 * a_view.stride,
-                                        a_stride, bpg + s * 512, half,
-                                        two_tall, two_wide,
-                                    )
-                                if src_steps < steps:
-                                    _amx_k_step(
-                                        kt, 512, 64, bpg + src_steps * 512,
-                                        half, two_tall, two_wide,
-                                    )
+                                if padded_block:
+                                    for s in range(steps):
+                                        _amx_k_step(
+                                            mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                            bpg + s * 512, half, two_tall, two_wide,
+                                        )
+                                else:
+                                    for s in range(src_steps):
+                                        _amx_k_step(
+                                            a_view.addr(i0, k0 + s * 32),
+                                            16 * a_view.stride,
+                                            a_stride, bpg + s * 512, half,
+                                            two_tall, two_wide,
+                                        )
+                                    if src_steps < steps:
+                                        _amx_k_step(
+                                            kt, 512, 64, bpg + src_steps * 512,
+                                            half, two_tall, two_wide,
+                                        )
 
                             # Park the f32 tiles in the scratch; after the
                             # last K block narrow them to the bf16 C.
