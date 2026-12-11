@@ -1784,3 +1784,13 @@ warm (see "Threads just under the serial cutoff"). Dispatch A/B, 8
 alternated rounds: f32 1x700x700 2.2x, 1x300x2000 2.6x, 1x1000x1000 1.5x;
 f64 1x1000x500 5.8x, 1x1024x256 3.1x; bf16 1x300x2000 4.3x, 1x1100x1100
 2.4x, 1x4100x4096 1.28x. Aligned shapes (1x4096x4096, 1x11008x4096) level.
+
+## Tall K from 192 rows: 2D grid up to N = 1024
+
+From 192 rows the tall-K route ran the packed kernel (pack A, KC blocks).
+With K <= 3072, N < 1024 and A within 4 MB (the grid reads A from source
+once per column) the 2D grid won even with evenly split tiles. Dispatch
+A/B, 8 alternated rounds: f32 255x256x1500 1.37x (torch 0.82x -> ahead),
+192x384x1500 1.56x, 280x300x1200 1.53x, 500x777x1500 1.31x,
+700x800x1400 1.29x; f64 1.0-1.46x. Level at N ~1000-1024
+(256x1024x3072, 900x1000x1100, 1100x1023x1200) and K = 3073.

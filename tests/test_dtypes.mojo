@@ -136,6 +136,8 @@ def main() raises:
     check[DType.float32](33, 640, 2048, 1e-3)  # tall K, uneven N tiles: 2D grid
     check[DType.float32](191, 777, 3001, 1e-3) # tall K 2D grid, partial column
     check[DType.float64](64, 384, 1024, 1e-9)  # tall K 2D grid, f64
+    check[DType.float32](255, 256, 1500, 1e-3) # tall K 2D grid from 192 rows
+    check[DType.float64](281, 301, 1201, 1e-9) # tall K 2D grid, row and column tails
     check[DType.float32](2, 1024, 2048, 1e-3)  # 2 rows, big B: K split
     check[DType.float32](3, 1100, 1029, 1e-3)  # 3 rows K split, K tail
     check[DType.float64](4, 1024, 1100, 1e-9)  # 4 rows K split, f64
