@@ -935,7 +935,7 @@ def matmul_dispatch[
         and not _IS_16_REG
         and 5 <= m <= 32
         and k >= 2 * n
-        and n <= (4096 if m <= 8 else (1024 if m <= 16 else 640))
+        and n <= (4096 if m <= 8 else (1024 if m <= 16 else 320))
         and _split_b_max() < k * n * size_of[Scalar[dtype]]() <= (
             (24 << 20) if m <= 16 else (12 << 20)
         )
@@ -947,7 +947,9 @@ def matmul_dispatch[
         # f32 5x500x8000 2.0x, 7x385x5017 1.8x, 16x385x5000 1.5x, 32x256x8000
         # 1.5x, 6x900x8000 1.3x over the packed route. Past 12 MB with 17+
         # rows it lost (20x500x9000 0.67x, 30x400x10000 0.75x), and past
-        # 24 MB with fewer rows too (7x1024x8000 0.73x).
+        # 24 MB with fewer rows too (7x1024x8000 0.73x). With 17+ rows N
+        # stops at 320: 20x400x7000 0.70x and 20x400x6000 0.79x, where
+        # 24x300x7000 won 1.31x and 32x256x8000 1.64x.
         comptime if dtype == DType.float32:
             ksplit_gemm[dtype, 6, 4](c, a, b)
     elif m <= 5:
