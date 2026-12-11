@@ -56,7 +56,7 @@ def _nopack_block[
         _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS](c, a, b, i, j)
 
 
-@always_inline
+@no_inline
 def _nopack_block_tail[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
@@ -72,7 +72,9 @@ def _nopack_block_tail[
     run one C row at a time with a single accumulator chain (and scalar
     lanes for a ragged width), which made a thin ragged N crawl: f32
     3000x30x3000 ran 13 GFLOPS against MKL's 421. Same K order per element
-    as before, so the result is unchanged."""
+    as before, so the result is unchanged. Out of line so the full-tile
+    loop in `_nopack_block` compiles exactly as it did without it (inlined,
+    f64 sq128-sq300 lost 6-17%)."""
     var cols = c.cols - j
     var k = a.cols
     var lane = SIMD[DType.int32, NELTS]()
