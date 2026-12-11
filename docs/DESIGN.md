@@ -2021,3 +2021,16 @@ the column split with too deep a K. For f32 N in 256-column steps the K
 split now takes over from K = 5/3 N (12x768x1535 1.60x vs 158, 16x768x1535
 1.42x, 12x768x1400 1.42x). Other N keep the 2N cut: moving it to 5/3 N
 cost 16x700x1200 0.84x.
+## f32 M >= N with B under 512 KB: no-pack M split
+
+PR 138 sent f32 boxes with M < N < 256 and B up to 512 KB to the M-split
+no-pack kernel. With M at or above N (N up to 256) B still sits in every
+core's L2, and the packed routes those shapes took (`_small_box` /
+`_square_ish`) split two to four j-tiles over four cores and packed B.
+They now take `nopack_gemm[6,4]` too. Dispatch A/B vs 159, 10 rounds with
+an A/A copy: 1000x200x600 1.27x, 500x200x600 1.26x (torch ~510 GFLOPS,
+ours 424 -> 532), 200x200x600 1.23x, 800x160x800 1.17x, 1000x256x400
+1.12x, 256x256x512 1.10x, 600x256x512 1.09x, 300x256x500 1.08x. Level:
+128x200x600, 500x192x700, 2000x200x300, 4000x200x150, 130x140x3000. A
+600 KB B lost on this kernel (500x250x600, 600x300x700). Idea from a
+Fable consult (it pointed at the j-tile imbalance on 500x200x600).

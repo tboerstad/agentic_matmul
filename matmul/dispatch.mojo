@@ -932,6 +932,21 @@ def matmul_dispatch[
     elif (
         dtype == DType.float32
         and not _IS_16_REG
+        and m >= n
+        and n <= 256
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 19)
+    ):
+        # The same kernel with M at or above N: B (at most 512 KB) stays in
+        # every core's L2, so splitting M without packing beat the packed
+        # routes, which pack B and give the cores two to four j-tiles:
+        # 1000x200x600 1.4x, 500x200x600 1.3x (torch ~510 GFLOPS, ours 420
+        # -> 550), 200x200x600 1.25x, 800x160x800 1.15x, 1000x256x400 1.1x,
+        # 300x256x500 1.08x. Level: 128x200x600, 500x192x700, 2000x200x300.
+        # A larger B lost (600x300x700, 500x250x600 at 600 KB).
+        nopack_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
         and 9 <= m <= 64
         and m < n
         and k * n * size_of[Scalar[dtype]]() <= (1 << 21)
