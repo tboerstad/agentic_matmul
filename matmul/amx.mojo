@@ -359,7 +359,7 @@ def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
     return (_AMX_KC_TALL, max(1, budget // (_AMX_KC_TALL * 64)), 64)
 
 
-def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """Whether the workers split M instead of N. Splitting N puts the
     boundary between two workers' columns inside a C row, and when a C row is
     not a whole number of cache lines (N * 2 bytes not a multiple of 64) the
@@ -373,12 +373,40 @@ def _amx_split_m(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     misaligned, each worker gets at least one A block, and B is small (packed
     per worker in at most a quarter of the L2): 320x300x320 33 -> 25 us,
     sq300 45 -> 32 us. With aligned rows the N split stays ahead (sq320 19
-    vs 24 us)."""
-    if (n * 2) % 64 == 0 or ceildiv(m, 32) < workers:
+    vs 24 us).
+
+    bf16 also splits M when N is narrow. Split by N, each worker gets a few
+    16-column j-tiles, so every A tile it loads feeds only those few tile
+    multiplies and the kernel waits on A loads; split by M, each worker runs
+    every j-tile on its rows and reuses each A tile across all of them.
+    Measured in separate alternating processes on a 4-core Emerald Rapids
+    against the N split: under 4 j-tiles per worker (N < 256 on 4 cores)
+    it wins at any K (4096x64x512 3.5x, 2048x32x1024 3.9x, 2048x128x512
+    2.0x, 2048x64x11008 1.9x, 1024x128x8192 1.04x); under 8 j-tiles per
+    worker (N < 512) it wins while the packed B fits half the L2
+    (4096x256x256 1.6x, 2048x384x512 1.6x, 4096x480x512 1.2x), and loses
+    past it (1024x448x2048, 1.8 MB of B: 0.89x) and on squares, where the
+    rows per worker are few (sq384 0.84x), so that tier needs M >= 2N.
+    Both tiers need at least four 32-row blocks per worker: with fewer the
+    blocks split unevenly (sq192, six blocks on four workers, 0.90x).
+    f16 keeps the old rule
+    until an AMX-FP16 host measures it."""
+    if ceildiv(m, 32) < workers:
         return False
     var l2 = l2_cache_size()
-    var budget = l2 // 4 if l2 > 0 else 512 * 1024
-    return k * n * 2 <= budget
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    comptime if dtype == DType.bfloat16:
+        var j_tiles = ceildiv(n, 16)
+        # Enough 32-row blocks that their uneven share stays small.
+        if ceildiv(m, 32) < 4 * workers:
+            pass
+        elif j_tiles < 4 * workers:
+            return True
+        elif j_tiles < 8 * workers and m >= 2 * n and k * n * 2 <= l2_eff // 2:
+            return True
+    if (n * 2) % 64 == 0:
+        return False
+    return k * n * 2 <= l2_eff // 4
 
 
 def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
@@ -680,7 +708,7 @@ def amx_bf16_gemm_geo[
     var num_workers = workers_req
     if num_workers <= 0:
         num_workers = _amx_workers[dtype](m, n, k)
-    var split_m = num_workers > 1 and _amx_split_m(m, n, k, num_workers)
+    var split_m = num_workers > 1 and _amx_split_m[dtype](m, n, k, num_workers)
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads

@@ -1182,6 +1182,21 @@ bit-identical. Sweep numbers (f32 GFLOPS, before -> after): 3000x30x3000
 13 -> 276-291, 200-cube 113-134 -> 331-332, 100-cube 78-99 -> 192-277. The
 focus shapes read 1.00-1.15x over 16 alternating rounds, on a noisy host.
 
+### bf16 AMX: split M when N is narrow
+
+Same sweep: bf16 4096x64x512 ran 889-1180 GFLOPS against PyTorch's 3191.
+With N = 64 the N split hands each of four workers one 16-column j-tile, so
+every A tile a worker loads feeds a single tile multiply. Splitting M gives
+each worker every j-tile on a quarter of the rows, so it reuses each A
+tile across all of them. bf16 now splits M with at least four 32-row blocks
+per worker when there are fewer than four j-tiles per worker (any K), or
+fewer than eight when M >= 2N and the packed B fits half the L2. Measured
+in alternating processes: 4096x64x512 3.0-3.5x (now 3268-3778, ahead of
+PyTorch), 2048x32x1024 3.9x, 4096x256x256 2.1x, 2048x64x11008 1.9x,
+2048x384x512 1.5x, 1024x320x1024 1.2-1.3x. Squares stayed on the N split
+(sq384 0.84x and sq192 0.90x on M) and the focus set read level. f16 keeps
+the old rule until an AMX-FP16 host measures it.
+
 ## Dead end: the prefill-band C-traffic and pack-overlap ideas (SOL.md idea 4)
 
 Idea 4 proposed taking prefill (96x11008x2048, the m <= 192 wide-N rung:
