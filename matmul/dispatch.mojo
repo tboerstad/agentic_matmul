@@ -697,9 +697,13 @@ def matmul_dispatch[
         # 12.8 us serial against 44 us cold).
         var mnk = m * n * k
         if mnk < (1 << 19) and mnk >= (1 << 17) and pool_is_warm():
+            # 9-15 rows joined later, from N = 128: the column split ran
+            # 1.45-1.8x over serial there (f32 13x255x127 1.64x, f64
+            # 14x256x128 1.8x). Narrower N held level or lost (f64
+            # 12x100x300 0.90x).
             if (
-                2 <= m <= 8
-                and n >= 4 * NELTS
+                2 <= m <= 15
+                and n >= (4 * NELTS if m <= 8 else 128)
                 and mnk >= ((1 << 18) if m <= 3 else (3 << 17))
             ):
                 nopack_ncols_gemm[dtype, 8, 3](c, a, b)
