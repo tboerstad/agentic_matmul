@@ -14,7 +14,7 @@ from matmul.gemv import decode_gemv
 from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
-from matmul.nopack import nopack_gemm, serial_gemm
+from matmul.nopack import nopack_gemm, nopack_ncols_gemm, serial_gemm
 from matmul.packed import pack_b_only_2d, packed_gemm
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
@@ -640,6 +640,21 @@ def matmul_dispatch[
         serial_gemm[dtype, 6, 2](c, a, b)
     elif m == 1:
         decode_gemv(c, a, b)
+    elif (
+        not _IS_16_REG
+        and 3 <= m <= 8
+        and k * n * size_of[Scalar[dtype]]() <= (1 << (22 if m <= 4 else 21))
+    ):
+        # 3 to 8 rows with B up to 2 MB (4 MB at 3-4 rows): split C's columns across the cores
+        # in whole vectors and run the 8 x 3-vector no-pack tile over them.
+        # The packed kernel's 128-wide j-tiles left cores idle (f32
+        # 5x192x777 60 -> 232 GFLOPS, 7x127x640 45 -> 196, f16 5x192x777
+        # 8.5x, f64 1.4-2.4x). Larger B streams from L3 or DRAM and the
+        # packed kernels hold up (f32 8x2048x1024 0.78x, 4x2048x2048 0.93x,
+        # 8x1024x1024 0.83x, 6x512x2048 0.90x; 3x1000x1000 still 2.3x);
+        # with 2 rows the MR = 2 packed tile won (2x1000x256 0.84x,
+        # 2x129x1024 0.82x).
+        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)
     elif n <= 8 * NELTS and m >= 64:

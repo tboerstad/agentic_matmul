@@ -197,3 +197,36 @@ def nopack_gemm[
             )
 
     fork_join(worker, num_workers)
+
+
+def nopack_ncols_gemm[
+    dtype: DType, MR: Int, NR_VECS: Int
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
+    band of C's columns, in whole vectors, and runs the M-row register tile
+    over it reading A and B from source. With a few rows the packed kernel's
+    wide j-tiles leave cores idle (5x192x777 is 2 j-tiles of 128), and
+    packing B buys nothing since each B element is used M times either way."""
+    comptime CDT = compute_dtype[dtype]()
+    comptime NELTS = simd_width_of[CDT]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var vecs = ceildiv(n, NELTS)
+    var nw = max(1, min(num_physical_cores(), vecs))
+
+    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read vecs, read nw}:
+        var j0 = min(n, ((wid * vecs) // nw) * NELTS)
+        var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
+        if j1 <= j0:
+            return
+        var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
+        var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
+        for i in range(0, m, MR):
+            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                cw, a_view, bw, i, min(MR, m - i)
+            )
+
+    fork_join(worker, nw)

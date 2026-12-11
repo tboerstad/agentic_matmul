@@ -119,6 +119,11 @@ def main() raises:
     check[DType.bfloat16](128, 16, 512, 0.02)   # thin-N M-parallel no-pack
     check[DType.bfloat16](128, 50, 512, 0.02)   # thin-N with a masked N tail
     ragged_n[DType.bfloat16](0.02)
+    # 3-8 rows, column-parallel no-pack (N not a whole number of vectors).
+    check[DType.float32](5, 193, 777, 1e-4)
+    check[DType.float32](7, 127, 640, 1e-4)
+    check[DType.float32](3, 1000, 999, 1e-4)
+    check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails
     check[DType.bfloat16](320, 320, 320, 0.02)  # 2D grid, clean columns

@@ -95,6 +95,8 @@ def main() raises:
     check(513, 515, 517)  # near-square, K > N > M: square-ish route
     check(64, 64, 4096)   # K-split
     check(1000, 100, 1000)  # mid N on the 2D pack-B-only grid
+    check(5, 193, 777)      # few rows, column-parallel no-pack
+    check(8, 640, 513)      # few rows, column-parallel, K tail
     check(301, 150, 517)    # mid N 2D grid, M/N/K tails
     check(37, 50, 3001)   # K-split, M/N/K tails
     check(300, 1100, 1100)
