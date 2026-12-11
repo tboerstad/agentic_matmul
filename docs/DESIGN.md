@@ -1581,3 +1581,10 @@ worker. Dispatch A/B on a 4-core Emerald Rapids (6 alternated rounds): f32
 3-21x (4096x1x4096 15 -> 49 GFLOPS, torch 46), bf16 1.2x on the AMX-sized
 4096x1x4096 and 4.5-31x elsewhere. Large shapes sit at the A streaming
 bandwidth. Tried: 4 rows x 2 vectors, 8 x 1, 2 x 4; 8 x 2 was best or tied.
+
+The route also covers N = 2 to 4 (B copied into contiguous columns first,
+4 rows x 2 vectors at N = 2, 4 x 1 at N = 3 and 4, 128K multiply-adds per
+worker at N = 3-4), behind AMX for bf16 and f16. f16 now accumulates these
+dot products in f32 on every target, so results are more accurate than the
+native-f16 kernels' and not bit-identical to them. K under 32 stays on the
+serial kernel (one unrolled step is 32 f32 lanes; 9x1x17 lost 0.63x).
