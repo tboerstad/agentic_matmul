@@ -662,6 +662,21 @@ def matmul_dispatch[
         # per core at most (f32 33x16x1500 ran on one core, 32 GFLOPS); the
         # M-parallel no-pack kernel spreads the rows instead.
         _thin_n(c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 8 <= k <= 128
+        and m >= 64
+        and k * n <= 65536
+    ):
+        # f32 with a shallow K: B is a few KB and writing C dominates, so
+        # the M-parallel no-pack kernel (6 x 4 vectors) beats packing B
+        # for the column-parallel kernels: 640x255x8 57 -> 200 GFLOPS,
+        # 2048x255x16 2.3x, 500x1500x8 1.45x, 640x640x32 1.39x. K = 4
+        # lost (4096x512x4 0.88x), and so did a B past 256 KB, which each
+        # 6-row block re-reads (4096x4096x128 0.37x, 2048x2048x64 0.95x);
+        # f64 measured level, so it keeps its routes.
+        nopack_gemm[dtype, 6, 4](c, a, b)
     elif _box_fits_l2[dtype](m, n, k):
         _small_box(c, a, b)
     elif n <= 192:

@@ -1698,3 +1698,13 @@ rounds: f32 1.8-9x (33x16x1500 29 -> 178), f64 level to 5x, f16 2-13x.
 Shapes that read 0.81-0.95x (16x128x8192, 63x128x4096, 9x16x2000) take
 routes this change does not touch, and an A/A run of one binary against a
 copy of itself read 0.97-1.09x on them.
+
+## f32 shallow K on the M-parallel no-pack kernel
+
+With K of 8-128 and B up to 256 KB, writing C dominates and packing B for
+the column-parallel kernels does not pay: f32 shapes with M >= 64 there now
+take `nopack_gemm[6, 4]` (32-register targets). Dispatch A/B, 10 alternated
+rounds: 640x255x8 4.0x (53 -> 210 GFLOPS, torch 157), 300x300x16 3.4x,
+2048x255x16 2.9x, 640x640x32 1.27x, 1024x1024x32 1.15x. Left out after
+measuring: K = 4 (4096x512x4 0.88x), B past 256 KB (4096x4096x128 0.37x,
+each 6-row block re-reads B), and f64 (level).
