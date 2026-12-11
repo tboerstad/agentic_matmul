@@ -110,7 +110,7 @@ def _masked_tail_tile[
                 bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
             ).cast[cdtype]()
         tile.rank1_update(load_a_col[R, cdtype](a.addr(i, p), a.stride), bv)
-    tile.store_masked(c.sub(i, j), R, cols)
+    tile.store_masked_vec(c.sub(i, j), R, cols)
 
 
 @always_inline

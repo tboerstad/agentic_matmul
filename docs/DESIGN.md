@@ -1794,3 +1794,13 @@ A/B, 8 alternated rounds: f32 255x256x1500 1.37x (torch 0.82x -> ahead),
 192x384x1500 1.56x, 280x300x1200 1.53x, 500x777x1500 1.31x,
 700x800x1400 1.29x; f64 1.0-1.46x. Level at N ~1000-1024
 (256x1024x3072, 900x1000x1100, 1100x1023x1200) and K = 3073.
+
+## No-pack tail: one masked C store per ragged vector
+
+`_masked_tail_tile` wrote the ragged last vector of each C row with a scalar
+loop, which compiles to a variable-index extract per element. It now uses
+`RegisterTile.store_masked_vec`, one masked vector store (idea from a Fable
+consult on the thin-N losses). Dispatch A/B, 6 alternated rounds: f32
+4096x13x100 1.28x, 4096x13x300 1.12x, 300x31x31 1.54x, 64x13x64 1.30x;
+f16 300x31x31 5.1x, 33x47x51 1.5x. The packed kernels keep the scalar
+`store_masked`: switching them read 0.96-0.97x on f32 500^3 and 700^3.
