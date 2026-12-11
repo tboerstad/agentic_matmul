@@ -15,7 +15,7 @@ from matmul.gemv import decode_gemv
 from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
-from matmul.nopack import nopack_gemm, nopack_ncols_gemm, serial_gemm
+from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
 from matmul.packed import pack_b_only_2d, packed_gemm
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from std.math import ceildiv
@@ -243,6 +243,13 @@ def _thin_n[
             nopack_gemm[dtype, 6, 1](c, a, b)
         elif n % (4 * NELTS) == 0:
             nopack_gemm[dtype, 6, 4](c, a, b)
+        elif dtype == DType.float32 and NELTS == 16 and n <= 24:
+            # 17-24 columns on a 16 + 8 lane tile: an 8-lane FMA takes one
+            # FMA port where 10x2's quarter-empty second vector took both
+            # (Fable consult). f32 3000x24x640 321 -> 431 GFLOPS (torch
+            # 375), 129x24x640 1.3x, 3000x17x640 1.27x; 12 rows measured
+            # 2-6% ahead of 10.
+            nopack_zy_gemm[dtype, 12](c, a, b)
         else:
             # A ragged N runs its last n % NR columns on a masked tile of
             # just the vectors they need, so a wider NR costs nothing there.

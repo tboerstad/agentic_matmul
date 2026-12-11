@@ -143,6 +143,9 @@ def main() raises:
     check[DType.float64](4, 1024, 1100, 1e-9)  # 4 rows K split, f64
     check[DType.float32](3, 65536, 64, 1e-4)   # 3 rows, shallow K: no K split
     check[DType.float32](2, 3000, 192, 1e-4)   # 2 rows column split
+    check[DType.float32](131, 17, 99, 1e-4)    # 16+8 lane thin N, row tail
+    check[DType.float32](77, 24, 300, 1e-4)    # 16+8 lane thin N, full 24
+    check[DType.float32](13, 23, 500, 1e-4)    # 16+8 lane, few rows, masked
     check[DType.float32](2, 1000, 256, 1e-4)   # tiny, threaded column split
     check[DType.float32](3, 700, 199, 1e-4)    # tiny column split, N tail
     check[DType.float32](20, 150, 170, 1e-4)   # tiny, threaded M split
