@@ -198,11 +198,18 @@ def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     f64 64x64x1024 0.76x); with a slice over half the L2 the slice streams
     too (f64 100x100x10000 0.90x). Past 32K C elements the packed routes
     already run near peak (f32 256x256x4096 0.93x)."""
-    if m > 256 or n > 256 or m * n > 32768:
+    if m > 512 or n > 256 or m * n > 32768:
         return False
     var l2 = l2_cache_size()
     var half = (l2 if l2 > 0 else 2 * 1024 * 1024) // 2
     var b_bytes = k * n * size_of[Scalar[dtype]]()
+    # 257 to 512 rows (N at most 128 then) need a bigger B before the split
+    # pays: f32 372x82x5132 (1.7 MB) 1.7x, 300x100x5000 2.4x, 500x64x8000
+    # 1.7x, but 400x64x4000 (1 MB) lost 0.90x and f64 500x60x4000 (1.9 MB)
+    # 0.87x. So from 257 rows B must pass 3/4 of the L2 (f32) or all of it
+    # (f64).
+    if m > 256 and b_bytes <= (2 * half if dtype == DType.float64 else 3 * half // 2):
+        return False
     # Just past half the L2 the M-parallel kernel still keeps most of B
     # cached (f32 256x128x2049, B 1.05 MB: 0.87x; f64 64x64x2100: 0.88x),
     # so the split starts at 5/8 of the L2.
@@ -978,6 +985,28 @@ def matmul_dispatch[
                 ksplit_gemm[dtype, 6, 4](c, a, b)
                 return
         nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 5 <= m <= 32
+        and k >= 2 * n
+        and n <= (4096 if m <= 8 else (1024 if m <= 16 else 320))
+        and _split_b_max() < k * n * size_of[Scalar[dtype]]() <= (
+            (24 << 20) if m <= 16 else (12 << 20)
+        )
+        and ceildiv(k, 64) >= num_physical_cores()
+    ):
+        # The same rows past three quarters of the summed L2, deep K: each
+        # core's K slice of B no longer fits its L2, but splitting K still
+        # streams B once where the packed routes stream it once per few rows.
+        # f32 5x500x8000 2.0x, 7x385x5017 1.8x, 16x385x5000 1.5x, 32x256x8000
+        # 1.5x, 6x900x8000 1.3x over the packed route. Past 12 MB with 17+
+        # rows it lost (20x500x9000 0.67x, 30x400x10000 0.75x), and past
+        # 24 MB with fewer rows too (7x1024x8000 0.73x). With 17+ rows N
+        # stops at 320: 20x400x7000 0.70x and 20x400x6000 0.79x, where
+        # 24x300x7000 won 1.31x and 32x256x8000 1.64x.
+        comptime if dtype == DType.float32:
+            ksplit_gemm[dtype, 6, 4](c, a, b)
     elif m <= 5:
         _small_batch[FAST=FAST](c, a, b)
     elif n <= 8 * NELTS and (
