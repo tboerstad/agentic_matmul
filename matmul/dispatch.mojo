@@ -182,7 +182,10 @@ def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     var l2 = l2_cache_size()
     var half = (l2 if l2 > 0 else 2 * 1024 * 1024) // 2
     var b_bytes = k * n * size_of[Scalar[dtype]]()
-    return b_bytes > half and b_bytes <= half * num_physical_cores()
+    # Just past half the L2 the M-parallel kernel still keeps most of B
+    # cached (f32 256x128x2049, B 1.05 MB: 0.87x; f64 64x64x2100: 0.88x),
+    # so the split starts at 5/8 of the L2.
+    return b_bytes > (5 * half) // 4 and b_bytes <= half * num_physical_cores()
 
 
 # ===========================================================================
