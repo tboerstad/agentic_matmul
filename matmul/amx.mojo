@@ -449,6 +449,12 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
             pass
+        # Shallow K: writing C dominates, so give each worker contiguous rows
+        # of C, whole lines in its own L2 (1024x1024x32 1.9x over the N
+        # split, 4096x512x32 2.4x, 2048x2048x64 1.3x). With N above M the N
+        # split held up (512x8192x32 0.90x, 600x2000x48 1.07x split by M).
+        elif k <= 64 and m >= n:
+            return True
         # With every worker holding a 32-column j-tile under the N split,
         # the M split only pays once each worker has enough rows (or a long
         # K) to amortize packing all of B: 512x128x256 lost (0.83x).
@@ -884,7 +890,12 @@ def amx_bf16_gemm_geo[
                             var cols1 = rem - cols0  # > 0: a second panel
                             var two_wide = cols1 > 0
                             var bpg = bp + g * tile_elems
-                            var scg = sc + ((ib - ic) * group + g) * 1024
+                            # One K block: the tiles go straight to C, so
+                            # one 4 KB scratch block (L1-resident) serves
+                            # every j-tile.
+                            var scg = sc if num_kblocks == 1 else (
+                                sc + ((ib - ic) * group + g) * 1024
+                            )
 
                             if kb == 0:
                                 _tile_zero[0]()
