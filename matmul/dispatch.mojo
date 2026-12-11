@@ -15,6 +15,7 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, serial_gemm
 from matmul.packed import pack_b_only_2d, packed_gemm
+from matmul.rowdot import rowdot_gemm
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
 
@@ -561,6 +562,10 @@ def matmul_dispatch[
     # rows, tdpfp16ps for f16 inside the stricter amx_f16_shape_ok gate on
     # AMX-FP16 parts (partial tiles are zero-padded). Every other dtype,
     # machine, and shape falls through to the cascade unchanged.
+    if n == 1 and m > 1:
+        rowdot_gemm(c, a, b)
+        return
+
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
