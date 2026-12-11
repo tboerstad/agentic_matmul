@@ -1672,3 +1672,16 @@ take the pack-B-only 2D grid, which also splits rows: f32 2.1-2.5x
 (1024x129x4096 143 -> 361, 4096x192x4096 2.5x), f64 1.3-3.1x (2048x96x2048
 89 -> 273). Measured outside the gate: f64 8192x100x256 0.68x and
 200x70x5000 0.65x, so short K and fewer rows keep the packed kernel.
+
+## Three to eight rows: column-parallel no-pack
+
+`_small_batch` (2-5 rows) and the cascade below it (6-8 rows) ran the packed
+kernel on 128-wide j-tiles, parallel over N only, so a few hundred columns
+left cores idle (f32 7x127x640 ran 45 GFLOPS). `nopack_ncols_gemm` splits
+C's columns across the cores in whole vectors and runs the 8 x 3-vector
+no-pack tile over them, reading B from source. On 32-register targets it
+takes 3-8 rows with B up to 2 MB (4 MB at 3-4 rows). Dispatch A/B, 4-core
+Emerald Rapids, 6-8 alternated rounds: f32 1.2-4x (5x192x777 66 -> 250,
+3x1000x1000 2.9x), f16 1.2-8x, f64 level to 2.5x. Outside the gate it lost:
+2 rows (2x1000x256 0.84x, the MR = 2 packed tile wins), and larger B (f32
+8x1024x1024 0.83x, 6x512x2048 0.90x, 8x2048x1024 0.78x).
