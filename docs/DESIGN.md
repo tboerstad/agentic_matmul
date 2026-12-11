@@ -1734,3 +1734,18 @@ Dispatch A/B, 8 alternated rounds: f32 33x640x2048 1.60x (torch 0.53x ->
 129x777x2048 1.27x; f64 1.1-1.65x. Level: N with even tiles (1024, 2200),
 K past 3072 (48x777x4096; the 2D grid's single K panel lost 0.57x at
 K = 8192), and M = 192.
+
+## 2-4 rows: K split for a big B, column split at 2 rows
+
+With 2-4 rows and B past 4 MB every route streams B from memory. f32/f64 on
+32-register targets now run `ksplit_gemm` there (up to a 128 MB B): each
+core reads a contiguous quarter of B's rows once and the M x N partials are
+small. Dispatch A/B, 8 alternated rounds: f32 2x4096x4096 1.63x (torch
+level -> 1.6x ahead), 2x1024x2048 1.82x, 3x1024x2048 1.93x, 4x1024x1100
+2.7x; f64 1.3-1.7x. Past 128 MB f64 lost (4x4096x11008 0.69x in the kernel
+sweep) and f32 11008x4096 was level, so those keep `_small_batch`.
+
+Two rows with B up to 4 MB also join the column-split no-pack kernel the
+3-8 row band uses (f32/f64): f32 2x3000x192 2.35x, 2x512x512 2.0x, f64
+1.5-1.7x. When PR 135 set the band the MR = 2 packed tile had won at 2 rows;
+since the spin-pool launcher the column split wins there too.

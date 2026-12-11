@@ -651,6 +651,17 @@ def matmul_dispatch[
         if _ksplit_fits[dtype](m, n, k):
             ksplit_gemm[dtype, 6, 4](c, a, b)
             return
+        # 2-4 rows with a B past the column-parallel no-pack bound (4 MB):
+        # every route here streams B from memory, and splitting K gives each
+        # core a contiguous quarter of B's rows, read once, with only a
+        # small M x N partial to add up. f32 2x1024x2048 2.3x, 2x4096x4096
+        # 1.65x (torch level -> 1.6x ahead), 4x4096x4096 1.8x; f64 1.2-1.7x.
+        # Up to a 128 MB B: past it f64 lost (4x4096x11008 0.69x) and f32
+        # 11008x4096 was level.
+        var b_bytes = k * n * size_of[Scalar[dtype]]()
+        if 2 <= m <= 4 and (1 << 22) < b_bytes <= (1 << 27):
+            ksplit_gemm[dtype, 6, 4](c, a, b)
+            return
 
     if m * n * k < (1 << 19):
         serial_gemm[dtype, 6, 2](c, a, b)
@@ -658,7 +669,13 @@ def matmul_dispatch[
         decode_gemv(c, a, b)
     elif (
         not _IS_16_REG
-        and 3 <= m <= 8
+        and (
+            3 <= m <= 8
+            or (
+                m == 2
+                and (dtype == DType.float32 or dtype == DType.float64)
+            )
+        )
         and k * n * size_of[Scalar[dtype]]() <= (1 << (22 if m <= 4 else 21))
     ):
         # 3 to 8 rows with B up to 2 MB (4 MB at 3-4 rows): split C's columns across the cores
@@ -667,9 +684,10 @@ def matmul_dispatch[
         # 5x192x777 60 -> 232 GFLOPS, 7x127x640 45 -> 196, f16 5x192x777
         # 8.5x, f64 1.4-2.4x). Larger B streams from L3 or DRAM and the
         # packed kernels hold up (f32 8x2048x1024 0.78x, 4x2048x2048 0.93x,
-        # 8x1024x1024 0.83x, 6x512x2048 0.90x; 3x1000x1000 still 2.3x);
-        # with 2 rows the MR = 2 packed tile won (2x1000x256 0.84x,
-        # 2x129x1024 0.82x).
+        # 8x1024x1024 0.83x, 6x512x2048 0.90x; 3x1000x1000 still 2.3x).
+        # 2 rows joined later in f32/f64, after the spin-pool launcher made
+        # the column split cheap: 2x1000x256 2.2x, 2x129x1024 2.7x,
+        # 2x3000x192 2.6x over the MR = 2 packed tile.
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)
