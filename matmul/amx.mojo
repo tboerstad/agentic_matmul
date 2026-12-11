@@ -95,7 +95,7 @@ from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.ffi import _Global, external_call
 from std.math import ceildiv
-from std.memory import stack_allocation
+from std.memory import memcpy, memset_zero, stack_allocation
 from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import (
     llvm_intrinsic,
@@ -702,12 +702,18 @@ def _amx_pad_a_tail[
     var m = a.rows
     var k = a.cols
     var i0 = m - m % 32
-    for i in range(32 * kp):
-        dst[i] = Scalar[dtype](0)
-    for r in range(m - i0):
-        var src = a.addr(i0 + r, 0)
-        for p in range(k):
-            dst[r * kp + p] = src[p]
+    var live = m - i0
+    # Whole rows by memcpy / memset: the element-by-element loop this
+    # replaces ran on the caller before the workers started and cost more
+    # than the job on deep-K thin-N shapes (bf16 300x31x4096 copied and
+    # zeroed 256 KB one element at a time: 524 GFLOPS, 320x31x4096 1203).
+    for r in range(live):
+        memcpy(dest=dst + r * kp, src=a.addr(i0 + r, 0), count=k)
+        if kp > k:
+            memset_zero(dst + r * kp + k, kp - k)
+    # A block of at most 16 live rows never loads its lower tile.
+    var rows = 16 if live <= 16 else 32
+    memset_zero(dst + live * kp, (rows - live) * kp)
 
 
 @always_inline
@@ -840,10 +846,14 @@ def amx_bf16_gemm_geo[
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
     var sc_buf = (mt_buf + mt_elems).bitcast[Float32]()
-    if m_rem > 0:
+    # Split by rows, only the worker that owns the last block reads the
+    # padded copy, so it pads it itself while the others start; otherwise
+    # every worker needs it before its first row block.
+    var pad_in_worker = split_m
+    if m_rem > 0 and not pad_in_worker:
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut kt_buf, read mt_buf, mut sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -855,6 +865,8 @@ def amx_bf16_gemm_geo[
         var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
         if jt0 >= num_j_tiles or mb0 >= mblocks:
             return
+        if m_rem > 0 and pad_in_worker and mb1 == mblocks:
+            _amx_pad_a_tail(a_view, mt_buf, kp)
 
         var bp = bp_buf + worker_id * bp_per_worker
         var kt = kt_buf + worker_id * 1024
