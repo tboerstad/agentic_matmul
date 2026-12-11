@@ -448,7 +448,14 @@ def _square_ish[
         var num_i_panels = ceildiv(m, 6)
         var col_makespan = ceildiv(num_cols, num_workers) * num_i_panels
         var grid_makespan = ceildiv(num_cols * num_i_panels, num_workers)
-        if k <= 2048 and grid_makespan * 8 <= col_makespan * 7:
+        # f64 takes the grid from a 5% column imbalance (f32 needs 12.5%):
+        # the packed path ran f64 700^3 at 0.88x of MKL, and the grid is
+        # 1.07-1.22x over it on 700^3 (22 columns of 32 on 4 cores), 800^3,
+        # 900^3, 1200^3 and 1500x800x1200. On even splits (1000^3, 2048^3)
+        # and near-even ones (1500^3) the packed path stays ahead.
+        var slack = 19 if dtype == DType.float64 else 7
+        var parts = 20 if dtype == DType.float64 else 8
+        if k <= 2048 and grid_makespan * parts <= col_makespan * slack:
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
         else:
             _prefill_kc[dtype, 4 * NELTS, False, False](c, a, b, min(k, 2048))

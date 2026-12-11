@@ -2111,3 +2111,13 @@ Review found 1000x1024x128 (B at the 512 KB cap, 1M C elements) at
 (3 << 19), which keeps 1000x3000x40 (1.10-1.22x) and moves 1000x1024x128
 back to its old route; 1000x1600x80 and 1600x1000x120, just past the new
 floor, read level.
+
+## f64 square-ish: 2D grid from a 5% column imbalance
+
+`_square_ish` sends a shape to the pack-B-only 2D grid when the column split
+leaves cores idle. f32 needs a 12.5% imbalance before the grid wins. f64 wins
+from about 5%: f64 700^3 (22 columns of 32 on 4 cores, 8% imbalance) ran at
+0.88x of MKL on the packed path. Gate vs main (alternated built binaries, A/A
+copy): 700^3 1.07-1.23x, 800^3 1.19-1.23x, 900^3 1.05-1.17x, 1200^3
+1.13-1.18x, 1500x800x1200 1.08-1.22x. Even and near-even splits (1000^3,
+1500^3, 2048^3) keep the packed path; the grid lost 3-11% there.
