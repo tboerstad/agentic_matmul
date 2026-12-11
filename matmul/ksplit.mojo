@@ -45,7 +45,9 @@ def ksplit_gemm[
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
-    var nw = num_physical_cores()
+    # At most one worker per 64-deep slice, so every worker (worker 0 above
+    # all, which writes C itself) owns a nonempty slice.
+    var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
     var mn = m * n
     var scratch = Scratch(max(1, (nw - 1) * mn) * size_of[Scalar[dtype]]())
     var parts = scratch.ptr.bitcast[Scalar[dtype]]()
@@ -56,12 +58,6 @@ def ksplit_gemm[
         var steps = ceildiv(k, 64)
         var k0 = min(k, ((wid * steps) // nw) * 64)
         var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
-        if k1 <= k0:
-            # An empty slice still owns a partial: zero it.
-            if wid > 0:
-                for e in range(mn):
-                    parts[(wid - 1) * mn + e] = Scalar[dtype](0)
-            return
         var aw = Tile(a_view.ptr + k0, m, k1 - k0, a_view.stride)
         var bw = Tile(b_view.addr(k0, 0), k1 - k0, n, b_view.stride)
         if wid == 0:
