@@ -243,12 +243,16 @@ def _thin_n[
             nopack_gemm[dtype, 6, 1](c, a, b)
         elif n % (4 * NELTS) == 0:
             nopack_gemm[dtype, 6, 4](c, a, b)
-        elif dtype == DType.float32 and NELTS == 16 and n <= 24:
+        elif (
+            (dtype == DType.float32 or dtype == DType.float64)
+            and n <= NELTS + NELTS // 2
+        ):
             # 17-24 columns on a 16 + 8 lane tile: an 8-lane FMA takes one
             # FMA port where 10x2's quarter-empty second vector took both
             # (Fable consult). f32 3000x24x640 321 -> 431 GFLOPS (torch
             # 375), 129x24x640 1.3x, 3000x17x640 1.27x; 12 rows measured
-            # 2-6% ahead of 10.
+            # 2-6% ahead of 10. f64 runs the same tile at 8 + 4 lanes for
+            # N 9-12: 2000x12x2000 1.4x, 777x12x640 1.9x, 4096x12x300 1.3x.
             nopack_zy_gemm[dtype, 12](c, a, b)
         else:
             # A ragged N runs its last n % NR columns on a masked tile of

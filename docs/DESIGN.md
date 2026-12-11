@@ -1877,3 +1877,13 @@ An f64 grid against torch (median 0.93x) found two weak bands:
   column split runs 2x. f32 measured mixed there and keeps its route.
 Dispatch A/B, 6-8 alternated rounds; 24x500x256 and 200x255x127 (outside
 the gates) level.
+
+## f64 thin N of 9-12 columns: the 8 + 4 lane tile
+
+The 16 + 8 lane f32 tile (`nopack_zy_gemm`) is now width-generic: a full
+vector plus a half vector per row. f64 with 8 < N <= 12 takes it at 8 + 4
+lanes and 12 rows, where it ran a 6-row tile of two 8-lane vectors, the
+second half or more empty. Dispatch A/B, 6 alternated rounds: f64
+2000x12x2000 1.75x, 1000x11x1000 1.74x, 777x10x640 1.63x, 3000x9x500 1.51x,
+4096x12x300 1.47x, 20x12x5000 1.23x; N = 8 and 13 and squares level. f32
+compiles to the same code as before.

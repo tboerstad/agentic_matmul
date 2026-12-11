@@ -256,33 +256,36 @@ def _zy_block[
     b: Tile[dtype, b_org],
     i: Int,
 ):
-    """Rows [i, i+R) of an f32 C with 16 < N <= 24: one 16-lane and one
-    8-lane accumulator per row. An 8-lane FMA takes one of the two FMA ports
+    """Rows [i, i+R) of a C with W < N <= 1.5 W (W the full vector width:
+    16 for f32, 8 for f64): one full-width and one half-width accumulator
+    per row (for f32, a 16-lane and an 8-lane one). An 8-lane FMA takes one of the two FMA ports
     where a 16-lane one takes both halves of the fused pair, so a 24-wide
     row costs 1.5 FMA slots per K-step instead of the 2 that two 16-lane
     vectors (one a quarter empty) cost. Columns 16..N-1 go through a lane
     mask when N < 24."""
+    comptime Z = simd_width_of[dtype]()
+    comptime Y = Z // 2
     var n = c.cols
     var k = a.cols
-    var lane = SIMD[DType.int32, 8]()
-    comptime for e in range(8):
+    var lane = SIMD[DType.int32, Y]()
+    comptime for e in range(Y):
         lane[e] = Int32(e)
-    var mask = lane.lt(SIMD[DType.int32, 8](Int32(n - 16)))
-    var z = InlineArray[SIMD[dtype, 16], R](fill=0)
-    var y = InlineArray[SIMD[dtype, 8], R](fill=0)
+    var mask = lane.lt(SIMD[DType.int32, Y](Int32(n - Z)))
+    var z = InlineArray[SIMD[dtype, Z], R](fill=0)
+    var y = InlineArray[SIMD[dtype, Y], R](fill=0)
     for p in range(k):
         var bp = b.addr(p, 0)
-        var bz = bp.load[width=16]()
-        var by = masked_load[8](bp + 16, mask, SIMD[dtype, 8](0))
+        var bz = bp.load[width=Z]()
+        var by = masked_load[Y](bp + Z, mask, SIMD[dtype, Y](0))
         var ap = a.addr(i, p)
         comptime for r in range(R):
             var av = ap[r * a.stride]
-            z[r] = SIMD[dtype, 16](av).fma(bz, z[r])
-            y[r] = SIMD[dtype, 8](av).fma(by, y[r])
+            z[r] = SIMD[dtype, Z](av).fma(bz, z[r])
+            y[r] = SIMD[dtype, Y](av).fma(by, y[r])
     comptime for r in range(R):
         var cp = c.addr(i + r, 0)
         cp.store(offset=0, val=z[r])
-        masked_store[8](y[r], cp + 16, mask)
+        masked_store[Y](y[r], cp + Z, mask)
 
 
 def nopack_zy_gemm[dtype: DType, R: Int](
