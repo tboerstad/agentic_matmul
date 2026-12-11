@@ -116,7 +116,7 @@ matmul/           the library (a Mojo package)
   workspace.mojo    Scratch, reusable 64-byte aligned pack workspace
   sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
 bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
-tests/            correctness suites (test_basic, test_dispatch, test_dtypes)
+tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf)
 examples/         demo.mojo, the post-setup smoke test
 docs/             DESIGN.md, SOL.md, COMPARISON.md
 sol/              C speed-of-light tools (FMA peak + memory bandwidth)
@@ -441,6 +441,7 @@ bash sol/run.sh                          # measure this machine's SOL (FMA peak 
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
+mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route and dtype, f16 overflow check
 mojo build -I . -o /tmp/tfj tests/test_fork_join.mojo && /tmp/tfj  # the spin pool (compiled code only)
 bash tests/test_fork_join_exit.sh        # no crash when main returns right after a threaded call
 ```
