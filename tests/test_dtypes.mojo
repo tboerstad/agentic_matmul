@@ -115,6 +115,9 @@ def main() raises:
     check[DType.bfloat16](33, 47, 51, 0.02)     # tiny serial (odd dims)
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
+    check[DType.bfloat16](300, 257, 3, 0.02)    # shallow K off AMX: no-pack
+    check[DType.bfloat16](700, 777, 9, 0.02)    # K 8-15, M*N >= 2^19: AMX
+    check[DType.bfloat16](8, 255, 640, 0.02)    # 8 rows narrow N: column split
     check[DType.float32](1, 777, 1029, 1e-4)    # GEMV, line-aligned chunks, N tail
     check[DType.float64](1, 1100, 1100, 1e-9)   # GEMV, line-aligned chunks, f64
     check[DType.bfloat16](1, 300, 2000, 0.02)   # GEMV, 4 chunks of 80 cols, last short
