@@ -831,6 +831,34 @@ def matmul_dispatch[
         if _ksplit_fits[dtype](m, n, k):
             ksplit_gemm[dtype, 6, 4](c, a, b)
             return
+        # Many rows on a narrow N (48-192 columns) with a B past the L2:
+        # the M-parallel thin routes stream all of B from L3 once per row
+        # block, and slow down as B grows (f32 432x79xK: 212 GFLOPS at
+        # K=4000, 109 at 10000). Split by K each core keeps its slice of B
+        # in L2. f32 (no-pack split, B 2-8 MB): 432x79x7000 2.9x,
+        # 700x144x7000 2.6x, 1400x192x7000 2.1x, 300x144x4000 1.3x, while
+        # 432x192x4000 read 0.98x. f64 (packed split, K >= 5000, from 128
+        # rows): 432x79x6000 2.1x, 700x144x6000 2.0x, 1400x100x7000 1.8x,
+        # 128x192x7000 1.6x; at K=4000 it lost (700x144x4000 0.83x), and so
+        # did N=50 (300x50x7000 0.81x).
+        var thin_b = k * n * size_of[Scalar[dtype]]()
+        comptime if dtype == DType.float32:
+            var l2 = l2_cache_size()
+            l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+            if (
+                m > 256 and 48 <= n <= 192
+                and l2 < thin_b <= l2 * num_physical_cores()
+                and ceildiv(k, 64) >= num_physical_cores()
+            ):
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+                return
+        else:
+            if m >= 128 and 64 <= n <= 192 and k >= 5000:
+                comptime NELTS_T = simd_width_of[dtype]()
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS_T, 512, 2, 8 * NELTS_T](
+                    c, a, b
+                )
+                return
         # 2-4 rows with a B past the column-parallel no-pack bound (4 MB):
         # every route here streams B from memory, and splitting K gives each
         # core a contiguous quarter of B's rows, read once, with only a
