@@ -2003,3 +2003,15 @@ rows of B. Dispatch A/B vs 157, 10 rounds with an A/A copy: f32
 5x512x500 1.35x. Shallower K kept enough cached (f64 5x512x300 0.47x and
 f32 8x1024x400 0.87x on the K split), f32 N = 512 (2 KB apart) measured
 mixed, and past 4 MB f64 was level (6x1024x600).
+
+## Few-rows split, f32: N in 256-column steps
+
+The few-rows split route (5-32 rows, B 2-6 MB) left f32 N in whole
+256-column steps on the packed kernel after 16x1024x1024 lost 0.60x on the
+column split. That loss came from B rows 4 KB apart (see above), and
+N = 768 (3 KB apart) is a column-split win. f32 now keeps such N on the
+split route: N in whole 512-column steps (rows 2 KB or 4 KB apart) takes
+the K split at any K, other N the column split as before. Dispatch A/B vs
+158, 10 rounds with an A/A copy: 12x1024x1024 1.82x, 8x768x1024 1.77x,
+12x768x700 1.50x, 12x768x1024 1.46x (0.71x of torch before), 16x768x1024
+1.38x, 16x1024x700 1.31x. f64 is unchanged.
