@@ -1905,3 +1905,25 @@ earlier. The sub-2^19 warm-pool band now starts at 2^17 (2-3 rows) and
 31x300x31 1.49x (torch ~85, ours 56 -> 84), 2x512x200 1.85x, 3x300x200
 1.76x, 40x80x100 1.67x, 8x128x200 1.65x; 32x64x64 and 100x40x40 (below the
 new cutoffs) level. f32 compiles as before.
+
+## Thin N with a big B: 2D grid
+
+`_thin_n` runs M-parallel no-pack tiles that read B from source. From 6
+vectors of N with B past half the L2, every core's row blocks re-stream B
+from L3. Those shapes (f32/f64, 32-register targets, column panel within
+the L2) now take `pack_b_only_2d[6, 4*NELTS]`, which packs B once per
+column panel and splits rows and columns. Dispatch A/B, 6 alternated
+rounds: f64 3000x64x4096 2.42x, 300x64x4096 2.24x, 640x64x3000 1.69x,
+640x64x8000 1.65x, 1000x48x4096 1.46x; f32 300x128x4096 1.77x,
+1000x100x3000 1.30x, 640x128x3000 1.12x. Level: B under 1 MB, f64 N = 40,
+f32 3000x64x4096 (4 vectors).
+
+Review found the grid starving with few rows (f32 33x96x3000 0.33x) and
+small losses just past the gates (f64 640x48x3000 0.84x, f32 200x128x2049
+0.85x). The route now needs 256 rows (768 for f32 at 6 vectors of N,
+where 300x96x3000 lost 0.80x and 640x96x3000 0.89x), B above 1.125 MB,
+and B above 1.25 MB for f64 below 8 vectors. Rechecked vs 153, 8-10
+rounds with an A/A copy: f32 300x128x4096 1.86x, 300x128x8192 1.48x,
+1000x100x3000 1.36x, 640x128x3000 1.28x; f64 3000x64x4096 2.38x,
+300x64x4096 2.20x, 640x64x3000 1.69x, 1000x48x4096 1.48x; the three
+flagged shapes and 64-256 rows route as before.

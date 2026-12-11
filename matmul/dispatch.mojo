@@ -235,6 +235,39 @@ def _thin_n[
         else:
             nopack_gemm[dtype, 6, 2](c, a, b)
     else:
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            # From 6 vectors of N with B past half the L2, each core's 6-row
+            # blocks re-stream B from L3: the 2D grid packs B once per
+            # column panel and splits rows and columns. f64 640x64x3000
+            # 1.45x, 300x64x4096 2.3x, 1000x48x4096 1.7x; f32 300x128x4096
+            # 1.75x, 1000x100x3000 1.45x. Narrower N lost (f64 640x40x3000
+            # 0.62x), and a column panel must fit the L2. Up to about 200 rows
+            # the M-parallel route keeps up or wins (f32 33x96x3000 0.33x and
+            # 160x96x3000 0.84x on the grid, f64 200x64x4096 level), so the
+            # grid starts at 256 rows; f32 at 6 vectors starts at 768
+            # (300x96x3000 0.80x, 640x96x3000 0.89x). B just past 1 MB lost
+            # (f32 200x128x2049 0.85x) and so did f64 at 6 vectors with B
+            # 1.15 MB (640x48x3000 0.84x). So the bar sits at 1.125 MB, and at
+            # 1.25 MB for f64 below 8 vectors (1000x48x4096, B 1.5 MB, still
+            # wins 1.35x).
+            var size = size_of[Scalar[dtype]]()
+            var k = a.cols
+            var m = c.rows
+            var bar = 9 << 17
+            var min_m = 256
+            if n < 8 * NELTS:
+                comptime if dtype == DType.float64:
+                    bar = 5 << 18
+                else:
+                    min_m = 768
+            if (
+                m >= min_m
+                and n >= 6 * NELTS
+                and k * n * size > bar
+                and k * 4 * NELTS * size <= (1 << 21)
+            ):
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                return
         if n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
