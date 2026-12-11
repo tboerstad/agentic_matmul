@@ -657,9 +657,14 @@ def matmul_dispatch[
         # small M x N partial to add up. f32 2x1024x2048 2.3x, 2x4096x4096
         # 1.65x (torch level -> 1.6x ahead), 4x4096x4096 1.8x; f64 1.2-1.7x.
         # Up to a 128 MB B: past it f64 lost (4x4096x11008 0.69x) and f32
-        # 11008x4096 was level.
+        # 11008x4096 was level. K needs a 64-deep slice for every core, or
+        # the split runs on 1-2 workers (f32 3x65536x64 0.27x).
         var b_bytes = k * n * size_of[Scalar[dtype]]()
-        if 2 <= m <= 4 and (1 << 22) < b_bytes <= (1 << 27):
+        if (
+            2 <= m <= 4
+            and (1 << 22) < b_bytes <= (1 << 27)
+            and ceildiv(k, 64) >= num_physical_cores()
+        ):
             ksplit_gemm[dtype, 6, 4](c, a, b)
             return
         # Just under the 2^19 serial cutoff the spin-pool launcher is cheap
