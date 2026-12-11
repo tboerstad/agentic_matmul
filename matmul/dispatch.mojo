@@ -377,13 +377,15 @@ def _thin_n[
                 # N <= 64 read level on it. From 1024 rows the pack-B-only
                 # grid beats both for N <= 64 and N > 96, where its 64-wide
                 # panels split N with little waste: 3363x51x1224 1.28x,
-                # 1454x101x2365 1.29x, 3363x113x2365 1.35x.
+                # 1454x101x2365 1.29x, 3363x113x2365 1.35x. Below K = 256
+                # the grid's per-panel pack outweighs the sweep (5000x120x64
+                # 0.83x in review, 5000x100x16 0.37x), and 6x4 holds there.
                 comptime if dtype == DType.float32:
                     var m = c.rows
                     var k = a.cols
                     if (
                         m >= 1024 and n > 48 and (n <= 64 or n > 96)
-                        and k * 4 * NELTS * 4 <= (1 << 21)
+                        and 256 <= k and k * 4 * NELTS * 4 <= (1 << 21)
                     ):
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
