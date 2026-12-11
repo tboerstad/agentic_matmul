@@ -388,7 +388,12 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     past it (1024x448x2048, 1.8 MB of B: 0.89x) and on squares, where the
     rows per worker are few (sq384 0.84x), so that tier needs M >= 2N.
     Both tiers need at least four 32-row blocks per worker: with fewer the
-    blocks split unevenly (sq192, six blocks on four workers, 0.90x).
+    blocks split unevenly (sq192, six blocks on four workers, 0.90x). And
+    when the N split already gives every worker a 32-column j-tile, they
+    need M >= 768 or K >= 2048: each worker packs all of B on the M split,
+    and with 128 rows each and a short K that cost more than the A reuse
+    returned (512x128x256 0.83x in review; M = 768 and 1024 at N = 128 won
+    1.16x and 1.17-1.28x).
     f16 keeps the old rule
     until an AMX-FP16 host measures it."""
     if ceildiv(m, 32) < workers:
@@ -399,6 +404,11 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
         var j_tiles = ceildiv(n, 16)
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
+            pass
+        # With every worker holding a 32-column j-tile under the N split,
+        # the M split only pays once each worker has enough rows (or a long
+        # K) to amortize packing all of B: 512x128x256 lost (0.83x).
+        elif ceildiv(n, 32) >= workers and m < 768 and k < 2048:
             pass
         elif j_tiles < 4 * workers:
             return True
