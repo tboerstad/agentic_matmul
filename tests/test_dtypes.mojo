@@ -135,6 +135,7 @@ def main() raises:
     check[DType.float32](2, 1024, 2048, 1e-3)  # 2 rows, big B: K split
     check[DType.float32](3, 1100, 1029, 1e-3)  # 3 rows K split, K tail
     check[DType.float64](4, 1024, 1100, 1e-9)  # 4 rows K split, f64
+    check[DType.float32](3, 65536, 64, 1e-4)   # 3 rows, shallow K: no K split
     check[DType.float32](2, 3000, 192, 1e-4)   # 2 rows column split
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper

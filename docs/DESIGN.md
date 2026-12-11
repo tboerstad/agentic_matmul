@@ -1742,7 +1742,7 @@ With 2-4 rows and B past 4 MB every route streams B from memory. f32/f64 on
 core reads a contiguous quarter of B's rows once and the M x N partials are
 small. Dispatch A/B, 8 alternated rounds: f32 2x4096x4096 1.63x (torch
 level -> 1.6x ahead), 2x1024x2048 1.82x, 3x1024x2048 1.93x, 4x1024x1100
-2.7x; f64 1.3-1.7x. Past 128 MB f64 lost (4x4096x11008 0.69x in the kernel
+2.7x; f64 1.3-1.7x. K must give every core a 64-deep slice (f32 3x65536x64 ran 0.27x on one worker). Past 128 MB f64 lost (4x4096x11008 0.69x in the kernel
 sweep) and f32 11008x4096 was level, so those keep `_small_batch`.
 
 Two rows with B up to 4 MB also join the column-split no-pack kernel the
