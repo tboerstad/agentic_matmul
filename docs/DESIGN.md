@@ -1851,3 +1851,16 @@ torch: 2048x777x2 0.24x, 8x127x3000 0.47x, 8x640x512 0.71x):
   (8x1024x1024 0.62x, 8x4096x256 0.94x in the kernel sweep).
 Dispatch A/B, 6-8 alternated rounds. Shapes left on AMX (2048x777x8,
 1000x1000x12, 8x1024x1024) read level against an A/A copy.
+
+## AMX: copy the A tail block in bulk, on its owner
+
+A partial trailing 32-row A block is copied into a zero-padded block so its
+tiles load like the others. That copy ran element by element on the caller
+before the workers started (32 x K zeroes, then the live rows), which on a
+deep thin-N shape cost more than the job: bf16 300x31x4096 ran 524-857
+GFLOPS where 320x31x4096 ran 1200. It now copies whole rows with memcpy,
+zeroes only the rows the block's tiles load (16 when at most 16 rows live),
+and, when the kernel splits M, runs on the worker that owns the last block.
+Dispatch A/B, 6 alternated rounds: bf16 300x31x4096 1.36x, 200x24x2048
+1.69x, 1000x31x4096 1.12x, 300x64x4096 1.09x; shapes without an M tail
+level.

@@ -118,6 +118,8 @@ def main() raises:
     check[DType.bfloat16](300, 257, 3, 0.02)    # shallow K off AMX: no-pack
     check[DType.bfloat16](700, 777, 9, 0.02)    # K 8-15, M*N >= 2^19: AMX
     check[DType.bfloat16](8, 255, 640, 0.02)    # 8 rows narrow N: column split
+    check[DType.bfloat16](300, 31, 1000, 0.02)  # AMX M tail <= 16 rows, split M
+    check[DType.bfloat16](61, 700, 333, 0.02)   # AMX M tail > 16 rows, K tail
     check[DType.float32](1, 777, 1029, 1e-4)    # GEMV, line-aligned chunks, N tail
     check[DType.float64](1, 1100, 1100, 1e-9)   # GEMV, line-aligned chunks, f64
     check[DType.bfloat16](1, 300, 2000, 0.02)   # GEMV, 4 chunks of 80 cols, last short
