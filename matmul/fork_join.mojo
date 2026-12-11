@@ -132,9 +132,13 @@ struct _Shared(Movable):
     var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: UInt
+    # When the last pooled call returned (caller side only; helpers never
+    # read it). See `pool_is_warm`.
+    var last_end: UInt
 
     def __init__(out self):
         self.spin_ns = UInt(_SPIN_NS) if _in_mapped_object() else 0
+        self.last_end = 0
         var c = alloc[Int64](16, alignment=64)
         for i in range(16):
             c[i] = 0
@@ -157,6 +161,28 @@ def _make_shared() -> _Shared:
 
 
 comptime _SHARED = _Global["agentic_matmul_fork_join_pool", _make_shared]
+
+
+def pool_is_warm() -> Bool:
+    """Whether the pool ran a call, or this was last asked, within 3/4 of
+    the helpers' spin window. A call into a cold pool pays 30-40 us to wake
+    threads, more than a whole job just under the dispatch's serial cutoff,
+    so dispatch threads those shapes only while this holds. Asking counts
+    as activity: in a burst of small calls the first runs serially, the
+    second wakes the pool once, and the rest find it warm, while calls
+    spaced past the window all stay serial. False under the JIT, where the
+    pool is off."""
+    try:
+        var sh = _SHARED.get_or_create_ptr()
+        var spin_ns = sh[].spin_ns
+        if spin_ns == 0:
+            return False
+        var now = perf_counter_ns()
+        var warm = now - sh[].last_end < (spin_ns * 3) // 4
+        sh[].last_end = now
+        return warm
+    except:
+        return False
 
 
 def release_spin_pools():
@@ -403,4 +429,5 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
             _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     while Int(cells[1].load()) + mine < num_workers:
         _pause()
+    sh[].last_end = perf_counter_ns()
     cells[2].store(0)
