@@ -1654,8 +1654,9 @@ the gate measured worse with it: f32 256x256x4096 0.93x, f64 64x64x1024
 Two changes for single-K-block AMX shapes, both from a Fable review of the
 1024x1024x32 gap (0.81x of torch). With one K block the f32 tiles go to C
 right after they are stored, so the scratch block no longer needs a slot
-per j-tile: one 4 KB block stays in L1 (the old layout spread 32 slots, 128
-KB, past the L1). And with K <= 64 and M >= N the workers split M, so each
+per j-tile: two 4 KB blocks taken in turn stay in L1 (the old layout
+spread 32 slots, 128 KB, past the L1; a single block made each j-tile's tile
+stores wait on the previous one's narrowing, 4096x48x64 0.85x). And with K <= 64 and M >= N the workers split M, so each
 writes whole, contiguous C rows into its own L2 (the N split gave each a
 512-byte strip of every 2 KB row). Dispatch A/B on a 4-core Emerald Rapids,
 6 alternated rounds: 1024x1024x32 2.4x (517 -> 1223 GFLOPS, torch about
