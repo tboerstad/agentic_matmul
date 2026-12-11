@@ -1940,3 +1940,8 @@ or N under 1024 at up to 16 rows. Dispatch A/B, 6 alternated rounds:
 stay packed (they split into whole 128-wide j-tiles per core: 64x512x1024
 and 32x512x512 lost with the column split), as do wider N and more rows
 (48x2048x200 0.86x, 100x300x200 0.84x before the gate).
+
+Review found f32 16x512x1000 at 0.78x: N = 512 with B near the 2 MB cap.
+N in whole 512-column steps now takes the column split only up to a
+1.5 MB B (16x512x1000 back to level; 16x512x768 1.20x and 16x768x600
+1.30x kept).

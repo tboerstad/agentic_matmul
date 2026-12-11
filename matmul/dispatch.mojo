@@ -864,6 +864,7 @@ def matmul_dispatch[
         and m < n
         and k * n * size_of[Scalar[dtype]]() <= (1 << 21)
         and (n < 512 or (m <= 16 and n < 1024))
+        and (n % 512 != 0 or k * n * size_of[Scalar[dtype]]() <= (3 << 19))
     ):
         # Past the box above (N up to 512, B up to 2 MB) the column-split
         # no-pack kernel beat the routes below in f32 too: 16x300x640 2.2x,
@@ -872,6 +873,9 @@ def matmul_dispatch[
         # lost (48x2048x200 0.86x, 100x300x200 0.84x), and so did N = 512
         # and 1024 themselves, which split into whole 128-wide j-tiles per
         # core for the packed kernel (64x512x1024 0.63x, 32x512x512 0.83x).
+        # At 16 rows N = 512 still wins with a small B (16x512x500 1.30x)
+        # and lost near the 2 MB cap (16x512x1000 0.78x; 16x768x600 still
+        # won 1.35x), so N = 512 stops at a 1.5 MB B.
         nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif (
         dtype == DType.float64
