@@ -774,6 +774,26 @@ def matmul_dispatch[
     elif m == 1:
         decode_gemv(c, a, b)
     elif (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and not _IS_16_REG
+        and 2 <= m <= 8
+        and (n * size_of[Scalar[dtype]]()) % 4096 == 0
+        and k >= 500
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 22)
+        and ceildiv(k, 64) >= num_physical_cores()
+    ):
+        # B rows a whole number of 4 KB pages apart: the column split below
+        # walks down a column chunk of B whose lines all fall in a few cache
+        # sets, so past a few hundred rows of K the chunk no longer stays in
+        # L2 (f64 8x512x510 ran 94 GFLOPS, 8x500x510 199). Splitting K reads
+        # whole rows of B instead: f32 2x1024x1000 3x, 4x1024x1000 2.2x,
+        # 8x1024x1000 2.2x, 3x2048x500 1.7x, 8x2048x500 1.8x, 8x1024x510
+        # 1.4x; f64 4x512x1000 2.3x, 8x1024x500 1.5x, 8x512x510 1.3x.
+        # Shallower K kept enough of the chunk cached (f64 5x512x300 0.47x,
+        # f32 8x1024x400 0.87x), and past a 4 MB B f64 measured level.
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            ksplit_gemm[dtype, 6, 4](c, a, b)
+    elif (
         not _IS_16_REG
         and (
             3 <= m <= 8
