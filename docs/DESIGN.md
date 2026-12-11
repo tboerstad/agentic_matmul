@@ -1588,3 +1588,18 @@ worker at N = 3-4), behind AMX for bf16 and f16. f16 now accumulates these
 dot products in f32 on every target, so results are more accurate than the
 native-f16 kernels' and not bit-identical to them. K under 32 stays on the
 serial kernel (one unrolled step is 32 f32 lanes; 9x1x17 lost 0.63x).
+
+## Thin-N register tiles
+
+`_thin_n` (N <= 8 vectors, M >= 64) ran f32 N = 17-31 as two 6x1 passes
+(6 FMA chains each), and every ragged N on a 6x2 tile. Since the masked
+N tail sizes its tile to the vectors it needs, a wider tile costs nothing on
+the ragged columns, so the 32-register routes now use f32 10x2 (20 chains)
+and f32 12x1 below 16 columns, f64 6x4 (6x2 kept at exactly N = 16).
+Dispatch A/B on a 4-core Emerald Rapids (8 alternated rounds): f32
+3000x30x3000 1.48x (291 -> 431 GFLOPS, MKL 428), 1000x20x1000 1.44x,
+3000x12x3000 1.21x; f64 1.1-1.35x; f16 up to 1.5x (64x40x4096); clean N
+(4096x16x4096) unchanged. Tried: f32 12x2 spills (0.8x of 6x2); copying the
+ragged B columns into a zero-padded buffer to avoid masked loads gained 11%
+on 3000x30x3000 but lost up to 0.36x on small shapes (serial copy before the
+launch).
