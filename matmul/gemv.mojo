@@ -115,7 +115,11 @@ def decode_gemv[
         memset_zero(c_view.ptr, m * n)
 
     def worker(wid: Int) {read c_view, read a_view, read b_view, mut c_stage, read m, read n, read k, read nw}:
-        var cols_per = ceildiv(n, nw)
+        # Whole 64-byte lines of B per worker: with N not a multiple of the
+        # worker count (N = 700 on 4 cores is 175 columns each) every chunk
+        # started mid-line and ended in a scalar tail run on each K step.
+        comptime LINE = 64 // size_of[Scalar[dtype]]()
+        var cols_per = ceildiv(ceildiv(n, nw), LINE) * LINE
         var j0 = wid * cols_per
         var j1 = min(j0 + cols_per, n)
         var chunk = j1 - j0

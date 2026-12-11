@@ -1772,3 +1772,15 @@ rest run threaded; calls spaced past the window stay serial. Cold calls
 after 5 ms idle now time the same as the serial route; warm the band keeps
 f32 1.3-2.0x, f64 2.2-4.8x. Under the JIT the pool is off, so the band is
 serial there.
+
+## Decode GEMV: line-aligned worker chunks, threads from 2^18
+
+`decode_gemv` gave each worker ceildiv(N, cores) columns. With N not a
+multiple of 4 * a line (N = 700 is 175 columns each) every chunk started
+mid-line and ended in a scalar tail run on every K step. Chunks are now
+whole 64-byte lines, so only the last worker has a tail. One row also takes
+the GEMV from M*N*K = 2^18 (it was serial below 2^19) while the pool is
+warm (see "Threads just under the serial cutoff"). Dispatch A/B, 8
+alternated rounds: f32 1x700x700 2.2x, 1x300x2000 2.6x, 1x1000x1000 1.5x;
+f64 1x1000x500 5.8x, 1x1024x256 3.1x; bf16 1x300x2000 4.3x, 1x1100x1100
+2.4x, 1x4100x4096 1.28x. Aligned shapes (1x4096x4096, 1x11008x4096) level.

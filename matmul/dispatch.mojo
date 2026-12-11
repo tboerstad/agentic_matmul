@@ -690,7 +690,13 @@ def matmul_dispatch[
                 nopack_gemm[dtype, 6, 2](c, a, b)
                 return
 
-    if m * n * k < (1 << 19):
+    # One row runs the threaded GEMV from 2^18 while the pool is warm (see
+    # the tiny band above): f32 1x512x512 50 -> 82 GFLOPS, 1x700x700 2.3x,
+    # f64 1x700x700 5x (the serial 6x2 tile wastes five of its six rows
+    # there). Below 2^18 serial held (1x512x256 0.64x).
+    if m * n * k < (1 << 19) and not (
+        m == 1 and m * n * k >= (1 << 18) and pool_is_warm()
+    ):
         serial_gemm[dtype, 6, 2](c, a, b)
     elif m == 1:
         decode_gemv(c, a, b)

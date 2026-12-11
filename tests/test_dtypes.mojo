@@ -115,6 +115,10 @@ def main() raises:
     check[DType.bfloat16](33, 47, 51, 0.02)     # tiny serial (odd dims)
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
+    check[DType.float32](1, 777, 1029, 1e-4)    # GEMV, line-aligned chunks, N tail
+    check[DType.float64](1, 1100, 1100, 1e-9)   # GEMV, line-aligned chunks, f64
+    check[DType.bfloat16](1, 300, 2000, 0.02)   # GEMV, 4 chunks of 80 cols, last short
+    check[DType.float32](1, 50, 12000, 1e-4)    # GEMV, N under one line per worker
     check[DType.bfloat16](4, 2048, 512, 0.02)   # small batch (MR = M = 4)
     check[DType.bfloat16](128, 16, 512, 0.02)   # thin-N M-parallel no-pack
     check[DType.bfloat16](128, 50, 512, 0.02)   # thin-N with a masked N tail
