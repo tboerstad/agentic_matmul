@@ -18,7 +18,7 @@ follows.
 from matmul.tile import Tile
 from std.collections import InlineArray
 from std.sys import CompilationTarget
-from std.sys.intrinsics import prefetch, PrefetchOptions
+from std.sys.intrinsics import masked_store, prefetch, PrefetchOptions
 
 
 @always_inline
@@ -139,6 +139,35 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
                         var v = self.acc[mr * Self.NR_VECS + nr]
                         for e in range(cols - col0):
                             row[col0 + e] = v[e].cast[sdtype]()
+
+    @always_inline
+    def store_masked_vec[
+        sdtype: DType, org: MutOrigin
+    ](self, c: Tile[sdtype, org], rows: Int, cols: Int):
+        """`store_masked` with the ragged vector written as one masked store.
+        The scalar loop runs a variable-index extract per element, which
+        showed on the no-pack thin-N tail (f32 4096x13x300 1.13-1.33x,
+        300x31x31 1.5x). The packed kernels keep `store_masked`: on them this
+        read 0.96-0.97x (f32 500^3, 700^3)."""
+        var lane = SIMD[DType.int32, Self.NELTS]()
+        comptime for e in range(Self.NELTS):
+            lane[e] = Int32(e)
+        comptime for mr in range(Self.MR):
+            if mr < rows:
+                var row = c.row(mr)
+                comptime for nr in range(Self.NR_VECS):
+                    var col0 = nr * Self.NELTS
+                    if col0 + Self.NELTS <= cols:
+                        row.store(
+                            offset=col0,
+                            val=self.acc[mr * Self.NR_VECS + nr].cast[sdtype](),
+                        )
+                    elif col0 < cols:
+                        masked_store[Self.NELTS](
+                            self.acc[mr * Self.NR_VECS + nr].cast[sdtype](),
+                            row + col0,
+                            lane.lt(SIMD[DType.int32, Self.NELTS](Int32(cols - col0))),
+                        )
 
 
 # --- The two operands of one K-step ----------------------------------------
