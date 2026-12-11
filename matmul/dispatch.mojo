@@ -825,6 +825,22 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        # f64 6-16 rows, N 256-800, deep K: the few-row routes (column
+        # split, no-pack K split) ran at 40-100 GFLOPS here (6x519x5912 was
+        # 0.79x of torch), where 24+ rows reach 150. The packed K split
+        # packs each core's quarter of B per panel and keeps the full
+        # 6-row tile busy: 6x300x4000 1.6x, 10x300x9000 1.75x, 16x300x4000
+        # 1.8x, 10x519x9000 1.5x, 6x519x6000 1.35x, 16x800x4000 1.44x
+        # (in-process A/B). 24 and 32 rows read level, N=1024 and up lost
+        # (8x1024x3000 0.90x), and so did K = 2500 at N = 300 (0.74-0.82x).
+        if (
+            6 <= m <= 16 and 256 <= n <= 800
+            and (k >= 4000 or (k >= 2500 and n >= 400))
+        ):
+            packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](c, a, b)
+            return
+
     comptime if (
         dtype == DType.float32 or dtype == DType.float64
     ) and not _IS_16_REG:

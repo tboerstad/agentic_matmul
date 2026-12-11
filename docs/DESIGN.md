@@ -2202,3 +2202,18 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+## f64 6-16 rows, N 256-800, deep K: packed K split
+
+The f64 few-row routes (column split, no-pack K split) ran at 40-100 GFLOPS
+on 6-16 rows with N 256-800 and a deep K, where 24 rows already reach 150
+(6x519x5912 was 0.79x of torch). The packed K split keeps the full 6-row tile
+busy on each core's quarter of K. Route: 6-16 rows, N 256-800, K >= 4000 (K
+>= 2500 from N=400). In-process it read level at 24 and 32 rows, lost at
+N=1024 and up (8x1024x3000 0.90x), and lost at K=2500 with N=300 (0.74-0.82x).
+
+Alternated built binaries vs main (A/A copy), 30 random shapes, 4-20 rows,
+N 200-1000, K 2000-10000: 7x275x7165 1.90x, 16x297x8924 1.83x, 9x320x8005
+1.72x, 13x391x6277 1.48x, 9x548x8724 1.35x, 11x591x9843 1.31x, 7x435x7037
+1.19x, 14x474x8089 1.12x. Three flags off the route (5x639x8571,
+7x950x2659, 20x758x3245) read 0.99-1.02 on 12 rounds.
