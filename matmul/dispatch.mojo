@@ -675,8 +675,7 @@ def _tall_k[
             # 192 to 300 rows on a narrow N split K too: the packed path's
             # 4*NELTS-wide j-tiles give each core one or two (N=320 is 5 of
             # them on 4 cores), and the K split shares out evenly. f32
-            # 192x192x4000 1.85x, 230x320x6000 1.65x, 256x384x4000 1.48x,
-            # 300x640x6000 1.19x; f64 192x320x3000 1.51x, 230x448x6000 1.29x,
+            # 230x320x6000 1.65x, 256x384x4000 1.48x, 300x640x6000 1.19x; f64 192x320x3000 1.51x, 230x448x6000 1.29x,
             # 256x640x4000 1.13x (in-process A/B). N=256 and N=512 from 256
             # rows stay packed (f32 256x256x6000 0.89x, f64 300x512x4000
             # 0.93x), as do f64 past 256 rows (300x384x6000 0.93x) and K

@@ -2193,7 +2193,7 @@ From 192 rows the tall-K packed path uses 4*NELTS-wide j-tiles, so N up to
 packed K split above shares out evenly here too. Route: 192-300 rows (f32) or
 192-256 rows (f64), N <= 640, K >= 3073 (f32) or 3000 (f64). From 256 rows,
 N=256 and N=512 stay packed (f32 256x256x6000 0.89x in-process), and so does
-N < 320. Alternated built binaries vs the previous route (A/A copy), 30
+N < 320. N <= 192 never reaches `_tall_k` (the `n <= 192` branch takes it). Alternated built binaries vs the previous route (A/A copy), 30
 random shapes, 185-310 rows: f32 223x268x3949 1.92x, 216x277x8425 1.76x,
 226x307x6296 1.71x, 252x513x9590 1.49x, 214x591x3636 1.38x; f64 223x268x3949
 1.55x, 216x277x8425 1.54x, 224x390x3971 1.41x. None below 0.97 (A/A spread
