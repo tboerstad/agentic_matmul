@@ -2015,3 +2015,17 @@ the K split at any K, other N the column split as before. Dispatch A/B vs
 158, 10 rounds with an A/A copy: 12x1024x1024 1.82x, 8x768x1024 1.77x,
 12x768x700 1.50x, 12x768x1024 1.46x (0.71x of torch before), 16x768x1024
 1.38x, 16x1024x700 1.31x. f64 is unchanged.
+
+## f32 M >= N with B under 512 KB: no-pack M split
+
+PR 138 sent f32 boxes with M < N < 256 and B up to 512 KB to the M-split
+no-pack kernel. With M at or above N (N up to 256) B still sits in every
+core's L2, and the packed routes those shapes took (`_small_box` /
+`_square_ish`) split two to four j-tiles over four cores and packed B.
+They now take `nopack_gemm[6,4]` too. Dispatch A/B vs 159, 10 rounds with
+an A/A copy: 1000x200x600 1.27x, 500x200x600 1.26x (torch ~510 GFLOPS,
+ours 424 -> 532), 200x200x600 1.23x, 800x160x800 1.17x, 1000x256x400
+1.12x, 256x256x512 1.10x, 600x256x512 1.09x, 300x256x500 1.08x. Level:
+128x200x600, 500x192x700, 2000x200x300, 4000x200x150, 130x140x3000. A
+600 KB B lost on this kernel (500x250x600, 600x300x700). Idea from a
+Fable consult (it pointed at the j-tile imbalance on 500x200x600).

@@ -179,6 +179,7 @@ def main() raises:
     check[DType.float64](7, 512, 513, 1e-9)     # f64 4 KB B stride: K split
     check[DType.float32](12, 768, 1023, 1e-3)   # f32 N in 256 steps, B 3 MB: column split
     check[DType.float32](13, 1024, 1001, 1e-3)  # f32 B rows 4 KB apart, 9-16 rows: K split
+    check[DType.float32](501, 199, 601, 1e-3)   # f32 m >= n, B < 512 KB: no-pack M split
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails
