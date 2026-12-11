@@ -210,12 +210,27 @@ def _thin_n[
         else:
             nopack_gemm[dtype, 6, 2](c, a, b)
     else:
-        if n < 2 * NELTS:
+        if n < NELTS and NELTS == 16:
+            # f32 N < 16, one masked vector: 12 rows of chains instead of 6
+            # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
+            nopack_gemm[dtype, 12, 1](c, a, b)
+        elif n <= NELTS:
             nopack_gemm[dtype, 6, 1](c, a, b)
         elif n % (4 * NELTS) == 0:
             nopack_gemm[dtype, 6, 4](c, a, b)
         else:
-            nopack_gemm[dtype, 6, 2](c, a, b)
+            # A ragged N runs its last n % NR columns on a masked tile of
+            # just the vectors they need, so a wider NR costs nothing there.
+            # Measured against 6x2 (f32 6x1 for N < 32, two 6-chain passes):
+            # f32 10x2 +15% (3000x30x3000 374 -> 430 GFLOPS, MKL 428), 12x2
+            # spills; f64 6x4 +10-20%.
+            comptime if NELTS == 8:
+                if n == 2 * NELTS:
+                    nopack_gemm[dtype, 6, 2](c, a, b)
+                else:
+                    nopack_gemm[dtype, 6, 4](c, a, b)
+            else:
+                nopack_gemm[dtype, 10, 2](c, a, b)
 
 
 @always_inline
