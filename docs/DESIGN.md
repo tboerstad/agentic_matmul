@@ -2059,3 +2059,13 @@ vs 161, 8 rounds: f32 3000x40x2500 1.43x (359 -> 514 GFLOPS, torch ~415),
 1.48x, 129x40x640 1.44x; f64 3000x20x2500 1.33x, 3000x18x2000 1.31x,
 1000x17x1000 1.34x, 500x20x640 1.35x, 4096x20x300 1.30x. Idea from a
 Fable consult.
+
+## Thin N, f32 41-48 columns: 9x3 tile
+
+f32 N 41-48 ran on 10x2 with the third vector as a second pass over A.
+`nopack_gemm[9,3]` covers all three vectors in one pass (27 accumulators).
+Dispatch A/B vs 162, 8 rounds with an A/A copy: 3000x48x2000 1.22x,
+3000x44x2000 1.22x, 1000x41x1000 1.21x, 500x48x640 1.23x, 129x48x640
+1.25x, 20x48x3000 1.32x, 4096x45x300 1.19x; N = 40 and 49 unchanged. f64
+measured mixed at N 21-24 (9x3 spilled there), and f32 N 49-63 gained
+under 10% on a three-plus-half tile, so both keep their routes.
