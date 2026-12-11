@@ -1624,6 +1624,8 @@ the square-ish path: f32 513x515x517 1.45x (358 -> 520 GFLOPS), 300x310x320
 level (6 alternated rounds, 4-core Emerald Rapids). Near-squares with
 N >= K keep the wide-N path, which measured slightly ahead there
 (400x420x400 0.87-0.90x when moved). bf16 runs on AMX and is unaffected.
+16-register (AVX2) targets keep the old routing: there it measured mixed
+(300x310x320 1.14x, 256x280x300 0.92x).
 
 Note on PR 130 (small bf16 AMX): the first AMX call in a process pays the
 one-time tile permission and setup, about 100-140 us; a small shape can now
