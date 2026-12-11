@@ -181,6 +181,9 @@ def main() raises:
     check[DType.float32](13, 1024, 1001, 1e-3)  # f32 B rows 4 KB apart, 9-16 rows: K split
     check[DType.float32](501, 199, 601, 1e-3)   # f32 m >= n, B < 512 KB: no-pack M split
     check[DType.float32](23, 2001, 41, 1e-3)    # f32 few rows, wide N, shallow K: column split
+    check[DType.float32](301, 37, 641, 1e-3)    # f32 N 33-40: 2.5-vector tile, masked half
+    check[DType.float32](70, 40, 300, 1e-3)     # f32 N = 40, short row band
+    check[DType.float64](101, 19, 333, 1e-9)    # f64 N 17-20: 2.5-vector tile
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails

@@ -2046,3 +2046,16 @@ vs 160, 14 rounds with an A/A copy: 20x2000x40 1.47x, 24x800x200 1.32x
 (0.85x of torch before), 24x1200x256 1.30x, 32x800x256 1.28x,
 24x3000x128 1.10x; 30x3000x64 and 32x1500x150 level. Idea from a Fable
 consult.
+
+## Thin N, 2.5 vectors: two full and one half-width accumulator per row
+
+`_zy_block` takes NZ full-width vectors per row (default 1). With NZ = 2
+it covers f32 N 33-40 (f64 17-20) on 9 rows (27 accumulators), where the
+10x2 tile ran the last 8 columns as a second K pass on a quarter-full
+masked vector: 30 full FMAs per K step where 2.5 vectors' worth need 25,
+plus a second read of A. 9 rows measured ahead of 8 and 6. Dispatch A/B
+vs 161, 8 rounds: f32 3000x40x2500 1.43x (359 -> 514 GFLOPS, torch ~415),
+3000x36x2000 1.45x, 1000x33x1000 1.49x, 500x40x640 1.52x, 4096x40x300
+1.48x, 129x40x640 1.44x; f64 3000x20x2500 1.33x, 3000x18x2000 1.31x,
+1000x17x1000 1.34x, 500x20x640 1.35x, 4096x20x300 1.30x. Idea from a
+Fable consult.

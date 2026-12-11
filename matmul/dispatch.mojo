@@ -296,6 +296,19 @@ def _thin_n[
             # 2-6% ahead of 10. f64 runs the same tile at 8 + 4 lanes for
             # N 9-12: 2000x12x2000 1.4x, 777x12x640 1.9x, 4096x12x300 1.3x.
             nopack_zy_gemm[dtype, 12](c, a, b)
+        elif (
+            (dtype == DType.float32 or dtype == DType.float64)
+            and NELTS >= 8
+            and 2 * NELTS < n <= 2 * NELTS + NELTS // 2
+        ):
+            # The same idea one vector wider: two full vectors and a half one
+            # per row cover 33-40 f32 columns (f64 17-20), where 10x2 ran the
+            # last 8 columns as a second K pass on a quarter-full vector
+            # (Fable consult). 9 rows (27 accumulators) measured ahead of 8
+            # and 6: f32 3000x40x2500 359 -> 514 GFLOPS (torch ~415),
+            # 1000x33x1000 1.49x, 500x40x640 1.52x, 4096x40x300 1.48x; f64
+            # 3000x20x2500 1.33x, 1000x17x1000 1.34x, 500x20x640 1.35x.
+            nopack_zy_gemm[dtype, 9, NZ=2](c, a, b)
         else:
             # A ragged N runs its last n % NR columns on a masked tile of
             # just the vectors they need, so a wider NR costs nothing there.
