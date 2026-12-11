@@ -737,7 +737,11 @@ def matmul_dispatch[
             )
         )
         and (
-            k * n * size_of[Scalar[dtype]]() <= (1 << (22 if m <= 4 else 21))
+            k * n * size_of[Scalar[dtype]]()
+            <= (1 << (22 if (m <= 4 or dtype == DType.float64) else 21))
+            # f64 keeps the 4 MB bound at 5-8 rows too (the same element
+            # count as f32's 2 MB): 5x1000x500 1.6x, 8x640x512 1.5x over
+            # the packed routes.
             # f64, 2 rows with a bigger B but a K too shallow for the K
             # split (see above): the MR = 2 packed tile ran 2x3000x192 at
             # 40 GFLOPS (torch ~100), the column split 2x faster. f32
