@@ -211,8 +211,9 @@ def amx_shape_ok(m: Int, n: Int, k: Int) -> Bool:
     # 1.3-11x faster (2048x777x2 16 -> 170 GFLOPS, 4096x512x4 1.3x). At
     # K = 8-15 AMX still won on a big C and lost on a small one
     # (640x255x8 0.39x, 2048x777x8 level, 1000x1000x12 1.45x ahead), so
-    # there it needs M * N >= 2^19.
-    if k < 8 or (k < 16 and m * n < (1 << 19)):
+    # there it needs M * N >= 2^19, or 2^18 from K = 12 (48x8000x12 kept
+    # AMX 1.1-1.5x ahead, 63x4096x15 lost it 0.55x).
+    if k < 8 or (k < 16 and m * n < (1 << (18 if k >= 12 else 19))):
         return False
     # 8 rows with N up to 640 and B within the column-split kernel's 2 MB
     # bound: AMX packs all of B for 8 rows, and the column split ran
