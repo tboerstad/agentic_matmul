@@ -245,6 +245,7 @@ def _thin_n[
             nopack_gemm[dtype, 6, 4](c, a, b)
         elif (
             (dtype == DType.float32 or dtype == DType.float64)
+            and NELTS >= 8  # AVX-512 widths; NEON's 2-4 lanes untested
             and n <= NELTS + NELTS // 2
         ):
             # 17-24 columns on a 16 + 8 lane tile: an 8-lane FMA takes one
