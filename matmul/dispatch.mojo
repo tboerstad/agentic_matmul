@@ -828,10 +828,11 @@ def matmul_dispatch[
         # there, and at 1024 for 9-16 rows (16x2000x700 0.80-1.08x). An N in whole 256-column steps splits evenly into the packed
         # kernel's j-tiles, and the column split lost it (16x1024x1024
         # 0.60x); with a deep K the K split still wins (32x512x2000 1.44x).
-        if k >= 2 * n:
-            ksplit_gemm[dtype, 6, 4](c, a, b)
-        else:
-            nopack_ncols_gemm[dtype, 8, 3](c, a, b)
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            if k >= 2 * n:
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+                return
+        nopack_ncols_gemm[dtype, 8, 3](c, a, b)
     elif m <= 5:
         _small_batch(c, a, b)
     elif n <= 8 * NELTS and (
