@@ -1927,3 +1927,21 @@ rounds with an A/A copy: f32 300x128x4096 1.86x, 300x128x8192 1.48x,
 1000x100x3000 1.36x, 640x128x3000 1.28x; f64 3000x64x4096 2.38x,
 300x64x4096 2.20x, 640x64x3000 1.69x, 1000x48x4096 1.48x; the three
 flagged shapes and 64-256 rows route as before.
+
+## f32 small-M wide boxes: column split
+
+Past the f32 small wide box (N up to 512, B up to 512 KB, which takes
+`nopack_gemm[6,4]`), shapes with 9 to 64 rows, M < N, and B up to 2 MB
+went to the packed routes, which pay a B pack for few rows. They now take
+the column-split no-pack kernel `nopack_ncols_gemm[8,3]` for N under 512,
+or N under 1024 at up to 16 rows. Dispatch A/B, 6 alternated rounds:
+16x300x640 1.97x, 9x300x300 2.08x, 32x500x640 1.48x, 16x1000x500 1.42x,
+48x300x640 1.29x, 64x500x1000 1.28x, 64x300x200 1.15x. N = 512 and 1024
+stay packed (they split into whole 128-wide j-tiles per core: 64x512x1024
+and 32x512x512 lost with the column split), as do wider N and more rows
+(48x2048x200 0.86x, 100x300x200 0.84x before the gate).
+
+Review found f32 16x512x1000 at 0.78x: N = 512 with B near the 2 MB cap.
+N in whole 512-column steps now takes the column split only up to a
+1.5 MB B (16x512x1000 back to level; 16x512x768 1.20x and 16x768x600
+1.30x kept).
