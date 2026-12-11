@@ -935,8 +935,8 @@ def matmul_dispatch[
         # 1.25 MB B the packed routes held (24x500x256, 200x255x127).
         # Up to 32 rows the column split also won past N = 384, to a 2 MB B
         # (where the few-rows split route takes over): 24x800x200 1.2x,
-        # 9x1000x200 1.5x, 16x1500x100 1.25x, 16x640x400 1.35x, 24x2048x64
-        # 1.3x; 32x1024x200 and 64x800x200 level. N in whole 512-column
+        # 9x1000x200 1.5x, 16x1500x100 1.25x, 16x640x400 1.35x; 64x800x200
+        # level. N in whole 512-column
         # steps puts B's rows 4 KB apart, and the column split's walk down
         # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
         # 0.68x), so those stay packed.
