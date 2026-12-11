@@ -97,6 +97,8 @@ def main() raises:
     check(1000, 100, 1000)  # mid N on the 2D pack-B-only grid
     check(5, 193, 777)      # few rows, column-parallel no-pack
     check(8, 640, 513)      # few rows, column-parallel, K tail
+    check(33, 16, 1500)     # 9-63 rows, M-parallel no-pack
+    check(20, 40, 3001)     # 9-63 rows, ragged N, K tail
     check(301, 150, 517)    # mid N 2D grid, M/N/K tails
     check(37, 50, 3001)   # K-split, M/N/K tails
     check(300, 1100, 1100)

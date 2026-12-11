@@ -123,6 +123,8 @@ def main() raises:
     check[DType.float32](5, 193, 777, 1e-4)
     check[DType.float32](7, 127, 640, 1e-4)
     check[DType.float32](3, 1000, 999, 1e-4)
+    check[DType.float32](33, 16, 1500, 1e-4)   # 9-63 rows, M-parallel no-pack
+    check[DType.float32](12, 50, 2001, 1e-4)   # 9-63 rows, ragged N, K tail
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](256, 128, 512, 0.02)  # small box, no-pack keeper
     check[DType.bfloat16](300, 300, 300, 0.02)  # 2D-grid pick, M/N tails
