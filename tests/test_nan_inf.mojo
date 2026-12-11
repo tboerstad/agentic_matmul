@@ -21,11 +21,10 @@
 # accuracy is tests/test_dtypes.mojo's job.
 #
 # The f16 cancellation check (partial sums past 65504 whose total is
-# small) only reports: the f16 routes still keep a running
-# sum in f16 (native avx512fp16 accumulation, or the K-panel partial
-# parked in the f16 C on the widened routes) and overflow to Inf there.
-# The ACCURATE precision mode (f32 accumulation for f16) fixes that; then
-# flip F16_CANCEL_ENFORCED to True.
+# small) is enforced: under the default Precision.ACCURATE every f16 route
+# accumulates in f32, and the packed kernel keeps K-panel partials in an
+# f32 staging copy, so no partial sum overflows. (Precision.FAST keeps
+# f16 accumulation on avx512fp16 targets and can overflow by design.)
 #
 # Run from the repo root: mojo -I . tests/test_nan_inf.mojo
 from matmul import Matrix, matmul_dispatch
@@ -33,7 +32,7 @@ from std.math import abs
 from std.utils.numerics import inf, isinf, isnan, nan
 
 
-comptime F16_CANCEL_ENFORCED = False
+comptime F16_CANCEL_ENFORCED = True
 
 
 def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
@@ -161,7 +160,6 @@ def main() raises:
     shapes[DType.float64](1e-9)
     shapes[DType.float32](1e-4)
     shapes[DType.bfloat16](0.03)
-    # Loose: native f16 accumulation drifts with K (see test_dtypes).
     shapes[DType.float16](0.12)
 
     print("=== f16 partial-sum overflow (cancelling sums) ===")
