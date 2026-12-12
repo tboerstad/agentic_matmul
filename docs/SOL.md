@@ -8,6 +8,12 @@ low-precision ideas below. All compute and bandwidth ceilings here are
 microbenchmarks in `sol/` (`bash sol/run.sh`). Re-measure on your machine
 before comparing; every number is hardware- and even boot-specific.
 
+This file says how fast a shape could go. docs/MODEL.md says how fast each
+kernel does go and why: a cycle-per-cache-line model of the machine that
+splits a shape's time into the FMA limit, tile loss, A, B and C traffic,
+pack, straggle and launch, and is checked against the running code by
+`bench/model.mojo`.
+
 ## Compute SOL: measured FMA peak beats the paper formula
 
 The paper formula in AGENTS.md uses the base clock:

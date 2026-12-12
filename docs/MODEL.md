@@ -137,6 +137,33 @@ it falls as `1 / sqrt(T)`. DRAM-bound work is exempt in proportion to its
 DRAM share (the bandwidth is one shared pool: a worker that falls behind
 leaves more of it to the others).
 
+### A worked example
+
+sq2048 f64 on the quiet Machine B preset (2.42 GHz, `tile_eff` 0.985). Dispatch
+runs pack-B-only at KC = 2048, TILE_N = 32, so each of the 4 workers owns 512
+columns.
+
+| Term | Count | Cost in cycles | Cycles |
+|---|---|---|---|
+| K-steps | (2048 / 6) x (512 / 32) x 2048 = 11.2M | 12 / 0.985 + 0.75 A lines x 0.3 = 12.4 | 138.7M |
+| Tile calls | (2048 / 6) x (512 / 32) x 1 panel = 5,461 | 80 + 24 C lines x 5 = 200 | 1.1M |
+| Pack B | 2048 x 512 x 8 / 64 = 131,072 lines | 12.5 (from L3, no hop cost) | 1.6M |
+| Total | | | 141.4M |
+
+B adds nothing per K-step: its slab is 2048 x 32 x 8 = 512 KB, under half of
+the 2 MB L2 (rule 1). A is 32 MB and streams from L3, but sparsely (rule 3).
+The footprint is 96 MB of a 260 MB L3, so nothing comes from DRAM (rule 2).
+141.4M cycles at 2.42 GHz is 58 ms, and 2 x 2048^3 flops in 58 ms is 294
+GFLOPS against 302 documented. The FMAs alone are 11.2M x 12 = 134M cycles,
+so the shape runs at 95% of the port limit, and nearly all of the gap is
+`tile_eff`.
+
+Change one input and the same table gives the other shapes. Prefill (M = 96,
+KC = 256) has eight K panels, so eight times the calls per K-step and C tiles
+that come back from L3 each panel, and a pack fixed by K x N while the
+K-steps shrink with M. Decode has no tile at all: its time is lines of B
+times the cost of a line.
+
 ## 5. What the model explains
 
 Each line is a finding from README.md, docs/SOL.md or docs/DESIGN.md and the
@@ -318,6 +345,10 @@ at 8.6%.
   thrashes L1 and L2 sets. 1 x 32768 x 2048 ran a third slower than the
   model predicts; 1 x 30000 x 2048 is within 12 to 22%, the weakest of the
   GEMV rows (a B of twice the L3 is where the DRAM cost is extrapolated).
+- **Narrow dtypes.** The harness calibrates f64 and f32. bf16 and f16 routes
+  that compute in f32 are traced with their storage and compute widths, but
+  the widening no-pack and K-split f16 routes copy their operands to f32
+  first, and that copy has no term in the model yet.
 - **Other machines.** `measure_machine` runs anywhere the library builds, with
   the tile the target uses (`MR`, `NR_VECS` parameters; 6x4 on AVX-512). The
   Haswell preset is derived from that box's documented peaks and is

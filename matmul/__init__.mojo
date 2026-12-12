@@ -15,6 +15,9 @@ Everything else is internal layering:
   * `matrix.mojo` / `tile.mojo`  the data types the kernels speak in
   * `cpu_cache.mojo`    cpuid cache-size detection (memoized)
   * `sol.mojo`          speed-of-light self-measurement for the benchmarks
+  * `model.mojo`        the hardware model: machine parameters and time prediction
+  * `calibrate.mojo`    measures the model's machine parameters in process
+  * `trace.mojo`        records the kernel and geometry dispatch picked
 """
 
 from matmul.dispatch import matmul_dispatch

@@ -94,6 +94,10 @@ See docs/SOL.md for the speed-of-light analysis (measured FMA peak and memory
 bandwidth ceilings, per-shape rooflines, % of SOL standings, and five
 prioritized ideas for the next agents).
 
+See docs/MODEL.md for the hardware model: why each shape runs as fast as it
+does, as arithmetic. SOL says how far a shape is from the wall; the model says
+which term is in the way (see "Performance model" below).
+
 ## Results
 
 Peak GFLOPS by hardware (higher is better):
@@ -131,10 +135,13 @@ matmul/           the library (a Mojo package)
   cpu_cache.mojo    memoized cpuid L2/L3 detection
   workspace.mojo    Scratch, reusable 64-byte aligned pack workspace
   sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
-bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
+  model.mojo        the hardware model: Machine parameters and predict()
+  calibrate.mojo    measure_machine: calibrates a Machine on the box it runs on
+  trace.mojo        records the kernel and geometry dispatch picked (the Route)
+bench/            benchmarks (focus.mojo, sweep.mojo, model.mojo, linalg_baseline.mojo, sota.py)
 tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf)
 examples/         demo.mojo, the post-setup smoke test
-docs/             DESIGN.md, SOL.md, COMPARISON.md
+docs/             DESIGN.md, SOL.md, MODEL.md, COMPARISON.md
 sol/              C speed-of-light tools (FMA peak + memory bandwidth)
 ```
 
@@ -225,6 +232,57 @@ it (see the comment in `matmul_dispatch` for the authoritative table):
   wide-N band keeps `SHARED_A` for the widened dtypes); see docs/DESIGN.md.
 
 Tunable parameters (tile MR×NR, KC, KU) are hardware-specific — see notes below.
+
+## Performance model
+
+`docs/MODEL.md` formalizes the hardware so that a shape's speed can be
+computed, and the findings below follow from one formula. A GEMM's time is the
+fixed cost of its FMAs plus the cost of moving cache lines:
+
+```
+cycles = K-steps x (tile / tile_eff + A lines x a + B lines x b)
+       + tile calls x (call + C lines x c)
+       + packed lines x pack
+wall   = straggle x cycles / GHz + fork
+```
+
+- **Counts are exact.** One K-step of the 6x4 AVX-512 tile is 24 FMAs (12
+  cycles on two FMA ports), 4 lines of B and 0.75 lines of A. Each tile call
+  loads and stores 24 lines of C. The shape and the blocking dispatch picked
+  (tile, KC, TILE_N, packed A or source A) give the number of K-steps, calls
+  and packed lines.
+- **Costs are the machine.** About twenty numbers, all in core cycles per
+  64-byte line: what a line costs for each kind of access (dense B stream,
+  sparse A rows, C tile, pack, GEMV stream) from L2, L3 and DRAM, plus the
+  clock, the cache sizes, the thread launch cost and how far the slowest
+  worker lags. `matmul/calibrate.mojo` measures them in about a second with
+  the repo's own micro-kernel and pack routine. Cycles, because GFLOPS swing
+  20% with turbo on these VMs while a loop's cycle count does not.
+- **Three residency rules pick the cost.** A stream is free while a core
+  touches under half of L2 between two visits to the same line. Beyond L2 the
+  DRAM share grows with the problem's footprint against the L3. A sparse
+  stream (A) is hidden by the prefetcher; a dense one (B, the pack) pays full
+  price.
+
+Worked example, sq2048 f64 on the quiet Machine B boot, per worker:
+11.2M K-steps x 12.4 cycles + 5,461 calls x 200 + 131,072 packed lines x 12.5
+= 141M cycles = 58 ms at 2.42 GHz = 294 GFLOPS (documented: 302). The FMAs
+alone are 134M cycles, so the shape runs at 95% of the port limit.
+
+```bash
+mojo build -I . -o /tmp/model bench/model.mojo
+/tmp/model              # f64: calibrate, measure, predict, split the time by cause
+/tmp/model --dtype f32
+/tmp/model --machine    # only this machine's parameters
+/tmp/model --preset     # predict the documented quiet Machine B table, nothing timed
+```
+
+Accuracy: the documented quiet Machine B standings are reproduced to a median
+of 2.9% (worst 8.6%, three preset numbers fitted). On a noisy shared VM the
+model lands at that machine's noise floor (median 5 to 9% across runs, with
+the measurement itself moving 5 to 15% between epochs). Shapes under 0.1 ms
+are launch-jitter territory. docs/MODEL.md has the parameter table, the
+per-kernel formulas, what each documented finding maps to, and the limits.
 
 ## Current standing vs `linalg.matmul`
 
@@ -454,6 +512,7 @@ mojo -I . bench/focus.mojo               # JUDGE A CHANGE: mean ± stdev + 2σ v
 mojo -I . bench/focus.mojo --quick       # fast single-epoch sanity check (NOT for judging)
 python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
 bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
+mojo build -I . -o /tmp/model bench/model.mojo && /tmp/model  # hardware model: predicted vs measured, time split by cause
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
