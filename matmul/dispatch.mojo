@@ -265,6 +265,19 @@ def _small_batch[
 
 
 @always_inline
+@always_inline
+def _thin_kblock[dtype: DType](k: Int, n: Int) -> Bool:
+    """f64 thin N on the M-parallel no-pack kernel with B past 1 MB: run it
+    in 1024-deep K panels. Without them every 6-row block streams all of B,
+    which falls out of L2 next to the streaming A rows: f64 2145x40x4656
+    ran 139 GFLOPS (torch 244) and 600x64x9000 70. With the panels the band
+    sweeps all its rows over one 512 KB panel of B at a time: 1.5x and 3.4x
+    there (in-process A/B)."""
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        return k * n * size_of[Scalar[dtype]]() > (1 << 20)
+    return False
+
+
 def _thin_n[
     dtype: DType, FAST: Bool = False
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -320,7 +333,10 @@ def _thin_n[
         elif n <= NELTS:
             nopack_gemm[dtype, 6, 1, FAST=FAST](c, a, b)
         elif n % (4 * NELTS) == 0:
-            nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+            if _thin_kblock[dtype](a.cols, n):
+                nopack_gemm[dtype, 6, 4, FAST=FAST, KC=1024](c, a, b)
+            else:
+                nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
         elif (
             (dtype == DType.float32 or dtype == DType.float64)
             and NELTS >= 8  # AVX-512 widths; NEON's 2-4 lanes untested
@@ -366,9 +382,34 @@ def _thin_n[
             comptime if NELTS == 8:
                 if n == 2 * NELTS:
                     nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+                elif _thin_kblock[dtype](a.cols, n):
+                    nopack_gemm[dtype, 6, 4, FAST=FAST, KC=1024](c, a, b)
                 else:
                     nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
             else:
+                # f32 past 3 vectors: the 10x2 tile sweeps N in 32-column
+                # passes, and the 6x4 tile (64 columns, 4 B vectors per
+                # 6 broadcasts) runs faster from N = 65: 128x72x800 1.13x,
+                # 700x68x600 1.09x, 1454x79x1224 1.10x, 3363x101x2365 1.13x
+                # (in-process A/B). N = 96 (3 full 32-wide passes) and
+                # N <= 64 read level on it. From 1024 rows the pack-B-only
+                # grid beats both for N <= 64 and N > 96, where its 64-wide
+                # panels split N with little waste: 3363x51x1224 1.28x,
+                # 1454x101x2365 1.29x, 3363x113x2365 1.35x. Below K = 256
+                # the grid's per-panel pack outweighs the sweep (5000x120x64
+                # 0.83x in review, 5000x100x16 0.37x), and 6x4 holds there.
+                comptime if dtype == DType.float32:
+                    var m = c.rows
+                    var k = a.cols
+                    if (
+                        m >= 1024 and n > 48 and (n <= 64 or n > 96)
+                        and 256 <= k and k * 4 * NELTS * 4 <= (1 << 21)
+                    ):
+                        pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+                        return
+                    if 64 < n and n != 96:
+                        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+                        return
                 nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
 
 
@@ -672,6 +713,24 @@ def _tall_k[
             # 280x300x1200 1.8x, 600x640x1600 1.2x, f64 1.1-1.6x. At
             # N >= 1024 it held level (256x1024x3072 0.94x, 900x1000x1100
             # 1.02x), so those keep the packed kernel.
+            # 192 to 300 rows on a narrow N split K too: the packed path's
+            # 4*NELTS-wide j-tiles give each core one or two (N=320 is 5 of
+            # them on 4 cores), and the K split shares out evenly. f32
+            # 230x320x6000 1.65x, 256x384x4000 1.48x, 300x640x6000 1.19x; f64 192x320x3000 1.51x, 230x448x6000 1.29x,
+            # 256x640x4000 1.13x (in-process A/B). N=256 and N=512 from 256
+            # rows stay packed (f32 256x256x6000 0.89x, f64 300x512x4000
+            # 0.93x), as do f64 past 256 rows (300x384x6000 0.93x) and K
+            # below 3000 (f32 256x384x3000 0.96x).
+            comptime big_m = 300 if dtype == DType.float32 else 256
+            comptime min_k = 3073 if dtype == DType.float32 else 3000
+            if (
+                192 <= m <= big_m and n <= 640 and k >= min_k
+                and (m < 256 or (n >= 320 and n % 256 != 0))
+            ):
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](
+                    c, a, b
+                )
+                return
             if k <= 3072:
                 if m < 192:
                     var tiles = ceildiv(n, 8 * NELTS)
@@ -825,12 +884,72 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        # f64 6-16 rows, N 256-800, deep K: the few-row routes (column
+        # split, no-pack K split) ran at 40-100 GFLOPS here (6x519x5912 was
+        # 0.79x of torch), where 24+ rows reach 150. The packed K split
+        # packs each core's quarter of B per panel and keeps the full
+        # 6-row tile busy: 6x300x4000 1.6x, 10x300x9000 1.75x, 16x300x4000
+        # 1.8x, 10x519x9000 1.5x, 6x519x6000 1.35x, 16x800x4000 1.44x
+        # (in-process A/B). 24 and 32 rows read level, N=1024 and up lost
+        # (8x1024x3000 0.90x), and so did K = 2500 at N = 300 (0.74-0.82x).
+        if (
+            6 <= m <= 16 and 256 <= n <= 800
+            and (k >= 4000 or (k >= 2500 and n >= 400))
+        ):
+            packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](c, a, b)
+            return
+
     comptime if (
         dtype == DType.float32 or dtype == DType.float64
     ) and not _IS_16_REG:
         if _ksplit_fits[dtype](m, n, k):
             ksplit_gemm[dtype, 6, 4](c, a, b)
             return
+        # Many rows on a narrow N (48-192 columns) with a B past the L2:
+        # the M-parallel thin routes stream all of B from L3 once per row
+        # block, and slow down as B grows (f32 432x79xK: 212 GFLOPS at
+        # K=4000, 109 at 10000). Split by K each core keeps its slice of B
+        # in L2. f32 (no-pack split, B 2-6 MB): 432x79x7000 2.9x,
+        # 700x144x7000 2.6x, 1400x192x7000 2.1x, 300x144x4000 1.3x, while
+        # 432x192x4000 read 0.98x. f64 (packed split, K >= 5000, from 128
+        # rows): 432x79x6000 2.1x, 700x144x6000 2.0x, 1400x100x7000 1.8x,
+        # 128x192x7000 1.6x; at K=4000 it lost (700x144x4000 0.83x), and so
+        # did N=50 (300x50x7000 0.81x).
+        var thin_b = k * n * size_of[Scalar[dtype]]()
+        comptime if dtype == DType.float32:
+            var l2 = l2_cache_size()
+            l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+            # Up to three quarters of the summed L2s: near the full sum the
+            # slices crowd out the partials (300x192x10900, B 8.4 MB:
+            # 0.76x in review), where 6.1 MB still won 1.6x. With K from 6000
+            # it pays from three quarters of the L2: the thin-N tile streams
+            # a B that just fits the L2 past A's long rows (3188x69x7333,
+            # B 2.0 MB, 1.31x, torch 1.5x ahead before; 1437x53x9715 1.52x,
+            # 728x64x8052 1.3x, 1103x67x6602 1.13x). Shallower K at that B
+            # lost (3104x119x2768 0.82x, 3603x174x2101 0.72x).
+            if (
+                m > 256 and 48 <= n <= 192
+                and (l2 < thin_b or (k >= 6000 and 4 * thin_b > 3 * l2))
+                and thin_b <= _split_b_max()
+                and ceildiv(k, 64) >= num_physical_cores()
+            ):
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+                return
+        else:
+            if m >= 128 and 64 <= n <= 192 and k >= 5000:
+                # Up to N = 128 and a 6 MB B the no-pack split ran ahead of
+                # the packed one (3188x69x7333 1.29x, 1000x64x8000 1.47x,
+                # 3000x100x6000 1.2x); wider N or a bigger B lost on it
+                # (442x185x5733 0.66x, 2246x71x14508 0.79x).
+                if n <= 128 and thin_b <= _split_b_max():
+                    ksplit_gemm[dtype, 6, 4](c, a, b)
+                    return
+                comptime NELTS_T = simd_width_of[dtype]()
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS_T, 512, 2, 8 * NELTS_T](
+                    c, a, b
+                )
+                return
         # 2-4 rows with a B past the column-parallel no-pack bound (4 MB):
         # every route here streams B from memory, and splitting K gives each
         # core a contiguous quarter of B's rows, read once, with only a
@@ -1168,6 +1287,25 @@ def matmul_dispatch[
         # at 448 (sq448 and 560x448x448 still win 1.14x and 1.31x). Taller boxes
         # (768x384x384, 1000x400x400) read level and keep the packed routes.
         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+    elif (
+        dtype == DType.float64
+        and not _IS_16_REG
+        and 64 <= m < n
+        and (k <= 14 or (m >= 480 and k <= 32))
+        and k * n * size_of[Scalar[dtype]]() <= (3 << 18)
+    ):
+        # f64 with K up to 32 and N above M: the wide-N path packs B for
+        # FMAs that take less time than writing C, and the M-parallel
+        # no-pack kernel over a B of a few hundred KB won: 732x1869x14
+        # 101 -> 170 GFLOPS (torch 173), 900x1700x8 2.2x, 1500x2500x12
+        # 1.8x, 2000x3000x16 1.35x, 2000x4000x24 1.1x.
+        # Under 480 rows K from 16 up lost (217x1626x32 0.86x, 150x1626x28
+        # 0.91x) while K up to 14 still won (64x1500x14 1.19x, 300x3000x13
+        # 1.15x). Past K = 32 it read level or lost (1000x1869x50 0.91x), and
+        # so did a B past 768 KB, which each 6-row block re-reads from L2
+        # (400x6000x24 0.89x, 500x8000x32 0.63x). The f32 shallow-K route
+        # above covers M >= N too; in f64 that read level (800x800x14).
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif _box_fits_l2[dtype, FAST=FAST](m, n, k):
         _small_box[FAST=FAST](c, a, b)
     elif n <= 192:
@@ -1197,7 +1335,28 @@ def matmul_dispatch[
                 # rows stay (f64 8192x100x256 0.68x, 200x70x5000 0.65x), and
                 # so does K past 4096, where the grid's single K panel spills
                 # (256x160x20000 0.72-0.77x, f64 300x129x8192 0.87x).
-                if 512 <= k <= 4096 and m >= 256:
+                #
+                # f64 takes the grid in three more bands where the packed
+                # fallback's 16-column j-tiles share out badly or its K
+                # panels thrash: K just past 4096 from 256 rows (1745x70x4184
+                # 62 -> 177 GFLOPS, 1745x150x4184 2.4x; at K = 7815 it lost,
+                # 0.5-0.6x); 100-255 rows at K 900-4500, where the packed
+                # path falls to 65-120 GFLOPS once K passes ~700 (shapes
+                # with a B past 1.25 MB and M x N <= 32K took the K split
+                # before reaching here): 200x72x1777 2.0x, 140x65x1378 2.0x,
+                # 254x88x1131 2.3x, 250x130x1181 2.0x; below K = 900 N=72
+                # lost (250x72x711 0.73x), and 64-99 rows held level or lost
+                # (64x72x1244 0.66x); and 64-255 rows with N >= 160 at K <= 4500
+                # (64x190x3000 1.44x, 180x190x4184 1.43x; N=150 at 64-100
+                # rows lost 0.76-0.94x). In-process A/B.
+                var f64_grid = False
+                comptime if dtype == DType.float64:
+                    f64_grid = (
+                        (m >= 256 and 4096 < k <= 5120)
+                        or (100 <= m < 256 and 900 <= k <= 4500)
+                        or (64 <= m < 256 and n >= 160 and 512 <= k <= 4500)
+                    )
+                if (512 <= k <= 4096 and m >= 256) or f64_grid:
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 else:
                     packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS, FAST=FAST](c, a, b)
