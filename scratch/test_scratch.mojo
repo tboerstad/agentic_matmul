@@ -156,7 +156,7 @@ def main() raises:
     var ws = Workspace()
     print("=== scratch kernels vs naive f64 reference and matmul_dispatch ===")
 
-    print("prefill kernel: K split, tile 5x(5Z), ku=2, kc=512, nc=80")
+    print("prefill kernel (schedule in scratch/cases.mojo)")
     check_f64(0, 96, 11008, 2048, ws)   # its own shape
     check_f64(0, 97, 1003, 515, ws)     # 2-row tail, 3 scalar columns, ragged K slices
     check_f64(0, 13, 130, 4100, ws)     # three K blocks per worker
@@ -164,7 +164,7 @@ def main() raises:
     check_f64(0, 5, 40, 1, ws)          # K = 1: a single worker
     check_f64(0, 3, 7, 9, ws)           # smaller than one tile
 
-    print("decode kernel: K split, tile 1x(15Z), ku=1, kc=512, nc=240")
+    print("decode kernel (schedule in scratch/cases.mojo)")
     check_f64(1, 1, 11008, 2048, ws)    # its own shape
     check_f64(1, 1, 11007, 2047, ws)    # ragged N and K
     check_f64(1, 1, 1000, 4500, ws)     # three K blocks per worker
@@ -172,7 +172,7 @@ def main() raises:
     check_f64(1, 1, 119, 5, ws)         # narrower than one tile, K < workers
     check_f64(1, 1, 1, 1, ws)
 
-    print("sq2048 kernel: N split, tile 6x(4Z), ku=4, kc=1024, nc=128, shared packed A, packed B")
+    print("sq2048 kernel (schedule in scratch/cases.mojo)")
     check_f64(2, 2048, 2048, 2048, ws)  # its own shape
     check_f64(2, 301, 259, 1500, ws)    # 1-row tail, 3-column panel, two K blocks
     check_f64(2, 65, 129, 1025, ws)     # 5-row tail, 1-column chunk, 1-deep K block
@@ -181,7 +181,7 @@ def main() raises:
     check_f64(2, 7, 33, 5, ws)
     check_f64(2, 1, 1, 1, ws)
 
-    print("sq512-f32 kernel: N split, tile 6x(4Z), ku=4, kc=128, nc=64, A in place, packed B")
+    print("sq512-f32 kernel (schedule in scratch/cases.mojo)")
     check_f32(512, 512, 512, ws)        # its own shape
     check_f32(513, 511, 257, ws)        # 3-row tail, 63-column panel, 1-deep K block
     check_f32(37, 200, 1000, ws)        # eight K blocks
@@ -189,7 +189,7 @@ def main() raises:
     check_f32(3, 3, 3, ws)
 
     if amx_tiles_granted():
-        print("sq2048-bf16 kernel: AMX 32x32 tile grid, kc=2048, nc=192, A in place, packed B groups")
+        print("sq2048-bf16 kernel (schedule in scratch/cases.mojo)")
         check_bf16(2048, 2048, 2048, ws)    # its own shape
         check_bf16(65, 1000, 333, ws)       # 1-row block, 8-column panel, 13-deep K step
         check_bf16(300, 300, 2100, ws)      # two K blocks through the f32 stage

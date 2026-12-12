@@ -146,12 +146,19 @@ def tile_edge[
     b_ks: Int,
     kc: Int,
     accumulate: Bool,
+    left: Int,
 ):
     """An edge block over unpacked A and unpacked B: `rows` <= MR and
-    `cols` <= NV * W, at least one of them short. The whole vectors of the
-    block go through the tile built for exactly rows x (cols // W), and the
-    last few columns through a scalar loop, so nothing outside either matrix
-    is read."""
+    `cols` <= NV * W, at least one of them short. `left` is the number of
+    matrix columns to the left of the block.
+
+    The whole vectors of the block go through the tile built for exactly
+    rows x (cols // W). The last few columns are computed as one more full
+    vector that starts W columns before the right edge of the matrix, into a
+    small buffer, and only its new lanes are written to C. This is the
+    full-width tail the cost model charges. A matrix narrower than one vector
+    has no room for that and takes a scalar loop. Nothing outside either
+    matrix is read."""
     comptime W = simd_width_of[dtype]()
     var nvf = cols // W
     comptime for r in range(1, MR + 1):
@@ -160,6 +167,27 @@ def tile_edge[
                 tile_mul[dtype, r, v, KU](
                     c, c_rs, a, a_rs, 1, b, b_ks, kc, v * W, accumulate
                 )
+    var rem = cols - nvf * W
+    if rem == 0:
+        return
+    if left + cols >= W:
+        var shift = W - rem
+        var tmp = InlineArray[Scalar[dtype], MR * W](fill=0)
+        var tp = tmp.unsafe_ptr()
+        var bs = b + (nvf * W - shift)
+        comptime for r in range(1, MR + 1):
+            if rows == r:
+                tile_mul[dtype, r, 1, KU](
+                    tp, W, a, a_rs, 1, bs, b_ks, kc, W, False
+                )
+        for i in range(rows):
+            for l in range(rem):
+                var idx = i * c_rs + nvf * W + l
+                if accumulate:
+                    c[idx] = c[idx] + tp[i * W + shift + l]
+                else:
+                    c[idx] = tp[i * W + shift + l]
+        return
     for j in range(nvf * W, cols):
         for i in range(rows):
             var s = Scalar[dtype](0)

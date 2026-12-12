@@ -112,6 +112,30 @@ def _tlb_miss_cycles(
     )
 
 
+# Widest read the row-hop probe times. Lines of a hop past this many arrive
+# as an ordinary prefetched stream.
+HOP_FIT_LINES = 8.0
+
+
+def _row_hop_cycles(level, lines: float, stream_bpc: float, active: int, cores: int) -> float:
+    """Cycles of one row hop that reads `lines` cache lines out of `level`.
+
+    A hop is a short read that starts on a new page: the first lines arrive
+    at miss latency because the prefetcher has no stream to follow. The
+    calibration probe measures the intercept and the per-line slope, once
+    with every core hopping and once with a single core. `active` workers
+    share the level's all-core hop throughput, and a worker never hops
+    faster than the single-core measurement.
+    """
+    near = min(lines, HOP_FIT_LINES)
+    cost = (level.hop_cycles + near * level.hop_line_cycles) * float(active) / float(max(1, cores))
+    if level.hop_cycles_1t > 0.0 or level.hop_line_cycles_1t > 0.0:
+        cost = max(cost, level.hop_cycles_1t + near * level.hop_line_cycles_1t)
+    else:
+        cost = level.hop_cycles + near * level.hop_line_cycles
+    return cost + (lines - near) * LINE_BYTES / max(1e-9, stream_bpc)
+
+
 def _backing_probs(
     hw: HardwareSpec, total_footprint: float, warm_inputs: bool
 ) -> tuple[float, float]:
@@ -421,6 +445,7 @@ def evaluate(
     total_tile_calls = k_panels * (full_tiles + tail_m_tiles + tail_n_tiles)
 
     amx_c_store_cycles = 0.0
+    nonoverlap_cycles = 0.0
     if sched.engine == "amx":
         assert hw.amx is not None
         tm = sched.mr // hw.amx.tile_m
@@ -467,11 +492,31 @@ def evaluate(
             full_call_oh += float(sched.mr * sched.nr_full_vecs) * 8.0
         masked_penalty = 12.0 if (tail_m_tiles > 0 or tail_n_tiles > 0) else 0.0
 
+        # The K loop runs at the rate a real tile reaches, which the probe
+        # measures against the bare FMA chains behind `hw.ghz`.
         compute_cycles = (
             k_w * (full_tiles * t_full + tail_m_tiles * t_tail_m + tail_n_tiles * t_tail_n)
+            / max(0.5, min(1.0, hw.tile_efficiency))
             + total_tile_calls * full_call_oh
             + k_panels * (tail_m_tiles + tail_n_tiles) * masked_penalty
         )
+
+        # ECM non-overlapping time: the load uops of the inner loop. One K
+        # step issues a load per B vector and a broadcast load per A row, at
+        # the machine's full-width load rate. Data transfers from L2 and
+        # beyond queue behind these loads; the FMA work overlaps with both.
+        load_rate = hw.l1.bw_per_core_bpc / float(hw.vec_bytes)
+
+        def _loads_per_step(rows: int, nvf: int, nvh: int) -> float:
+            if sched.vec_axis == "k":
+                return float(rows + nvf) / float(lanes)
+            return float(rows + nvf + nvh)
+
+        nonoverlap_cycles = k_w * (
+            full_tiles * _loads_per_step(sched.mr, sched.nr_full_vecs, sched.nr_half_vecs)
+            + tail_m_tiles * _loads_per_step(last_m_rows, sched.nr_full_vecs, sched.nr_half_vecs)
+            + tail_n_tiles * _loads_per_step(sched.mr, tail_nv, 0)
+        ) / load_rate
 
     # -----------------------------------------------------------------------
     # 2. Effective cache capacities under strided access & working sets
@@ -616,13 +661,25 @@ def evaluate(
 
     # When unpacked A misses L1 due to stride aliasing, each scalar column gather
     # pulls one full 64B cache line per active row instead of sharing contiguous lines.
+    # Rows of A read in place are contiguous along K, so one line serves a
+    # whole line's worth of K steps. That only breaks when the lines the tile
+    # holds live at once (one per A row, plus the B vectors and the C tile
+    # line passing through) overflow one L1 set: the rows' stride decides how
+    # many distinct sets they spread over.
     a_line_amplification = 1.0
+    a_rows_thrash = False
+    if not a_is_packed and stride_a >= int(LINE_BYTES) and stride_a % int(LINE_BYTES) == 0:
+        l1_sets = hw.l1.num_sets
+        distinct_sets = max(1, l1_sets // math.gcd(stride_a // int(LINE_BYTES), l1_sets))
+        rows_per_set = _ceildiv(sched.mr, distinct_sets)
+        a_rows_thrash = rows_per_set + 2 > hw.l1.associativity
     if (
         not a_is_packed
         and sched.vec_axis == "n"
         and sched.engine == "simd"
         and stride_a >= int(LINE_BYTES)
         and miss_a_l1 > 0.0
+        and a_rows_thrash
     ):
         max_amp = LINE_BYTES / float(a_elem)
         a_line_amplification = 1.0 + miss_a_l1 * (max_amp - 1.0)
@@ -719,6 +776,38 @@ def evaluate(
                 + _tlb_miss_cycles(hw, eff_kc, n_strips * k_w)
             )
 
+    # Row hops of an in-place B. With a calibrated hop cost the model charges
+    # every first fetch of a B row piece from beyond L2 as one hop, and that
+    # replaces the stream-rate charge and the two terms above. When the K
+    # block has few enough rows for the prefetcher to keep one stream per
+    # row, a hop is a whole row of the column chunk. Otherwise every tile
+    # step is its own hop of one tile row.
+    b_hop_cycles = 0.0
+    b_hop_l3_bytes = 0.0
+    b_hop_dram_bytes = 0.0
+    hop_calibrated = hw.dram.hop_cycles > 0.0 and hw.l3.hop_cycles > 0.0
+    if (
+        hop_calibrated
+        and sched.engine != "amx"
+        and not b_is_packed
+        and stride_b >= hw.tlb.page_bytes
+        and eff_kc > 1.0
+        and b_miss_l2_bytes > 0.0
+    ):
+        tile_row_bytes = float(nr * b_elem)
+        chunk_row_bytes = max(tile_row_bytes, eff_nc * float(b_elem))
+        hop_bytes = chunk_row_bytes if eff_kc <= float(hw.l2.prefetch_streams) else tile_row_bytes
+        hop_lines = max(1.0, hop_bytes / LINE_BYTES)
+        b_hop_dram_bytes = min(b_dram_bytes, b_miss_l2_bytes)
+        b_hop_l3_bytes = b_miss_l2_bytes - b_hop_dram_bytes
+        b_hop_cycles = (b_hop_l3_bytes / hop_bytes) * _row_hop_cycles(
+            hw.l3, hop_lines, hw.l3.effective_bw_bpc(active), active, hw.cores
+        ) + (b_hop_dram_bytes / hop_bytes) * _row_hop_cycles(
+            hw.dram, hop_lines, hw.dram.effective_bw_bpc(active), active, hw.cores
+        )
+        b_l3_bw_penalty = 1.0
+        strided_b_conflict_cycles = 0.0
+
     q_l2_compute = max(
         q_l3_compute,
         a_unique_bytes * (0.2 + 0.8 * miss_a_l1)
@@ -807,6 +896,23 @@ def evaluate(
             + alu_b
             + hop_latency
         ) + row_hop_tlb
+        if (
+            hw.dram.hop_cycles > 0.0
+            and hw.l3.hop_cycles > 0.0
+            and src_stride_b >= hw.tlb.page_bytes
+            and strip_w_bytes < float(src_stride_b)
+            and not (warm_inputs and total_footprint <= 0.7 * c_agg_l2)
+        ):
+            # The strip is narrower than a source row, so every packed row is
+            # one measured row hop out of L3 or DRAM.
+            hop_cost = p_l3_backing * _row_hop_cycles(
+                hw.l3, lines_per_row_hop, hw.l3.effective_bw_bpc(active), active, hw.cores
+            ) + p_dram_backing * _row_hop_cycles(
+                hw.dram, lines_per_row_hop, hw.dram.effective_bw_bpc(active), active, hw.cores
+            )
+            pack_b_cycles = num_row_hops * hop_cost + pb_lines * (
+                LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b
+            )
         if not (warm_inputs and total_footprint <= 0.7 * c_agg_l2):
             pack_b_l3_bytes = pb_lines * LINE_BYTES
 
@@ -828,7 +934,8 @@ def evaluate(
     if not b_is_packed and stride_b >= hw.tlb.page_bytes:
         pages_b = eff_kc * max(1.0, (float(nr) * float(se)) / float(hw.tlb.page_bytes))
         m_sweeps_b = max(1.0, m_w / float(sched.mr))
-        b_steps = k_panels * m_sweeps_b * max(1.0, n_w / float(nr)) * (eff_kc / 64.0)
+        # Every k step of every tile call lands on a new page of B.
+        b_steps = k_panels * m_sweeps_b * max(1.0, n_w / float(nr)) * eff_kc
         tlb_cycles += _tlb_miss_cycles(hw, pages_b, b_steps)
 
     if sched.grid_2d and (m * n * se) > hw.l2.capacity_bytes and sched.loop_order == "grid2d_col":
@@ -892,8 +999,9 @@ def evaluate(
     bw_l1 = hw.l1.effective_bw_bpc(active)
     bw_l2 = hw.l2.effective_bw_bpc(active)
     if sched.engine == "amx" and hw.amx is not None:
-        bw_l1 = min(bw_l1, hw.amx.tile_load_bpc)
-        bw_l2 = min(bw_l2, hw.amx.tile_load_l2_bpc)
+        # Tile loads have their own measured rates from L1 and L2.
+        bw_l1 = hw.amx.tile_load_bpc
+        bw_l2 = hw.amx.tile_load_l2_bpc
     bw_l3 = hw.l3.effective_bw_bpc(active)
     bw_dram = hw.dram.effective_bw_bpc(active)
 
@@ -901,13 +1009,59 @@ def evaluate(
     strided_b_frac = (b_miss_l2_bytes / max(1.0, q_l3_compute)) if b_l3_bw_penalty > 1.0 else 0.0
     eff_penalty = 1.0 + strided_b_frac * (b_l3_bw_penalty - 1.0)
 
-    t_bw_l1 = q_l1_compute / bw_l1
-    t_bw_l2 = q_l2_compute / bw_l2
-    t_bw_l3 = (q_l3_compute * eff_penalty) / bw_l3
+    # ECM combine rule (Hager, Treibig et al.). The per-level rates are
+    # sustained read rates measured from that level down to the registers, so
+    # a byte is charged once, at the rate of the farthest level it comes from.
+    src_l1 = max(0.0, q_l1_compute - q_l2_compute)
+    src_l2 = max(0.0, q_l2_compute - q_l3_compute)
+    src_l3 = max(0.0, q_l3_compute - q_dram_compute)
+    t_bw_l1 = src_l1 / bw_l1
+    t_bw_l2 = src_l2 / bw_l2
+    t_bw_l3 = (src_l3 * eff_penalty) / bw_l3
     t_bw_dram = (q_dram_compute * eff_penalty) / bw_dram
 
-    memory_cycles = max(t_bw_l1, t_bw_l2, t_bw_l3, t_bw_dram)
-    compute_phase_cycles = max(compute_cycles, memory_cycles) + tlb_cycles
+    if sched.engine == "amx" and hw.amx is not None:
+        # Tile loads are serialized with the tile dot products (measured: a
+        # K step with loads costs its tdp time plus its load time), so the
+        # two add. A read in place loads sixteen separate rows per tile, a
+        # page or more apart, at the slower strided rate.
+        memory_cycles = t_bw_l1 + t_bw_l2 + t_bw_l3 + t_bw_dram
+        strided = hw.amx.tile_load_strided_bpc
+        if (
+            not a_is_packed
+            and src_stride_a >= hw.tlb.page_bytes
+            and 0.0 < strided < hw.amx.tile_load_l2_bpc
+        ):
+            memory_cycles += a_l1_raw * (1.0 / strided - 1.0 / hw.amx.tile_load_l2_bpc)
+        compute_phase_cycles = compute_cycles + memory_cycles + tlb_cycles
+    else:
+        # SIMD: T = max(T_OL, T_nOL + T_data). T_nOL is the load uop time of
+        # the inner loops. T_data is the transfer time of the bytes that come
+        # from L2 and beyond: their read rate with the L1 load time taken
+        # out, since that part is already in T_nOL. Transfers from different
+        # levels queue behind one another, so they add. Only the FMA work
+        # (compute_cycles) overlaps with the chain.
+        #
+        # The C tile is loaded and stored at tile boundaries, outside the FMA
+        # loop, so its traffic from beyond L2 has no FMA work to hide under.
+        # It is taken out of the overlapped chain and added on top.
+        c_far_dram = min(c_dram_bytes, q_dram_compute)
+        c_far_l3 = min(max(0.0, c_l3_bytes - c_dram_bytes), src_l3)
+        c_edge_cycles = c_far_l3 / bw_l3 + c_far_dram / bw_dram
+        # Row hops of an in-place B stall the tile on the first pass over a
+        # chunk, while the later passes run from cache. Those bytes leave the
+        # overlapped chain too and their hop time is added on top.
+        ovl_l3 = max(0.0, src_l3 - c_far_l3 - min(b_hop_l3_bytes, src_l3))
+        ovl_dram = max(0.0, q_dram_compute - c_far_dram - min(b_hop_dram_bytes, q_dram_compute))
+        inv_l1 = 1.0 / bw_l1
+        xfer_l2 = src_l2 * max(0.0, 1.0 / bw_l2 - inv_l1)
+        xfer_l3 = ovl_l3 * eff_penalty * max(0.0, 1.0 / bw_l3 - inv_l1)
+        xfer_dram = ovl_dram * eff_penalty * max(0.0, 1.0 / bw_dram - inv_l1)
+        memory_cycles = nonoverlap_cycles + xfer_l2 + xfer_l3 + xfer_dram
+        compute_phase_cycles = (
+            max(compute_cycles, memory_cycles) + c_edge_cycles + b_hop_cycles + tlb_cycles
+        )
+        memory_cycles += c_edge_cycles + b_hop_cycles
 
     # Check compulsory lower-bound bandwidth time over the whole region.
     compulsory_cycles = max(
