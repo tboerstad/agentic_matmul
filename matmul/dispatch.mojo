@@ -735,7 +735,17 @@ def _tall_k[
                 if m < 192:
                     var tiles = ceildiv(n, 8 * NELTS)
                     var cores = num_physical_cores()
-                    if 10 * tiles < 9 * cores * ceildiv(tiles, cores):
+                    # A ragged last tile counts by its width: N=416 is 4
+                    # tiles in f32, the last 32 wide, so one core idles
+                    # most of the round. Below K = 1024 the grid won there
+                    # (84x416x455 1.37x, 158x450x537 1.42x, 100x430x845
+                    # 1.29x); from 1024 the K split below held (65x416x1200
+                    # grid 0.90x). f64 read mixed on this rule (84x416x455
+                    # 0.95x, 38x678x769 1.23x) and keeps whole-tile counts.
+                    var full = cores * ceildiv(tiles, cores) * 8 * NELTS
+                    if 10 * tiles < 9 * cores * ceildiv(tiles, cores) or (
+                        dtype == DType.float32 and k < 1024 and 10 * n < 9 * full
+                    ):
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                 elif n < 1024 and m * k * size_of[Scalar[dtype]]() <= (1 << 22):
