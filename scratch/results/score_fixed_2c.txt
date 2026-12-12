@@ -1,0 +1,59 @@
+machine calibrated_2c_avx512 | 43 points | err = predicted / measured - 1
+point                                           meas    pred    err%    raw%  peak  bottleneck
+-- train
+prefill:ks5x5-kc64-nc80                         99.0   111.9   +13.0   +15.8   219  L3_bw
+prefill:ks5x5-kc128-nc80                        95.1   106.3   +11.7   +13.3   221  L3_bw
+prefill:ks5x5-kc256-nc80                        77.2   107.3   +38.9   +35.2   234  L3_bw
+prefill:ks5x5-kc512-nc80                        69.4   103.0   +48.4   +48.0   226  L2_bw
+prefill:ks5x5-kc512-nc40                        70.7    94.8   +34.2   +35.7   222  L3_bw
+prefill:ks5x5-kc512-nc320                       42.8    69.1   +61.3   +61.2   225  L3_bw
+prefill:ks6x4-kc128-nc64                        65.8   101.8   +54.7   +57.8   219  L3_bw
+prefill:pk6x4-kc1024-nc128-A                   114.9   141.4   +23.1   +23.7   224  compute
+prefill:pk6x4-kc256-nc128-A                    122.2   132.9    +8.8    +8.6   226  compute
+prefill:pk6x4-kc512-nc128                      125.1   134.0    +7.1    +4.0   238  L3_bw
+decode:ks1x15-kc512-nc240-pk2                    6.0     6.3    +3.8    +2.5   230  DRAM_bw
+decode:ks1x15-kc512-nc240-pk1                    3.2     3.2    -1.2    -3.4   233  DRAM_bw
+decode:ks1x15-kc1-nc11008                        6.9     8.6   +23.8   +23.8   225  DRAM_bw
+sq2048:pk6x4-kc1024-nc128-A                    163.2   176.9    +8.4    +8.5   225  L3_bw
+sq2048:pk6x4-kc512-nc128-A                     159.9   172.5    +7.9    +8.1   225  L3_bw
+sq2048:pk6x4-kc256-nc128-A                     153.5   166.4    +8.4    +7.5   229  L3_bw
+sq2048:pk6x4-kc256-nc512-A                     178.0   171.5    -3.6    -7.2   244  L3_bw
+sq2048:pk6x4-kc1024-nc128                      185.9   179.7    -3.3    -3.5   226  L3_bw
+sq512-f32:pk6x4-kc128-nc64                     316.0   365.5   +15.7   +16.7   223  compute
+sq512-f32:pk6x4-kc256-nc64                     330.4   368.7   +11.6   +12.7   223  compute
+sq512-f32:pk6x4-kc512-nc64                     340.0   376.7   +10.8   +10.2   227  compute
+sq512-f32:pk6x4-kc128-nc64-A                   251.3   361.4   +43.8   +35.6   241  compute
+sq2048-bf16:ax-kc2048-nc32                    1464.0  1121.8   -23.4   -24.2   234  L3_bw
+sq2048-bf16:ax-kc2048-nc96                    2167.7  2018.9    -6.9    -8.8   235  L3_bw
+sq2048-bf16:ax-kc2048-nc192                   2475.8  2512.3    +1.5    -0.8   233  L3_bw
+sq2048-bf16:ax-kc2048-nc320                   2279.9  1936.7   -15.1   -16.2   232  L3_bw
+sq2048-bf16:ax-kc2048-nc512                   1416.7   695.3   -50.9   -51.3   238  L3_bw
+sq2048-bf16:ax-kc512-nc192                    1607.8  1876.1   +16.7   +28.3   193  L3_bw
+   train: n=28 median|err|=12.4% mean|err|=19.9% bias=+12.5% max|err|=61.3% within15%=15/28
+   rank prefill: model picks pk6x4-kc1024-nc128-A, measured best pk6x4-kc512-nc128, regret 8.2%
+   rank decode: model picks ks1x15-kc1-nc11008, measured best ks1x15-kc1-nc11008, regret 0.0%
+   rank sq2048: model picks pk6x4-kc1024-nc128, measured best pk6x4-kc1024-nc128, regret 0.0%
+   rank sq512-f32: model picks pk6x4-kc512-nc64, measured best pk6x4-kc512-nc64, regret 0.0%
+   rank sq2048-bf16: model picks ax-kc2048-nc192, measured best ax-kc2048-nc192, regret 0.0%
+   train: mean ranking regret 1.6%
+-- heldout
+up-m512:pk6x4-kc512-nc128-A                    162.5   167.6    +3.2    +0.3   238  L3_bw
+up-m512:ks5x5-kc128-nc80                       111.2   128.4   +15.4   +21.2   210  L3_bw
+dn-m512:pk6x4-kc512-nc128-A                    141.1   161.1   +14.2   +14.0   226  L3_bw
+sq1024:pk6x4-kc512-nc128                       172.0   173.6    +0.9    +0.3   228  L3_bw
+sq1024:pk6x4-kc256-nc256-A                     157.4   156.8    -0.4    +1.6   217  L3_bw
+m512g-f32:pk6x4-kc512-nc256-A                  336.7   376.8   +11.9   +10.2   229  compute
+up-m256-f32:pk6x4-kc256-nc128-A                308.0   338.1    +9.7    +7.4   231  compute
+up-m256-f32:ks5x5-kc64-nc160                   214.5   221.6    +3.3   +14.4   195  L3_bw
+thin-f32:ks12x1-kc160-nc16                     125.9   154.9   +23.0   +19.9   238  L3_bw
+deepk:ks6x4-kc1024-nc64                        105.4   147.0   +39.4   +36.3   239  L3_bw
+fewrow:ks4x6-kc64-nc96                          27.7    28.1    +1.4    -2.5   235  L3_bw
+decode-f32:ks1x15-kc512-nc240                   18.4    19.0    +3.0    -0.8   239  L3_bw
+prefill-bf16:ax-kc2048-nc192                  1054.1  1261.7   +19.7   +12.0   244  pack_b
+sq1024-bf16:ax-kc1024-nc128                   2262.0  2462.1    +8.8    +4.6   242  L3_bw
+dn-m512-bf16:ax-kc2048-nc192                  1968.4  2389.1   +21.4   +15.4   241  L3_bw
+   heldout: n=15 median|err|=9.7% mean|err|=11.7% bias=+11.7% max|err|=39.4% within15%=10/15
+   rank up-m512: model picks pk6x4-kc512-nc128-A, measured best pk6x4-kc512-nc128-A, regret 0.0%
+   rank sq1024: model picks pk6x4-kc512-nc128, measured best pk6x4-kc512-nc128, regret 0.0%
+   rank up-m256-f32: model picks pk6x4-kc256-nc128-A, measured best pk6x4-kc256-nc128-A, regret 0.0%
+   heldout: mean ranking regret 0.0%

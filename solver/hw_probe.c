@@ -3,6 +3,10 @@
 // Measures CPU cache geometry (via cpuid), SIMD FMA peak & turbo clock,
 // dependent FMA chain latency, cycle-normalized L1/L2/L3/DRAM read bandwidths,
 // DTLB/STLB page-walk miss costs, and warm/cold parallel sync overheads.
+// It also measures two things cpuid and datasheets get wrong on shared hosts:
+// how much L3 the machine can hold in practice (the footprint where the read
+// rate falls from the L3 plateau to the DRAM rate), and, where AMX is present,
+// the cost of a tile dot product and of tile loads from L1 and L2.
 // Emits JSON to stdout. Compiles on AVX2, AVX-512, and AMX x86 targets.
 
 #define _GNU_SOURCE
@@ -15,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -79,6 +84,15 @@ static volatile uint64_t g_ptr_sink = 0;
 #define VEC_BYTES 64
 #define FMA_CHAINS 16
 #define LANES_F64 8
+// The register tile the tile probe runs: 24 accumulators, 4 B vectors, 1 broadcast.
+#define TILE_MR 6
+#define TILE_NV 4
+#define VEC_T __m512d
+#define VEC_ZERO() _mm512_setzero_pd()
+#define VEC_LOAD(p) _mm512_loadu_pd(p)
+#define VEC_STORE(p, v) _mm512_storeu_pd((p), (v))
+#define VEC_SET1(x) _mm512_set1_pd(x)
+#define VEC_FMA(a, b, c) _mm512_fmadd_pd((a), (b), (c))
 
 __attribute__((noinline))
 static double fma_burst_ghz(long iters) {
@@ -134,6 +148,15 @@ static double read_sweep(const double *buf, size_t n, int reps) {
 #define VEC_BYTES 32
 #define FMA_CHAINS 10
 #define LANES_F64 4
+// The register tile the tile probe runs: 12 accumulators, 3 B vectors, 1 broadcast.
+#define TILE_MR 4
+#define TILE_NV 3
+#define VEC_T __m256d
+#define VEC_ZERO() _mm256_setzero_pd()
+#define VEC_LOAD(p) _mm256_loadu_pd(p)
+#define VEC_STORE(p, v) _mm256_storeu_pd((p), (v))
+#define VEC_SET1(x) _mm256_set1_pd(x)
+#define VEC_FMA(a, b, c) _mm256_fmadd_pd((a), (b), (c))
 
 __attribute__((noinline))
 static double fma_burst_ghz(long iters) {
@@ -195,6 +218,73 @@ static double median_of(double *arr, int n) {
     qsort(arr, (size_t)n, sizeof(double), cmp_double);
     return arr[n / 2];
 }
+
+// ---------------------------------------------------------------------------
+// Tile efficiency: a real register tile against the bare FMA chains.
+//
+// The FMA peak comes from chains that touch no memory. A GEMM tile also
+// issues a load per B vector and a broadcast load per A row every K step,
+// plus the loop's own integer uops, and those compete with the FMAs for
+// issue slots. The probe runs a packed MR x NV tile over operands that fit
+// in half of L1 and reports the FMA rate it reaches as a fraction of the
+// chain rate measured right before and after.
+// ---------------------------------------------------------------------------
+__attribute__((noinline))
+static double tile_run_ns(const double *a, const double *b, double *c, long kc, long calls) {
+    double t0 = now_ns();
+    for (long call = 0; call < calls; call++) {
+        VEC_T acc[TILE_MR * TILE_NV];
+        #pragma GCC unroll 32
+        for (int i = 0; i < TILE_MR * TILE_NV; i++) acc[i] = VEC_ZERO();
+        for (long p = 0; p < kc; p++) {
+            VEC_T bv[TILE_NV];
+            #pragma GCC unroll 8
+            for (int v = 0; v < TILE_NV; v++) bv[v] = VEC_LOAD(b + p * (TILE_NV * LANES_F64) + v * LANES_F64);
+            #pragma GCC unroll 8
+            for (int r = 0; r < TILE_MR; r++) {
+                VEC_T av = VEC_SET1(a[p * TILE_MR + r]);
+                #pragma GCC unroll 8
+                for (int v = 0; v < TILE_NV; v++)
+                    acc[r * TILE_NV + v] = VEC_FMA(av, bv[v], acc[r * TILE_NV + v]);
+            }
+        }
+        #pragma GCC unroll 32
+        for (int i = 0; i < TILE_MR * TILE_NV; i++) VEC_STORE(c + i * LANES_F64, acc[i]);
+    }
+    return now_ns() - t0;
+}
+
+static double measure_tile_efficiency(size_t l1_bytes) {
+    long step_bytes = (TILE_MR + TILE_NV * LANES_F64) * (long)sizeof(double);
+    long kc = (long)(l1_bytes / 2) / step_bytes;
+    if (kc < 16) kc = 16;
+    double *a = (double *)aligned_alloc(64, (((size_t)kc * TILE_MR * sizeof(double)) + 63) & ~(size_t)63);
+    double *b = (double *)aligned_alloc(64, (size_t)kc * TILE_NV * LANES_F64 * sizeof(double));
+    double *c = (double *)aligned_alloc(64, (size_t)TILE_MR * TILE_NV * LANES_F64 * sizeof(double));
+    if (!a || !b || !c) return 1.0;
+    for (long i = 0; i < kc * TILE_MR; i++) a[i] = 1e-3 * (double)(i % 7);
+    for (long i = 0; i < kc * TILE_NV * LANES_F64; i++) b[i] = 1e-3 * (double)(i % 5);
+    long calls = 400000 / kc + 1;
+    double ideal_cycles = (double)(TILE_MR * TILE_NV) / 2.0;
+    double vals[41];
+    g_sink = tile_run_ns(a, b, c, kc, calls);
+    for (int r = 0; r < 41; r++) {
+        double c0 = fma_burst_ghz(200000L);
+        double dt = tile_run_ns(a, b, c, kc, calls);
+        double c1 = fma_burst_ghz(200000L);
+        double cycles_per_step = dt * 0.5 * (c0 + c1) / ((double)calls * (double)kc);
+        vals[r] = ideal_cycles / cycles_per_step;
+    }
+    g_sink = c[0];
+    free(a);
+    free(b);
+    free(c);
+    double eff = median_of(vals, 41);
+    if (eff > 1.0) eff = 1.0;
+    if (eff < 0.5) eff = 0.5;
+    return eff;
+}
+
 
 typedef struct {
     int nthreads;
@@ -402,8 +492,275 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
     *cold_ns = median_of(csamples, 15);
 }
 
+// ---------------------------------------------------------------------------
+// Effective L3 capacity: all-thread read rate against total footprint.
+// ---------------------------------------------------------------------------
+typedef struct {
+    double total_bytes;
+    double gbs;
+} sweep_pt_t;
+
+static int footprint_sweep(int nthreads, size_t l2_bytes, sweep_pt_t *pts, int max_pts) {
+    size_t per = 2 * l2_bytes;
+    size_t cap = 256UL << 20;
+    int n = 0;
+    while (per <= cap && n < max_pts) {
+        double bpc = 0.0, gbs = 0.0, ghz = 0.0;
+        size_t total = per * (size_t)nthreads;
+        int reps = (int)((768UL << 20) / total);
+        if (reps < 2) reps = 2;
+        // Contention from other tenants only ever lowers a reading, so keep
+        // the better of two medians.
+        double gbs2 = 0.0;
+        measure_bw(per, reps, nthreads, 3, &bpc, &gbs, &ghz);
+        measure_bw(per, reps, nthreads, 3, &bpc, &gbs2, &ghz);
+        pts[n].total_bytes = (double)total;
+        pts[n].gbs = gbs > gbs2 ? gbs : gbs2;
+        n++;
+        per = ((per * 3 / 2) + 4095) & ~(size_t)4095;
+    }
+    return n;
+}
+
+// The footprint at which the read rate crosses the geometric mean of the L3
+// plateau and the DRAM rate. Returns 0 when the curve shows no such step, in
+// which case the cpuid size stands.
+static double effective_l3_bytes(const sweep_pt_t *pts, int n) {
+    if (n < 4) return 0.0;
+    int imax = 0;
+    for (int i = 1; i < n; i++) if (pts[i].gbs > pts[imax].gbs) imax = i;
+    double r_hi = pts[imax].gbs;
+    double r_lo = pts[n - 1].gbs < pts[n - 2].gbs ? pts[n - 1].gbs : pts[n - 2].gbs;
+    if (r_hi < 1.25 * r_lo) return 0.0;
+    double thr = sqrt(r_hi * r_lo);
+    for (int i = imax + 1; i < n; i++) {
+        if (pts[i].gbs < thr) {
+            double hi = pts[i - 1].gbs, lo = pts[i].gbs;
+            double frac = hi > lo ? (hi - thr) / (hi - lo) : 0.0;
+            return pts[i - 1].total_bytes * pow(pts[i].total_bytes / pts[i - 1].total_bytes, frac);
+        }
+    }
+    return 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// AMX tile costs: one K step is two A tiles, two B tiles and four tdpbf16ps.
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Row hops: short reads at page-crossing strides.
+//
+// A kernel that reads B in place, or packs a narrow column strip of it,
+// touches a few lines of one matrix row and then jumps a whole row ahead.
+// Each jump lands on a new page, so the hardware prefetcher starts over and
+// the first lines arrive at miss latency. The probe times that pattern for
+// two widths and reports the cost of a hop as intercept + lines * slope.
+// ---------------------------------------------------------------------------
+#define HOP_STRIDE_BYTES (5 * 4096 + 3 * 64)
+
+typedef struct {
+    size_t bytes;
+    int w_lines;
+    int resident;  // 1: sweep the buffer first so its lines sit in the cache
+    double cy_per_hop;
+} hop_job_t;
+
+static double hop_walk(const double *buf, size_t rows, size_t stride_d, int w_lines, size_t col0_d) {
+    double s0 = 0.0, s1 = 0.0;
+    for (size_t r = 0; r < rows; r++) {
+        const double *p = buf + r * stride_d + col0_d;
+        for (int l = 0; l + 1 < w_lines; l += 2) {
+            s0 += p[8 * l];
+            s1 += p[8 * l + 8];
+        }
+        if (w_lines & 1) s0 += p[8 * (w_lines - 1)];
+    }
+    return s0 + s1;
+}
+
+static void *hop_worker(void *arg) {
+    hop_job_t *j = (hop_job_t *)arg;
+    size_t bytes = (j->bytes + 4095) & ~(size_t)4095;
+    size_t n = bytes / sizeof(double);
+    double *buf = (double *)aligned_alloc(64, bytes);
+    if (!buf) return NULL;
+    for (size_t i = 0; i < n; i += 8) buf[i] = (double)(i & 255);
+    if (j->resident) g_sink = read_sweep(buf, n, 2);
+    size_t stride_d = HOP_STRIDE_BYTES / sizeof(double);
+    size_t rows = n / stride_d;
+    if (rows > 1) rows -= 1;
+    // Each pass starts w lines further along the rows, so it reads lines no
+    // earlier pass has pulled in.
+    int max_passes = (HOP_STRIDE_BYTES / 64) / j->w_lines;
+    int passes = j->resident ? 1 : (int)(40000 / (rows ? rows : 1)) + 1;
+    if (passes > max_passes) passes = max_passes;
+    if (passes < 1) passes = 1;
+    double c0 = fma_burst_ghz(300000L);
+    pthread_barrier_wait(&g_bar);
+    double t0 = now_ns();
+    double s = 0.0;
+    for (int pass = 0; pass < passes; pass++)
+        s += hop_walk(buf, rows, stride_d, j->w_lines, (size_t)pass * (size_t)j->w_lines * 8);
+    double t1 = now_ns();
+    double c1 = fma_burst_ghz(300000L);
+    g_sink = s;
+    j->cy_per_hop = (t1 - t0) * 0.5 * (c0 + c1) / ((double)rows * (double)passes);
+    free(buf);
+    return NULL;
+}
+
+// Mean cycles per hop of `w_lines` lines with every core walking its own buffer.
+static double measure_hop(size_t per_thread_bytes, int w_lines, int resident, int nthreads) {
+    double trials[5];
+    for (int t = 0; t < 5; t++) {
+        pthread_t th[64];
+        hop_job_t jobs[64];
+        pthread_barrier_init(&g_bar, NULL, (unsigned int)nthreads);
+        for (int i = 0; i < nthreads; i++) {
+            jobs[i] = (hop_job_t){per_thread_bytes, w_lines, resident, 0.0};
+            pthread_create(&th[i], NULL, hop_worker, &jobs[i]);
+        }
+        double sum = 0.0;
+        for (int i = 0; i < nthreads; i++) {
+            pthread_join(th[i], NULL);
+            sum += jobs[i].cy_per_hop;
+        }
+        pthread_barrier_destroy(&g_bar);
+        trials[t] = sum / (double)nthreads;
+    }
+    return median_of(trials, 5);
+}
+
+// Fits cost(w) = hop + w * line through the two measured widths.
+static void fit_hop(double t_narrow, int w_narrow, double t_wide, int w_wide, double *hop_cy, double *line_cy) {
+    double line = (t_wide - t_narrow) / (double)(w_wide - w_narrow);
+    if (line < 0.0) line = 0.0;
+    double hop = t_narrow - line * (double)w_narrow;
+    if (hop < 0.0) hop = 0.0;
+    *hop_cy = hop;
+    *line_cy = line;
+}
+
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+#define HAVE_AMX_PROBE 1
+typedef struct {
+    uint8_t palette_id;
+    uint8_t start_row;
+    uint8_t reserved[14];
+    uint16_t colsb[16];
+    uint8_t rows[16];
+} __attribute__((packed)) tilecfg_t;
+
+static int amx_enable(void) {
+    // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA.
+    return syscall(SYS_arch_prctl, 0x1023, 18) == 0;
+}
+
+// mode 0: dot products only. mode 1: tiles stored contiguously (A and B each
+// two 1 KiB tiles per step). mode 2: A read in place, sixteen 64-byte rows per
+// tile at `a_stride` bytes apart, B contiguous.
+__attribute__((noinline))
+static double amx_step_ns(const uint8_t *a, const uint8_t *b, long steps, long passes,
+                          int mode, long a_stride) {
+    tilecfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.palette_id = 1;
+    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
+    _tile_loadconfig(&cfg);
+    _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
+    _tile_loadd(4, a, 64); _tile_loadd(5, a + 1024, 64);
+    _tile_loadd(6, b, 64); _tile_loadd(7, b + 1024, 64);
+    double t0 = now_ns();
+    for (long p = 0; p < passes; p++) {
+        for (long i = 0; i < steps; i++) {
+            if (mode == 1) {
+                _tile_loadd(4, a + i * 2048, 64);
+                _tile_loadd(5, a + i * 2048 + 1024, 64);
+            } else if (mode == 2) {
+                _tile_loadd(4, a + i * 64, a_stride);
+                _tile_loadd(5, a + i * 64 + 16 * a_stride, a_stride);
+            }
+            if (mode != 0) {
+                _tile_loadd(6, b + i * 2048, 64);
+                _tile_loadd(7, b + i * 2048 + 1024, 64);
+            }
+            _tile_dpbf16ps(0, 4, 6);
+            _tile_dpbf16ps(1, 4, 7);
+            _tile_dpbf16ps(2, 5, 6);
+            _tile_dpbf16ps(3, 5, 7);
+        }
+    }
+    double t1 = now_ns();
+    float out[256];
+    _tile_stored(0, out, 64);
+    g_sink = (double)out[0];
+    _tile_release();
+    return (t1 - t0) / ((double)passes * (double)steps);
+}
+
+// Median cycles per K step over 7 trials, each with its own clock reading.
+static double amx_step_cycles(const uint8_t *a, const uint8_t *b, long steps, int mode, long a_stride) {
+    double vals[7];
+    long passes = 1 + 400000L / steps;
+    for (int r = 0; r < 7; r++) {
+        double c0 = fma_burst_ghz(200000L);
+        double ns = amx_step_ns(a, b, steps, passes, mode, a_stride);
+        double c1 = fma_burst_ghz(200000L);
+        vals[r] = ns * 0.5 * (c0 + c1);
+    }
+    return median_of(vals, 7);
+}
+
+typedef struct {
+    int ok;
+    double tdp_cy, load_l1_bpc, load_l2_bpc, load_l2_strided_bpc;
+} amx_probe_t;
+
+static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes) {
+    amx_probe_t r = {0, 0.0, 0.0, 0.0, 0.0};
+    if (!amx_enable()) return r;
+    size_t region = l2_bytes / 4;                 // per operand, L2 resident
+    size_t bytes = 2 * region + (4UL << 20);
+    uint16_t *buf = (uint16_t *)aligned_alloc(4096, bytes);
+    if (!buf) return r;
+    for (size_t i = 0; i < bytes / 2; i++) buf[i] = (uint16_t)(0x3F00 + (i & 63));  // bf16 near 0.5..1
+    const uint8_t *a = (const uint8_t *)buf;
+    const uint8_t *b = a + region + (2UL << 20);
+    long l1_steps = (long)(l1_bytes / 3 / 4096);  // A and B together use two thirds of L1
+    if (l1_steps < 1) l1_steps = 1;
+    long l2_steps = (long)(region / 2048);
+    double t_dp = amx_step_cycles(a, b, 256, 0, 64);
+    double t_l1 = amx_step_cycles(a, b, l1_steps, 1, 64);
+    double t_l2 = amx_step_cycles(a, b, l2_steps, 1, 64);
+    // In-place A: 32 rows one page and one line apart, walked 64 bytes a step.
+    long a_stride = 4096 + 64;
+    long strided_steps = a_stride / 64;
+    double t_st = amx_step_cycles(a, b, strided_steps, 2, a_stride);
+    free(buf);
+    r.ok = 1;
+    r.tdp_cy = t_dp / 4.0;
+    double d1 = t_l1 - t_dp, d2 = t_l2 - t_dp;
+    if (d1 < 1.0) d1 = 1.0;
+    if (d2 < d1) d2 = d1;
+    r.load_l1_bpc = 4096.0 / d1;
+    r.load_l2_bpc = 4096.0 / d2;
+    // The strided run reads B exactly as the contiguous L1 run does (65 steps
+    // of B fit in L1), so the rest of its extra time belongs to A's 2 KiB.
+    double ds = (t_st - t_dp) - 0.5 * d1;
+    if (ds < 0.5 * d1) ds = 0.5 * d1;
+    r.load_l2_strided_bpc = 2048.0 / ds;
+    return r;
+}
+#else
+#define HAVE_AMX_PROBE 0
+#endif
+
 int main(void) {
+    // Cores this process may run on: an affinity mask (taskset, a container
+    // cpuset) can leave it fewer than the machine has online.
     int nthreads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0)
+        nthreads = CPU_COUNT(&allowed);
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 64) nthreads = 64;
 
@@ -424,6 +781,7 @@ int main(void) {
 
     double ghz = measure_allcore_ghz(nthreads);
     double fma_lat = measure_fma_latency();
+    double tile_eff = measure_tile_efficiency((size_t)l1.size_bytes);
 
     double l1_bpc = 0.0, l1_gbs = 0.0, ghz_tmp = 0.0;
     size_t l1_bytes = (size_t)(l1.size_bytes / 2);
@@ -435,24 +793,51 @@ int main(void) {
     measure_bw(l2_bytes, 6000, 1, 5, &l2_1t_bpc, &l2_1t_gbs, &ghz_tmp);
     measure_bw(l2_bytes, 6000, nthreads, 5, &l2_all_bpc, &l2_all_gbs, &ghz_tmp);
 
+    // Footprint sweep first: it decides which sizes count as L3 and as DRAM.
+    sweep_pt_t sweep[24];
+    int n_sweep = footprint_sweep(nthreads, (size_t)l2.size_bytes, sweep, 24);
+    double l3_eff = effective_l3_bytes(sweep, n_sweep);
+    double l3_usable = (l3_eff > 0.0 && l3_eff < (double)l3.size_bytes) ? l3_eff : (double)l3.size_bytes;
+
     double l3_1t_bpc = 0.0, l3_1t_gbs = 0.0;
     double l3_all_bpc = 0.0, l3_all_gbs = 0.0;
-    size_t l3_per = (size_t)l3.size_bytes / (size_t)(4 * nthreads);
-    if (l3_per < (size_t)l2.size_bytes * 4) l3_per = (size_t)l2.size_bytes * 4;
+    // L3 rates: half of the usable capacity in all, so the buffers stay resident.
+    size_t l3_per = (size_t)(l3_usable / 2.0) / (size_t)nthreads;
+    if (l3_per < (size_t)l2.size_bytes * 2) l3_per = (size_t)l2.size_bytes * 2;
     if (l3_per > (64UL << 20)) l3_per = 64UL << 20;
-    measure_bw(l3_per, 30, 1, 5, &l3_1t_bpc, &l3_1t_gbs, &ghz_tmp);
+    size_t l3_1t_bytes = (size_t)(l3_usable / 2.0);
+    if (l3_1t_bytes < (size_t)l2.size_bytes * 4) l3_1t_bytes = (size_t)l2.size_bytes * 4;
+    if (l3_1t_bytes > (64UL << 20)) l3_1t_bytes = 64UL << 20;
+    measure_bw(l3_1t_bytes, 30, 1, 5, &l3_1t_bpc, &l3_1t_gbs, &ghz_tmp);
     measure_bw(l3_per, 30, nthreads, 5, &l3_all_bpc, &l3_all_gbs, &ghz_tmp);
 
     double dram_1t_bpc = 0.0, dram_1t_gbs = 0.0;
     double dram_all_bpc = 0.0, dram_all_gbs = 0.0;
-    size_t dram_1t_bytes = (size_t)l3.size_bytes * 2UL;
+    // DRAM rates: at least four times the usable L3.
+    size_t dram_1t_bytes = (size_t)(l3_usable * 4.0);
     if (dram_1t_bytes < (128UL << 20)) dram_1t_bytes = 128UL << 20;
     if (dram_1t_bytes > (512UL << 20)) dram_1t_bytes = 512UL << 20;
-    size_t dram_per = ((size_t)l3.size_bytes * 2UL) / (size_t)nthreads;
+    size_t dram_per = (size_t)(l3_usable * 4.0) / (size_t)nthreads;
     if (dram_per < (64UL << 20)) dram_per = 64UL << 20;
     if (dram_per > (256UL << 20)) dram_per = 256UL << 20;
     measure_bw(dram_1t_bytes, 2, 1, 3, &dram_1t_bpc, &dram_1t_gbs, &ghz_tmp);
     measure_bw(dram_per, 3, nthreads, 3, &dram_all_bpc, &dram_all_gbs, &ghz_tmp);
+
+    // Row hops out of L3 (resident buffers) and out of DRAM (cold buffers).
+    double l3_hop_cy = 0.0, l3_hop_line_cy = 0.0, dram_hop_cy = 0.0, dram_hop_line_cy = 0.0;
+    fit_hop(measure_hop(l3_per, 2, 1, nthreads), 2, measure_hop(l3_per, 8, 1, nthreads), 8,
+            &l3_hop_cy, &l3_hop_line_cy);
+    fit_hop(measure_hop(dram_per, 2, 0, nthreads), 2, measure_hop(dram_per, 8, 0, nthreads), 8,
+            &dram_hop_cy, &dram_hop_line_cy);
+    // The same hops with one core walking alone: what a single worker pays
+    // when the shared level is not contended.
+    double l3_hop1_cy = 0.0, l3_hop1_line_cy = 0.0, dram_hop1_cy = 0.0, dram_hop1_line_cy = 0.0;
+    fit_hop(measure_hop(l3_per, 2, 1, 1), 2, measure_hop(l3_per, 8, 1, 1), 8,
+            &l3_hop1_cy, &l3_hop1_line_cy);
+    fit_hop(measure_hop(dram_per, 2, 0, 1), 2, measure_hop(dram_per, 8, 0, 1), 8,
+            &dram_hop1_cy, &dram_hop1_line_cy);
+
+    double ghz_mid = measure_allcore_ghz(nthreads);
 
     // DTLB and STLB miss latencies via 4KB page pointer chase.
     double c_base = chase_pages(16, 4096, 1000000L);
@@ -468,6 +853,17 @@ int main(void) {
     double warm_ns = 0.0, cold_ns = 0.0;
     measure_sync(nthreads, &warm_ns, &cold_ns);
 
+    // The all-core clock of a shared VM drifts within seconds. Report the
+    // median of three readings: before, between and after the memory probes.
+    double ghz_end = measure_allcore_ghz(nthreads);
+    double ghz_vals[3] = {ghz, ghz_mid, ghz_end};
+    ghz = median_of(ghz_vals, 3);
+
+#if HAVE_AMX_PROBE
+    amx_probe_t amx = {0, 0.0, 0.0, 0.0, 0.0};
+    if (has_amx_tile && has_amx_bf16) amx = measure_amx((size_t)l1.size_bytes, (size_t)l2.size_bytes);
+#endif
+
     printf("{\n");
     printf("  \"cores\": %d,\n", nthreads);
     printf("  \"ghz\": %.6f,\n", ghz);
@@ -475,6 +871,7 @@ int main(void) {
     printf("  \"vec_bytes\": %d,\n", VEC_BYTES);
     printf("  \"fma_units\": 2.0,\n");
     printf("  \"fma_latency\": %.3f,\n", fma_lat);
+    printf("  \"tile_eff\": %.4f,\n", tile_eff);
     printf("  \"has_avx512f\": %s,\n", has_avx512f ? "true" : "false");
     printf("  \"has_avx512_fp16\": %s,\n", has_avx512fp16 ? "true" : "false");
     printf("  \"has_amx_bf16\": %s,\n", (has_amx_tile && has_amx_bf16) ? "true" : "false");
@@ -483,10 +880,23 @@ int main(void) {
            l1.size_bytes, l1.assoc, l1.line_bytes, l1_bpc, l1_gbs);
     printf("  \"l2\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
            l2.size_bytes, l2.assoc, l2.line_bytes, l2_1t_bpc, l2_all_bpc, l2_all_gbs);
-    printf("  \"l3\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
-           l3.size_bytes, l3.assoc, l3.line_bytes, l3_1t_bpc, l3_all_bpc, l3_all_gbs);
+    printf("  \"l3\": {\"bytes\": %d, \"eff_bytes\": %.0f, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
+           l3.size_bytes, l3_usable, l3.assoc, l3.line_bytes, l3_1t_bpc, l3_all_bpc, l3_all_gbs);
+    printf("  \"footprint_sweep_mb_gbs\": [");
+    for (int i = 0; i < n_sweep; i++)
+        printf("%s[%.0f, %.1f]", i ? ", " : "", sweep[i].total_bytes / 1048576.0, sweep[i].gbs);
+    printf("],\n");
+#if HAVE_AMX_PROBE
+    if (amx.ok)
+        printf("  \"amx\": {\"tdp_cy\": %.2f, \"load_l1_bpc\": %.1f, \"load_l2_bpc\": %.1f, \"load_l2_strided_bpc\": %.1f},\n",
+               amx.tdp_cy, amx.load_l1_bpc, amx.load_l2_bpc, amx.load_l2_strided_bpc);
+#endif
     printf("  \"dram\": {\"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
            dram_1t_bpc, dram_all_bpc, dram_all_gbs);
+    printf("  \"row_hop\": {\"l3_hop_cy\": %.2f, \"l3_line_cy\": %.2f, \"dram_hop_cy\": %.2f, \"dram_line_cy\": %.2f,\n"
+           "              \"l3_hop_1t_cy\": %.2f, \"l3_line_1t_cy\": %.2f, \"dram_hop_1t_cy\": %.2f, \"dram_line_1t_cy\": %.2f},\n",
+           l3_hop_cy, l3_hop_line_cy, dram_hop_cy, dram_hop_line_cy,
+           l3_hop1_cy, l3_hop1_line_cy, dram_hop1_cy, dram_hop1_line_cy);
     printf("  \"tlb\": {\"l1_miss_cy\": %.2f, \"l2_miss_cy\": %.2f},\n",
            dtlb_miss_cy, stlb_miss_cy);
     printf("  \"sync\": {\"fork_warm_ns\": %.1f, \"fork_cold_ns\": %.1f}\n",

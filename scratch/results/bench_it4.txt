@@ -1,0 +1,20 @@
+=== scratch kernels vs matmul_dispatch: 10 epochs x peak of 12 interleaved reps ===
+SOL (measured this process): FMA peak f64 435 GFLOPS | f32 895 GFLOPS | AMX bf16 tile peak 12225 GFLOPS | L3 read 50 GB/s | DRAM read 50 GB/s | L3 504 MB | 4 cores
+  matmul_dispatch runs the bf16 case on its AMX kernel: True (the bf16 roofline uses the AMX tile peak when True)
+  epoch 1 of 10 done
+  epoch 2 of 10 done
+  epoch 3 of 10 done
+  epoch 4 of 10 done
+  epoch 5 of 10 done
+  epoch 6 of 10 done
+  epoch 7 of 10 done
+  epoch 8 of 10 done
+  epoch 9 of 10 done
+  epoch 10 of 10 done
+--- summary (GFLOPS are means over 10 epochs; ratio = scratch / dispatch) ---
+   prefill      96x11008x2048 f64  | scratch 220 | dispatch 257 | ratio 0.856 +/- 0.029 [ 0.799 .. 0.891 ] LOSE | %SOL scratch 50.8 dispatch 59.2 compute | roofline 435 | predicted 306.3 | model err % -27.9
+   decode        1x11008x2048 f64  | scratch 13 | dispatch 14 | ratio 0.907 +/- 0.029 [ 0.874 .. 0.976 ] LOSE | %SOL scratch 107.3 dispatch 118.5 bw | roofline 12 | predicted 17.8 | model err % -24.1
+   sq2048     2048x2048x2048 f64  | scratch 349 | dispatch 344 | ratio 1.015 +/- 0.009 [ 1.003 .. 1.032 ] tie  | %SOL scratch 80.4 dispatch 79.2 compute | roofline 435 | predicted 360.4 | model err % -2.9
+   sq512-f32   512x512x512   f32  | scratch 645 | dispatch 666 | ratio 0.97 +/- 0.032 [ 0.929 .. 1.021 ] tie  | %SOL scratch 72.0 dispatch 74.3 compute | roofline 895 | predicted 857.3 | model err % -24.7
+   sq2048-bf16 2048x2048x2048 bf16 | scratch 4217 | dispatch 4326 | ratio 0.975 +/- 0.021 [ 0.939 .. 1.014 ] tie  | %SOL scratch 34.5 dispatch 35.4 compute | roofline 12225 | predicted 4839.8 | model err % -12.9
+exit 0

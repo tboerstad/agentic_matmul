@@ -264,12 +264,15 @@ def run_crossovers() -> list[CrossoverResult]:
     )
 
     # 19. Decode 1x11008x2048 f64: streaming GEMV beats packing B.
+    # The GEMV takes ku rows of B at a time and walks them along N, so its K
+    # block is ku rows deep. (kc = K would describe a walk down 2048 pages of
+    # one column strip, which the page-hop accounting rightly charges.)
     check_ab(
         19,
         "Decode 1x11008x2048 f64: streaming GEMV beats packed",
         gnr,
         Problem(1, 11008, 2048, DType.F64),
-        Schedule(compute_dtype=DType.F64, mr=1, nr_full_vecs=1, ku=8, kc=2048, mc=1, nc=2752, loop_order="kc_mc_nc", pm=1, pn=4, pk=1, pack_a="none", pack_b="none", sw_prefetch_b=True),
+        Schedule(compute_dtype=DType.F64, mr=1, nr_full_vecs=1, ku=8, kc=8, mc=1, nc=2752, loop_order="kc_mc_nc", pm=1, pn=4, pk=1, pack_a="none", pack_b="none", sw_prefetch_b=True),
         Schedule(compute_dtype=DType.F64, mr=1, nr_full_vecs=4, ku=2, kc=256, mc=1, nc=64, loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none", pack_b="per_worker_panel"),
     )
 

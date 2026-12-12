@@ -1,0 +1,26 @@
+machine calibrated_4c_avx512 | 11 points | err = predicted / measured - 1
+point                                           meas    pred    err%    raw%  peak  bottleneck
+-- heldout
+up-m512:best                                   298.3   318.5    +6.8   +13.3   443  compute
+dn-m512:best                                   312.2   334.2    +7.0   +11.7   452  compute
+sq1024:best                                    349.8   331.7    -5.2    -1.9   443  L3_bw
+m512g-f32:best                                 679.9   784.4   +15.4   +18.6   462  compute
+up-m256-f32:best                               627.5   770.1   +22.7   +19.8   486  compute
+thin-f32:best                                  220.0   413.8   +88.1   +89.9   462  L3_bw
+deepk:best                                     273.4   253.1    -7.4    -7.5   476  L3_bw
+fewrow:best                                     69.9   115.1   +64.8   +65.4   469  L3_bw
+decode-f32:best                                 35.5    37.9    +6.9    +7.2   466  L3_bw
+prefill-bf16:best                             1698.5  2486.5   +46.4   +47.5   470  pack_b
+sq1024-bf16:best                              4142.7  5506.5   +32.9   +34.4   467  L3_bw
+   A/B up-m512:best             scratch   302.6 dispatch   329.9 ratio 0.918 +/- 0.026 LOSE
+   A/B dn-m512:best             scratch   307.2 dispatch   309.8 ratio 0.991 +/- 0.027 tie
+   A/B sq1024:best              scratch   352.9 dispatch   337.7 ratio 1.045 +/- 0.016 WIN
+   A/B m512g-f32:best           scratch   673.2 dispatch   667.9 ratio 1.008 +/- 0.024 tie
+   A/B up-m256-f32:best         scratch   626.8 dispatch   636.3 ratio 0.985 +/- 0.014 tie
+   A/B thin-f32:best            scratch   222.8 dispatch   411.4 ratio 0.542 +/- 0.021 LOSE
+   A/B deepk:best               scratch   276.4 dispatch   282.2 ratio 0.979 +/- 0.016 tie
+   A/B fewrow:best              scratch    71.1 dispatch    66.1 ratio 1.075 +/- 0.045 tie
+   A/B decode-f32:best          scratch    36.8 dispatch    38.2 ratio 0.963 +/- 0.013 LOSE
+   A/B prefill-bf16:best        scratch  1629.9 dispatch  1867.4 ratio 0.869 +/- 0.058 LOSE
+   A/B sq1024-bf16:best         scratch  4121.3 dispatch  4178.6 ratio 0.986 +/- 0.030 tie
+   heldout: n=11 median|err|=15.4% mean|err|=27.6% bias=+25.3% max|err|=88.1% within15%=5/11

@@ -61,6 +61,37 @@ The overall lower bound `total_ns` takes the maximum over compute and all memory
 5. **Packing, K-split, and AMX epilogue overhead**: models pack read/write bandwidth, transpose/widening ALU cost, K-split partial C reduction and barrier synchronization, and serialized `tileloadd`/`tilestored` L2/L3 pressure in AMX kernels.
 6. **Parallel imbalance and synchronization**: computes exact busiest-worker tile assignment (`m_w`, `n_w`, `k_w`, and greedy 2D queue makespan), then adds warm spin-pool or cold thread-fork launch plus phase barrier latencies.
 
+### How the terms combine (revised after the live-VM test)
+
+The first version took the larger of compute time and each bandwidth time,
+which hides memory time under compute whenever the two are close. A test of
+solver schedules on a live VM (docs/SCRATCH_KERNELS.md) measured every case
+20% to 61% below its prediction. The rule now follows the
+Execution-Cache-Memory model, and the changes are documented with their
+evidence in docs/MODEL_ITERATIONS.md:
+
+- **ECM sum.** The compute phase is `max(T_OL, T_nOL + T_data)`. `T_OL` is the
+  FMA work. `T_nOL` is the load uops of the tile at the L1 load rate. `T_data`
+  charges each byte once, at the rate of the farthest level it comes from,
+  as the extra time over an L1 load.
+- **Traffic outside the FMA loop adds.** The C tile is loaded and stored at
+  tile boundaries, and the first fetch of a row piece of an in-place B stalls
+  the tile. Both are added on top of the overlapped part.
+- **Page hops.** A tile that reads B in place lands on a new page every K
+  step when a row of B is a page or longer, so the DTLB reuse cycle is `kc`
+  pages. The generator offers K depths that fit the DTLB and K depths the
+  prefetcher can follow as streams.
+- **Row hops.** Short reads at page-crossing strides (an in-place B walked by
+  tiles, or the source of a narrow packed strip) are charged at a measured
+  cost per hop, `hop_cycles + lines * hop_line_cycles`, for L3 and for DRAM.
+- **A rows in one L1 set.** Unpacked A is only charged the line-per-element
+  penalty when the rows a tile holds live overflow one L1 set.
+- **AMX.** Tile loads add to the `tdpbf16ps` time (measured: no overlap), at
+  measured L1, L2 and page-strided rates.
+- **Tile efficiency.** The K loop runs at the FMA rate a real register tile
+  reaches, measured against the bare FMA chains behind the clock (0.92 on the
+  test VM). Presets carry 1.0.
+
 ## Z3 SMT Formal Verification
 
 `solver/verify.py` translates hardware and schedule constraints into Z3 SMT queries:
@@ -76,6 +107,11 @@ The overall lower bound `total_ns` takes the maximum over compute and all memory
 - Read/stream sweeps over L1, L2, L3, and DRAM arrays for per-core and aggregate bytes/cycle bandwidths.
 - Random pointer-chasing page strides for L1 DTLB and L2 STLB miss latencies.
 - Warm spin-pool vs cold pthread fork latency measurement.
+- A footprint sweep of all-core read rate against total size, which gives the L3 capacity a shared VM actually keeps resident (often far below the cpuid figure).
+- Row hops: reads of 2 and 8 lines at a page-crossing stride, out of L3 and out of DRAM, with all cores and with one core.
+- AMX: the `tdpbf16ps` step alone, and with tile loads from L1, from L2 and from page-strided rows.
+- Tile efficiency: a packed register tile over L1-resident operands, timed against the FMA chains before and after it.
+- The probe counts the cores its affinity mask allows, so `taskset -c 0,1 python -m solver calibrate` describes a 2-core machine.
 
 Run commands from the repository root with `.venv/bin/python`:
 
@@ -103,6 +139,13 @@ Run commands from the repository root with `.venv/bin/python`:
 ```
 
 ## Validation Summary
+
+Current state after the model revision (details and tables in
+docs/MODEL_ITERATIONS.md): 23 / 24 crossovers (number 6 is a known open
+disagreement), `compare-doc` median error 5.9% (Machine B f64), 18.6%
+(Machine B AMX bf16) and 5.8% (Haswell 2-core), 18 / 18 tests. The list
+below is the record of the first version.
+
 
 - **Empirical crossovers**: 24 / 24 pass via `.venv/bin/python -m solver crossovers` (covering register-tile optimality on AVX-512 and AVX2, thin-N half-vector `12x(1Z+1Y)`, M=6 AVX2 `6x2`, pre-widening f16 vs in-loop widening, `PACK_A` tradeoffs across aspect ratios, half-L2 `KC` cliff at `2048x2048x4096`, `nopack` vs `packed` L2 transitions and 4 KiB aliasing, serial cutoffs, 2D grids on uneven N, `ksplit` deep-K, software-prefetched `9x5454x400`, `rowdot` `k`-vectorization, decode GEMV, and AMX group packing vs AVX-512 fallback).
 - **Z3 formal verification**:

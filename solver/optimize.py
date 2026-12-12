@@ -152,6 +152,37 @@ def _kc_candidates(hw: HardwareSpec, k: int, nr_bytes: int) -> list[int]:
     return sorted(cands)
 
 
+def _tlb_kc(hw: HardwareSpec, k: int, stride_bytes: int) -> int | None:
+    """K depth whose page-strided walk stays inside the L1 DTLB.
+
+    A tile that reads B in place touches one new page per K step when a row
+    of B is a page or more long. The next tile walks the same rows again, so
+    a depth of at most three quarters of the DTLB entries (the rest hold A,
+    C and the stack) makes those walks hit. Returns None when rows of B are
+    shorter than a page or the depth would not be below K.
+    """
+    if stride_bytes < hw.tlb.page_bytes:
+        return None
+    depth = max(16, (hw.tlb.l1_entries * 3 // 4) // 16 * 16)
+    return depth if depth < k else None
+
+
+def _stream_kc(hw: HardwareSpec, k: int, stride_bytes: int, ku: int) -> int | None:
+    """K depth the hardware prefetcher can follow along the rows of B.
+
+    A tile that reads B in place walks `kc` rows side by side. While that is
+    no more rows than the L2 prefetcher tracks streams, each row is fetched
+    as an ordinary stream and no step pays a row hop. Returns the deepest
+    such block that is a whole number of unrolled steps, or None when rows
+    of B are shorter than a page or the depth would not be below K.
+    """
+    if stride_bytes < hw.tlb.page_bytes:
+        return None
+    step = max(1, ku)
+    depth = max(step, (hw.l2.prefetch_streams // step) * step)
+    return depth if depth < k else None
+
+
 def _amx_kc_candidates(hw: HardwareSpec, k: int, tile_bytes: int) -> list[int]:
     cands = {min(k, 32 * _ceildiv(k, 32))}
     for rung in (512, 1024, 2048, 3072):
@@ -412,6 +443,12 @@ def generate_candidates(
                     if k > 1024:
                         kcs_np.append(min(k, max(256, (hw.l2.capacity_bytes // 2) // max(1, n * cdt.bytes))))
                         kcs_np.append(1024)
+                    tlb_kc = _tlb_kc(hw, k, n * prob.storage_dtype.bytes)
+                    if tlb_kc is not None:
+                        kcs_np.append(tlb_kc)
+                    stream_kc = _stream_kc(hw, k, n * prob.storage_dtype.bytes, ku)
+                    if stream_kc is not None:
+                        kcs_np.append(stream_kc)
                     for kc in sorted(set(kcs_np)):
                         for pa, pb in (
                             [("none", "none"), ("none", "shared_all")]
@@ -450,6 +487,12 @@ def generate_candidates(
                     kcs_col = [k]
                     if k >= 256:
                         kcs_col.append(min(k, max(128, (hw.l2.capacity_bytes // 2) // max(1, nr_cols * cdt.bytes))))
+                    tlb_kc = _tlb_kc(hw, k, n * prob.storage_dtype.bytes)
+                    if tlb_kc is not None:
+                        kcs_col.append(tlb_kc)
+                    stream_kc = _stream_kc(hw, k, n * prob.storage_dtype.bytes, ku)
+                    if stream_kc is not None:
+                        kcs_col.append(stream_kc)
                     for kc in sorted(set(kcs_col)):
                         for pf in (False, True):
                             for pa in (("none", "widen_per_worker") if widen_needed else ("none",)):
@@ -483,12 +526,17 @@ def generate_candidates(
                     k_slice = _ceildiv(k, pk)
                     cw_l2 = max(nr_cols, min(n, ((hw.l2.capacity_bytes // 2) // max(1, k_slice * cdt.bytes)) // nr_cols * nr_cols))
                     nc_opts = sorted({n, cw_l2, min(n, 2 * nr_cols)})
+                    tlb_kc = _tlb_kc(hw, k_slice, n * prob.storage_dtype.bytes)
+                    inplace_kcs = [k_slice] + ([tlb_kc] if tlb_kc is not None else [])
+                    stream_kc = _stream_kc(hw, k_slice, n * prob.storage_dtype.bytes, ku)
+                    if stream_kc is not None and stream_kc not in inplace_kcs:
+                        inplace_kcs.append(stream_kc)
                     for nc_val in nc_opts:
                         for pb, pa, lo, kc_val in (
-                            ("none", "none", "kc_mc_nc", k_slice),
+                            *[("none", "none", "kc_mc_nc", kc_ip) for kc_ip in inplace_kcs],
                             ("per_worker_panel", "per_worker", "nc_kc_mc", min(k_slice, 512)),
                             *(
-                                [("none", "widen_per_worker", "kc_mc_nc", k_slice)]
+                                [("none", "widen_per_worker", "kc_mc_nc", kc_ip) for kc_ip in inplace_kcs]
                                 if widen_needed
                                 else []
                             ),

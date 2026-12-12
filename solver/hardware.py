@@ -45,6 +45,16 @@ class CacheLevel:
     latency_cycles: float
     write_allocate_factor: float = 2.0
     prefetch_streams: int = 16
+    # Cost of a short read that lands on a new page of this level's data
+    # (one row hop of an in-place or strip-packed operand), as
+    # hop_cycles + lines * hop_line_cycles, measured per core with every core
+    # hopping. The `_1t` pair is the same fit with one core hopping alone.
+    # Zero when the machine has no row-hop calibration; the model then uses
+    # its stream-rate terms.
+    hop_cycles: float = 0.0
+    hop_line_cycles: float = 0.0
+    hop_cycles_1t: float = 0.0
+    hop_line_cycles_1t: float = 0.0
 
     def effective_bw_bpc(self, active_cores: int) -> float:
         """Per-worker effective bandwidth in bytes per core cycle."""
@@ -85,8 +95,13 @@ class AmxSpec:
     tile_n: int = 16
     tile_k_bytes: int = 64  # 32 bf16 or f16 elements
     tdp_cycles: float = 16.0  # cycles per tdpbf16ps / tdpfp16ps instruction
-    tile_load_bpc: float = 84.0  # peak L1 tile-load stream throughput
-    tile_load_l2_bpc: float = 44.0  # sustained L2 tile-load stream throughput
+    # Tile loads do not overlap with the dot products: a K step costs its tdp
+    # cycles plus its loaded bytes divided by these rates.
+    tile_load_bpc: float = 84.0  # tile loads from L1, bytes per added cycle
+    tile_load_l2_bpc: float = 44.0  # tile loads from L2, bytes per added cycle
+    # Tile loads whose sixteen rows sit a page or more apart (A read in
+    # place). 0 means unmeasured: the contiguous L2 rate is used.
+    tile_load_strided_bpc: float = 0.0
     tile_cfg_cycles: float = 200.0  # ldtilecfg + tilerelease per worker call
     split_line_factor: float = 1.7  # slowdown factor when strided tileloadd splits 64B lines
     supports_bf16: bool = True
@@ -130,6 +145,10 @@ class HardwareSpec:
     tlb: TlbSpec
     sync: SyncSpec
     amx: Optional[AmxSpec] = None
+    # FMA rate a real register tile reaches, as a fraction of the bare FMA
+    # chains the clock is measured with. The tile also issues its B loads, A
+    # broadcasts and loop uops every K step. 1.0 when not calibrated.
+    tile_efficiency: float = 1.0
 
     def lanes(self, dtype: DType) -> int:
         return self.vec_bytes // dtype.bytes
@@ -202,6 +221,7 @@ class HardwareSpec:
             tlb=TlbSpec(**data["tlb"]),
             sync=SyncSpec(**data["sync"]),
             amx=AmxSpec(**amx_data) if amx_data is not None else None,
+            tile_efficiency=float(data.get("tile_efficiency", 1.0)),
         )
 
     @classmethod

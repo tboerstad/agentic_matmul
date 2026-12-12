@@ -41,7 +41,14 @@ from matmul.sol import (
     l3_read_bw_gbs,
 )
 from scratch.amx import amx_tiles_granted
-from scratch.cases import decode_f64, prefill_f64, sq2048_bf16, sq2048_f64, sq512_f32
+from scratch.cases import (
+    decode_f64,
+    predicted_gflops,
+    prefill_f64,
+    sq2048_bf16,
+    sq2048_f64,
+    sq512_f32,
+)
 from scratch.workspace import Workspace
 from std.collections import List
 from std.math import sqrt
@@ -212,7 +219,7 @@ def main() raises:
     var ns = [11008, 11008, 2048, 512, 2048]
     var ks = [2048, 2048, 2048, 512, 2048]
     var elem = [8, 8, 8, 4, 2]
-    var predicted = [389.7, 20.9, 404.3, 804.2, 7243.0]
+    var predicted = predicted_gflops()
     var num = len(ms)
     if not have_amx:
         num = 4

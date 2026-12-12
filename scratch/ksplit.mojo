@@ -93,7 +93,7 @@ def ksplit_gemm[
                                 )
                             else:
                                 tile_edge[dtype, MR, NV, KU](
-                                    rows, cols, dst, n, ap, k, bp, n, kcur, acc
+                                    rows, cols, dst, n, ap, k, bp, n, kcur, acc, jr
                                 )
                         else:
                             var dst = s_ptr + ((wid - 1) * mn + ir * n + jr)
@@ -103,7 +103,7 @@ def ksplit_gemm[
                                 )
                             else:
                                 tile_edge[dtype, MR, NV, KU](
-                                    rows, cols, dst, n, ap, k, bp, n, kcur, acc
+                                    rows, cols, dst, n, ap, k, bp, n, kcur, acc, jr
                                 )
                         jr += NR
                     ir += MR

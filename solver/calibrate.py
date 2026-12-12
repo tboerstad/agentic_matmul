@@ -40,15 +40,28 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
 
     amx_spec = None
     if bool(raw["has_amx_bf16"]):
-        amx_spec = AmxSpec(
-            supports_bf16=True,
-            supports_fp16=bool(raw["has_amx_fp16"]),
-        )
+        amx_raw = raw.get("amx")
+        if amx_raw is not None:
+            # Measured on this machine: tdp cost and the cycles tile loads add.
+            amx_spec = AmxSpec(
+                tdp_cycles=float(amx_raw["tdp_cy"]),
+                tile_load_bpc=float(amx_raw["load_l1_bpc"]),
+                tile_load_l2_bpc=float(amx_raw["load_l2_bpc"]),
+                tile_load_strided_bpc=float(amx_raw["load_l2_strided_bpc"]),
+                supports_bf16=True,
+                supports_fp16=bool(raw["has_amx_fp16"]),
+            )
+        else:
+            amx_spec = AmxSpec(
+                supports_bf16=True,
+                supports_fp16=bool(raw["has_amx_fp16"]),
+            )
 
     l1_raw = raw["l1"]
     l2_raw = raw["l2"]
     l3_raw = raw["l3"]
     dram_raw = raw["dram"]
+    hop_raw = raw.get("row_hop", {})
     tlb_raw = raw["tlb"]
     sync_raw = raw["sync"]
 
@@ -96,7 +109,9 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
         ),
         l3=CacheLevel(
             name="L3",
-            capacity_bytes=int(l3_raw["bytes"]),
+            # The footprint the probe saw stay at the L3 read rate. On a
+            # shared host this is well below the cpuid size.
+            capacity_bytes=int(min(float(l3_raw["bytes"]), float(l3_raw.get("eff_bytes", l3_raw["bytes"])))),
             associativity=int(l3_raw["assoc"]),
             line_bytes=int(l3_raw["line"]),
             shared=True,
@@ -105,6 +120,10 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             latency_cycles=55.0,
             write_allocate_factor=2.0,
             prefetch_streams=16,
+            hop_cycles=float(hop_raw.get("l3_hop_cy", 0.0)),
+            hop_line_cycles=float(hop_raw.get("l3_line_cy", 0.0)),
+            hop_cycles_1t=float(hop_raw.get("l3_hop_1t_cy", 0.0)),
+            hop_line_cycles_1t=float(hop_raw.get("l3_line_1t_cy", 0.0)),
         ),
         dram=CacheLevel(
             name="DRAM",
@@ -117,6 +136,10 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             latency_cycles=210.0,
             write_allocate_factor=2.0,
             prefetch_streams=12,
+            hop_cycles=float(hop_raw.get("dram_hop_cy", 0.0)),
+            hop_line_cycles=float(hop_raw.get("dram_line_cy", 0.0)),
+            hop_cycles_1t=float(hop_raw.get("dram_hop_1t_cy", 0.0)),
+            hop_line_cycles_1t=float(hop_raw.get("dram_line_1t_cy", 0.0)),
         ),
         tlb=TlbSpec(
             page_bytes=4096,
@@ -131,6 +154,7 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             phase_barrier_ns=max(400.0, 0.75 * float(sync_raw["fork_warm_ns"])),
         ),
         amx=amx_spec,
+        tile_efficiency=max(0.5, min(1.0, float(raw.get("tile_eff", 1.0)))),
     )
     if out_path is not None:
         spec.to_json(out_path)
