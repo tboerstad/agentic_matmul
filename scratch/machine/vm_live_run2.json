@@ -1,0 +1,88 @@
+{
+  "name": "calibrated_4c_avx512",
+  "cores": 4,
+  "ghz": 3.416045,
+  "vec_regs": 32,
+  "vec_bytes": 64,
+  "fma_units": 2.0,
+  "fma_latency": 3.5,
+  "load_ports": 3.0,
+  "store_ports": 2.0,
+  "half_vec_fma_cost": 0.5,
+  "widen_scalar_alu_cost": 1.0,
+  "widen_vec_alu_cost": 0.5,
+  "has_avx512_fp16": true,
+  "l1": {
+    "name": "L1",
+    "capacity_bytes": 49152,
+    "associativity": 12,
+    "line_bytes": 64,
+    "shared": false,
+    "bw_per_core_bpc": 128.0,
+    "bw_agg_bpc": 512.0,
+    "latency_cycles": 5.0,
+    "write_allocate_factor": 1.5,
+    "prefetch_streams": 24
+  },
+  "l2": {
+    "name": "L2",
+    "capacity_bytes": 2097152,
+    "associativity": 16,
+    "line_bytes": 64,
+    "shared": false,
+    "bw_per_core_bpc": 50.43265,
+    "bw_agg_bpc": 201.7306,
+    "latency_cycles": 14.0,
+    "write_allocate_factor": 1.5,
+    "prefetch_streams": 24
+  },
+  "l3": {
+    "name": "L3",
+    "capacity_bytes": 528482304,
+    "associativity": 16,
+    "line_bytes": 64,
+    "shared": true,
+    "bw_per_core_bpc": 8.5136,
+    "bw_agg_bpc": 29.6998,
+    "latency_cycles": 55.0,
+    "write_allocate_factor": 2.0,
+    "prefetch_streams": 16
+  },
+  "dram": {
+    "name": "DRAM",
+    "capacity_bytes": 68719476736,
+    "associativity": 1,
+    "line_bytes": 64,
+    "shared": true,
+    "bw_per_core_bpc": 5.0974,
+    "bw_agg_bpc": 15.97,
+    "latency_cycles": 210.0,
+    "write_allocate_factor": 2.0,
+    "prefetch_streams": 12
+  },
+  "tlb": {
+    "page_bytes": 4096,
+    "l1_entries": 64,
+    "l2_entries": 1536,
+    "l1_miss_cycles": 6.34,
+    "l2_miss_cycles": 96.05
+  },
+  "sync": {
+    "fork_warm_ns": 700.0,
+    "fork_cold_ns": 75298.0,
+    "phase_barrier_ns": 525.0
+  },
+  "amx": {
+    "tile_regs": 8,
+    "tile_m": 16,
+    "tile_n": 16,
+    "tile_k_bytes": 64,
+    "tdp_cycles": 16.0,
+    "tile_load_bpc": 84.0,
+    "tile_load_l2_bpc": 44.0,
+    "tile_cfg_cycles": 200.0,
+    "split_line_factor": 1.7,
+    "supports_bf16": true,
+    "supports_fp16": true
+  }
+}
