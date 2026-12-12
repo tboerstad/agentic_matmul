@@ -867,39 +867,7 @@ def _amx_convert_block[
 
 
 comptime _AMX_PACK_A_MIN_TILES = 8
-comptime _AMX_PACK_A_PAGE_MIN_M = 64
 comptime _AMX_PACK_A_MAX_K = 1024
-comptime _AMX_PACK_A_DEEP_MIN_M = 256
-comptime _AMX_COPY_A_MIN_N = 2048
-comptime _AMX_COPY_A_MIN_WORK = 1 << 30
-
-
-def _amx_copy_a[
-    dtype: DType, a_org: ImmutOrigin
-](
-    a: Tile[dtype, a_org],
-    dst: UnsafePointer[Scalar[dtype], MutUntrackedOrigin],
-    kp: Int,
-    rows_p: Int,
-    workers: Int,
-):
-    """Copy A into `rows_p` rows of `kp` elements at `dst` (64-byte aligned,
-    kp a multiple of 32, so every tile row is one cache line), zero-padding
-    each row past K and the rows past M. The workers split the rows."""
-
-    def cp(w: Int) {read a, read dst, read kp, read rows_p, read workers}:
-        var k = a.cols
-        var r0 = (w * rows_p) // workers
-        var r1 = ((w + 1) * rows_p) // workers
-        for r in range(r0, r1):
-            if r < a.rows:
-                memcpy(dest=dst + r * kp, src=a.addr(r, 0), count=k)
-                if kp > k:
-                    memset_zero(dst + r * kp + k, kp - k)
-            else:
-                memset_zero(dst + r * kp, kp)
-
-    fork_join(cp, workers)
 
 
 def _amx_tile_dtype[dtype: DType]() -> DType:
@@ -1014,50 +982,21 @@ def amx_bf16_gemm_geo[
     # With at least `_AMX_PACK_A_MIN_TILES` j-tiles in a group, each worker
     # copies the 32-row A block it is about to sweep into line-aligned rows
     # of its own, once per group and K block (the same per-worker block the
-    # f32 path rounds into). The copy costs about one to two K steps per K
-    # step copied and every j-tile of the group gets it back, so it needs a
-    # big group; with fewer j-tiles it lost (0.72-0.91x at 4-6 j-tiles). A
-    # block of at most 16 rows gave back 5% (16x4096x4001). Past K 1024
-    # the whole-A copy won where it applies (2338x3344x1311 0.96x for the
-    # block copy), and few rows lost to reading A in place (54x2266x4513
-    # 0.95x), so a deep K takes the block copy only from 256 rows without
-    # the whole copy (1500x2000x1100 1.08x).
-    # Large wide-N shapes can copy the whole of A once instead (below).
-    var whole_a = n >= _AMX_COPY_A_MIN_N and m * n * k >= _AMX_COPY_A_MIN_WORK
+    # f32 path rounds into), and the sweep then needs neither padded tail.
+    # The copy costs about one to two K steps per K step copied and every
+    # j-tile of the group gets it back, so it needs a big group; with fewer
+    # j-tiles it lost (0.72-0.91x at 4-6 j-tiles). A block of at most 16
+    # rows gave back 5% (16x4096x4001), and past K 1024 the copy read level
+    # or lost (256x2000x1100 0.87x in review).
     var pack_a = False
     comptime if dtype == DType.bfloat16:
         pack_a = (
             a_split
             and group >= _AMX_PACK_A_MIN_TILES
             and m > 16
-            and (
-                k <= _AMX_PACK_A_MAX_K
-                or (not whole_a and m >= _AMX_PACK_A_DEEP_MIN_M)
-            )
+            and k <= _AMX_PACK_A_MAX_K
         )
-        # Line-aligned rows a whole number of 4 KB pages apart (K a multiple
-        # of 2048) put the 32 rows of a block in the same L1 sets. The thin
-        # M geometry is the one that reaches a big group at such a K, and
-        # the copy (rows 512 bytes apart) ran 1.10-1.16x there
-        # (64x4096x4096, 96x4096x2048, 128x4096x4096). Other line-aligned
-        # strides lost 4-12% to the copy, so they keep reading A in place.
-        if (
-            not a_split
-            and group >= _AMX_PACK_A_MIN_TILES
-            and (a_view.stride * 2) % 4096 == 0
-            and m >= _AMX_PACK_A_PAGE_MIN_M
-            and num_kblocks > 1
-        ):
-            pack_a = True
-    # On the other large wide-N shapes A is copied once, whole, into
-    # line-aligned, zero-padded rows. Either way the sweep then needs
-    # neither padded tail.
-    var copy_a = (
-        a_split
-        and not pack_a
-        and whole_a
-    )
-    if copy_a or pack_a:
+    if pack_a:
         m_rem = 0
         k_rem = 0
     # Pack 8 j-tiles (16 panels) at a time when the group is the whole B.
@@ -1077,12 +1016,10 @@ def amx_bf16_gemm_geo[
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a) else 0
-    var ap_elems = mblocks * 32 * kp if copy_a else 0
     var scratch = Scratch(
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
         + 2 * mt_elems
         + 2 * num_workers * ac_per_worker
-        + 2 * ap_elems
     )
     var bp_buf = scratch.ptr.bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
@@ -1110,22 +1047,6 @@ def amx_bf16_gemm_geo[
         var bp_d = bp_buf.bitcast[Scalar[dtype]]()
         var kt_d = kt_buf.bitcast[Scalar[dtype]]()
         var mt_d = mt_buf.bitcast[Scalar[dtype]]()
-        if copy_a:
-            # The line-aligned copy sits after the per-worker A blocks.
-            var ap = (ac_buf + num_workers * ac_per_worker).bitcast[
-                Scalar[dtype]
-            ]()
-            _amx_copy_a(a_view, ap, kp, mblocks * 32, num_workers)
-            _amx_sweep(
-                c_view, Tile(ap.as_immutable(), mblocks * 32, kp, kp), b_view,
-                b_view, bp_d, bp_d, kt_d, mt_d, sc_buf,
-                False, m, n, k, kp, 0, 0, num_j_tiles, per,
-                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub,
-                False,
-            )
-            scratch.release()
-            return
         if m_rem > 0 and not pad_in_worker:
             _amx_pad_a_tail(a_view, mt_d, kp)
         _amx_sweep(

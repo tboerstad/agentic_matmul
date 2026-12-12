@@ -139,10 +139,10 @@ def main() raises:
     check[DType.bfloat16](33, 47, 51, 0.02)     # tiny serial (odd dims)
     check[DType.bfloat16](2425, 1170, 408, 0.02)  # AMX rows own C (M split, whole B per worker), C prefetch, ragged N and K
     check[DType.bfloat16](1281, 1153, 97, 0.02)   # same, 1-row M tail, 1-column N tail
-    check[DType.bfloat16](257, 2049, 2087, 0.03)  # AMX line-aligned A copy (K stride not a multiple of 32 bytes), ragged M, N and K
+    check[DType.bfloat16](257, 2049, 2087, 0.03)  # AMX, A rows off the cache lines, deep K (read in place), ragged M, N and K
     check[DType.bfloat16](1100, 1986, 282, 0.02)  # AMX per-block A copy (big group, A rows off the cache lines)
     check[DType.bfloat16](333, 1999, 281, 0.02)   # same, ragged M, N and K
-    check[DType.bfloat16](65, 4096, 2048, 0.03)   # per-block A copy for rows 4 KB apart (thin M)
+    check[DType.bfloat16](65, 4096, 2048, 0.03)   # thin M, A rows 4 KB apart
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
     check[DType.bfloat16](300, 257, 3, 0.02)    # shallow K off AMX: no-pack
