@@ -918,6 +918,7 @@ def matmul_dispatch[
         and n % 512 != 0
         and k >= 32
         and m * n * k >= (1 << 22)
+        and k * n * size_of[Scalar[dtype]]() <= (1 << 26)
     ):
         # Few rows over a wide N: each element of B feeds only m FMAs, so
         # the run time is the time to bring B in. The packed kernels copy
@@ -932,7 +933,10 @@ def matmul_dispatch[
         # f64 from 17 rows lost (36x6986x104 0.66x, 65x4307x213 0.62x), and
         # so did f32 past 64 rows on some shapes (74x4169x29 0.92x). N in
         # 512-column steps puts B rows 2 KB apart and lost (12x512x2000
-        # 0.71x, 16x1024x1000 0.78x).
+        # 0.71x, 16x1024x1000 0.78x). B stops at 64 MB: past about 100 MB
+        # the K split route won (f32 9x3000x15000 0.91x, 30x3000x12000
+        # 0.81x, f64 9x2000x10000 0.72x in review; 9x3000x11000 still 1.20x,
+        # f64 9x2000x6000 1.12x).
         comptime if dtype == DType.float32 or dtype == DType.float64:
             prefetch_ncols_gemm[dtype](c, a, b)
     elif (

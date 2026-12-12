@@ -2222,7 +2222,8 @@ ceil(m / 9))) on an R x min(4, 28 / R) vector tile. Results are bit-identical
 to the packed kernels' (same K order per element).
 
 Routed for f32 with 2-64 rows and f64 with 2-16 rows, N >= 256 above M,
-K >= 32, M*N*K >= 2^22: f32 9x5454x400 2.1x (230 -> 480 GFLOPS, torch 300),
+K >= 32, M*N*K >= 2^22, B up to 64 MB (past about 100 MB the K split won in
+review, f32 9x3000x30000 0.81x): f32 9x5454x400 2.1x (230 -> 480 GFLOPS, torch 300),
 11x2121x857 2.4x, 15x4784x165 1.85x, 9x1583x3162 1.83x, 8x3050x4267 1.65x,
 47x2434x448 1.43x; f64 15x1731x313 2.4x, 5x869x1059 2.6x, 2x3841x4404
 2.0x, 13x3713x1495 1.6x; 66 random shapes in the band 0.97-2.6x. f64 from
