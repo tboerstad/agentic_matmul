@@ -1007,6 +1007,30 @@ def matmul_dispatch[
         # 24x300x7000 won 1.31x and 32x256x8000 1.64x.
         comptime if dtype == DType.float32:
             ksplit_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float64
+        and not _IS_16_REG
+        and 5 <= m <= 16
+        and 128 <= n < 400
+        and (n < 256 or k < 4000)
+        and k * n * size_of[Scalar[dtype]]() > _split_b_max()
+    ):
+        # f64 with 5-16 rows past the few-row split routes' 6 MB, on N the
+        # few-row packed K split route leaves out (N under 256, or N under
+        # 400 with K under 4000): the packed routes streamed B from L3 for a
+        # few rows at 50-70 GFLOPS. Splitting K streams it once: 6x322x3760
+        # 43 -> 79 GFLOPS (torch 81), 6x245x3547 2.1x, 12x139x6566 1.9x,
+        # 16x299x3514 1.8x, 11x286x2788 1.7x, 12x255x7708 1.4x. Up to 6
+        # rows (one row block) the no-pack split read ahead of the packed
+        # one (6x224x7111 1.68x against 1.50x), from 7 rows the packed one
+        # (7x244x5788 1.35x against 1.23x).
+        comptime if dtype == DType.float64:
+            if m <= 6:
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+            else:
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](
+                    c, a, b
+                )
     elif m <= 5:
         _small_batch[FAST=FAST](c, a, b)
     elif n <= 8 * NELTS and (

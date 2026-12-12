@@ -2202,3 +2202,13 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+### f64 few rows, N 128-400, B past 6 MB
+
+The few-row split routes stop at three quarters of the summed L2 (6 MB),
+and the f64 few-row packed K split covers 6-16 rows only from N 256 with
+K >= 4000. Below that N, or K, f64 with 5-16 rows ran the packed routes at
+50-70 GFLOPS (6x322x3760 43 against torch 81). It now splits K: the no-pack
+split up to 6 rows (one row block), the packed split from 7. 6x322x3760
+1.89x (level with torch), 6x289x3238 2.85x, 5x138x9644 2.41x, 7x286x3355
+1.91x, 1.22-2.85x on 28 random shapes.
