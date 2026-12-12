@@ -2202,3 +2202,14 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+### K split: column chunks for slices past the L2
+
+`ksplit_gemm` gives each core a K slice of B and runs every MR-row block of
+C over it. When the slice is larger than the L2 and C has more than one row
+block, each block fetched the slice from L3 again (f32 10x943x4156: a 3.9 MB
+slice per core, read twice, 0.69x of torch). The slice is now walked in
+column chunks of at most half the L2, all row blocks per chunk: 10x943x4156
+1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x, 12x400x8000 1.25x, 7x385x5017
+1.19x. Chunking slices between half and all of the L2 lost on N = 256
+(32x256x8000 0.94x), so that range is left as it was.
