@@ -100,3 +100,101 @@ def ksplit_gemm[
             c_view.ptr[e] = c_view.ptr[e] + src[e]
             e += 1
     scratch.release()
+
+
+@always_inline
+def _widen_rows[
+    src_dt: DType, s_org: ImmutOrigin
+](
+    src: Tile[src_dt, s_org],
+    r0: Int,
+    rows: Int,
+    dst: UnsafePointer[Float32, MutUntrackedOrigin],
+):
+    """Rows [r0, r0+rows) of src, widened to f32 into a dense rows x cols
+    buffer at dst."""
+    comptime W = 16
+    var cols = src.cols
+    for r in range(rows):
+        var s = src.row(r0 + r)
+        var d = dst + r * cols
+        var j = 0
+        while j + W <= cols:
+            (d + j).store((s + j).load[width=W]().cast[DType.float32]())
+            j += W
+        while j < cols:
+            d[j] = s[j].cast[DType.float32]()
+            j += 1
+
+
+def widen_ksplit_gemm[
+    dtype: DType, MR: Int, NR_VECS: Int
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """`ksplit_gemm` for a storage dtype narrower than f32 (f16, bf16): each
+    worker widens its K slice of B to f32 once, then widens A one MR-row
+    block at a time into an L1-sized buffer and runs the f32 no-pack tile
+    over it, into a private f32 partial C. The partials are summed in f32
+    and narrowed into C once.
+
+    For f16 on a thin N with many rows and a deep K, widening all of A to an
+    f32 copy first (matmul/widen.mojo) writes and reads back twice A's bytes
+    through memory: 3106x65x8172 spent a third of the call there. Here A is
+    read once in f16 and the f32 copy of each block lives only in L1."""
+    comptime CDT = DType.float32
+    comptime NELTS = simd_width_of[CDT]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
+    var steps = ceildiv(k, 64)
+    var kmax = ceildiv(steps, nw) * 64
+    var mn = m * n
+    # Per worker: an f32 partial C (m x n), the f32 B slice (kmax x n), and
+    # one f32 A block (MR x kmax), each rounded to a whole cache line.
+    var c_len = (mn + 15) // 16 * 16
+    var b_len = (kmax * n + 15) // 16 * 16
+    var a_len = (MR * kmax + 15) // 16 * 16
+    var per = c_len + b_len + a_len
+    var scratch = Scratch(nw * per * 4)
+    var base = scratch.ptr.bitcast[Float32]()
+
+    def worker(wid: Int) {read a_view, read b_view, read base, read m, read n, read k, read nw, read steps, read per, read c_len, read b_len}:
+        var k0 = min(k, ((wid * steps) // nw) * 64)
+        var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
+        var kw = k1 - k0
+        var cp = base + wid * per
+        var bp = cp + c_len
+        var ap = bp + b_len
+        # The B slice, widened (kw x n, dense).
+        var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
+        _widen_rows(bsrc, 0, kw, bp)
+        var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
+        var ct = Tile(cp, m, n, n)
+        var bt = Tile(bp.as_immutable(), kw, n, n)
+        for i in range(0, m, MR):
+            var r = min(MR, m - i)
+            _widen_rows(asrc, i, r, ap)
+            var at = Tile(ap.as_immutable() - i * kw, m, kw, kw)
+            _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](ct, at, bt, i, r)
+
+    fork_join(worker, nw)
+
+    # C = the sum of the partials, narrowed once.
+    var e = 0
+    comptime W = 16
+    while e + W <= mn:
+        var v = (base + e).load[width=W]()
+        for w in range(1, nw):
+            v += (base + w * per + e).load[width=W]()
+        (c_view.ptr + e).store(v.cast[dtype]())
+        e += W
+    while e < mn:
+        var s = base[e]
+        for w in range(1, nw):
+            s += base[w * per + e]
+        c_view.ptr[e] = s.cast[dtype]()
+        e += 1
+    scratch.release()
