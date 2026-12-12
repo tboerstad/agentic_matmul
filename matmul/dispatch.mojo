@@ -1025,9 +1025,11 @@ def matmul_dispatch[
             # in f32 scratch): 4x8000x1000 1.9x, 10x2847x2721 1.65x,
             # 9x5454x400 1.6x, 16x2000x3000 1.25x, 20x1500x5000 1.17x,
             # 30x4000x1000 1.09x. 60 rows read level (60x2500x800 0.98x), and
-            # K under 32 lost (18x3012x26 0.50x).
+            # K under 32 lost (18x3012x26 0.50x). From 25 rows a B past 4 MB
+            # lost in review (30x4000x1000 0.91x, 39x8552x3246 0.85x).
             if (
                 2 <= m <= 48
+                and (m <= 24 or k * n * 2 <= (4 << 20))
                 and m < n
                 and n >= 256
                 and (n * 2) % 2048 != 0
