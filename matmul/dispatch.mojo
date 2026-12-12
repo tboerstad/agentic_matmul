@@ -994,6 +994,32 @@ def matmul_dispatch[
                 widen_output(cache, c)
                 widen_release(cache)
                 return
+    # Smaller f16 shapes stay in f16 storage, and the no-pack tiles widen A
+    # (and B, for many rows) to f32 per worker first (`WIDEN`): an f16 A
+    # broadcast costs two ALU ops on the FMA ports per row and K step.
+    # Few rows (8-64) split C's columns: 13x534x2181 2.3x, 29x219x1013 2.1x,
+    # 18x516x933 2.0x, 14x145x1434 1.9x, 39x561x2179 1.9x, 63x587x1637
+    # 1.6x, 9x842x664 1.6x, 62x364x374 1.5x. A narrower N or a B past 3 MB
+    # lost (28x68x1093 0.82x, 26x971x2048 0.86x, 38x964x1820 0.83x), and
+    # from 41 rows so did a B past 2 MB (64x1500x1000 0.89x). At 64 rows an
+    # N up to 128 stays on the thin-N route (64x128x600 0.90x).
+    # From 128 rows with a B whose f32 copy fits 1 MB, each worker widens
+    # all of B and splits M: 150x217x865 2.1x, 256^3 1.6x, 597x450x140
+    # 1.6x, 427x148x965 1.5x, 224x176x631 1.4x, 300^3 1.4x, 128^3 1.25x,
+    # 303x1005x167 1.25x. Larger copies lost (269x251x1519 0.87x, 564x492x994
+    # 0.68x), and so did N under 96 (130x93x1420 0.90x).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        if m * n * k >= (1 << 19):
+            if (
+                8 <= m <= 64
+                and n >= (128 if m < 64 else 192)
+                and k * n * 2 <= ((3 << 20) if m <= 40 else (2 << 20))
+            ):
+                nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
+                return
+            if m >= 128 and n >= 96 and k * n * 4 <= (1 << 20):
+                nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+                return
     # f32 under Precision.FAST: the same bf16 tile kernel, with A rounded to
     # bf16 in a pre-pass and B as it packs, accumulating in f32 (torch's
     # set_float32_matmul_precision("medium")).
