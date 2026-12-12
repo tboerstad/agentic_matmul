@@ -1020,6 +1020,25 @@ def matmul_dispatch[
             if m >= 128 and n >= 96 and k * n * 4 <= (1 << 20):
                 nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                 return
+            # Up to 48 rows with a B past those bounds, the prefetching
+            # column split reads B in place in f16 (A and C's partial sums
+            # in f32 scratch): 4x8000x1000 1.9x, 10x2847x2721 1.65x,
+            # 9x5454x400 1.6x, 16x2000x3000 1.25x, 20x1500x5000 1.17x,
+            # 30x4000x1000 1.09x. 60 rows read level (60x2500x800 0.98x), and
+            # K under 32 lost (18x3012x26 0.50x). From 25 rows a B past 4 MB
+            # lost in review (30x4000x1000 0.91x, 39x8552x3246 0.85x).
+            if (
+                2 <= m <= 48
+                and (m <= 24 or k * n * 2 <= (4 << 20))
+                and m < n
+                and n >= 256
+                and (n * 2) % 2048 != 0
+                and k >= 32
+                and m * n * k >= (1 << 22)
+                and k * n * 2 <= (1 << 26)
+            ):
+                prefetch_ncols_gemm[dtype](c, a, b)
+                return
     # f32 under Precision.FAST: the same bf16 tile kernel, with A rounded to
     # bf16 in a pre-pass and B as it packs, accumulating in f32 (torch's
     # set_float32_matmul_precision("medium")).

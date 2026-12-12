@@ -22,6 +22,7 @@ from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import RegisterTile, load_a_col, load_b_row
 from matmul.tile import Tile
+from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
 from std.sys.intrinsics import PrefetchOptions, masked_load, prefetch
@@ -46,11 +47,11 @@ def _pf_row[
 @no_inline
 def _kb_block[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    b: Tile[BDT, b_org],
     i: Int,
 ):
     """Rows [i, i+R) of C over one column panel (c.cols <= NR) and the K
@@ -60,14 +61,14 @@ def _kb_block[
     comptime NR = NR_VECS * NELTS
     var k = a.cols
     if c.cols < NR:
-        _kb_tail[dtype, R, NR_VECS, NELTS, ACC](c, a, b, i)
+        _kb_tail[dtype, R, NR_VECS, NELTS, ACC, BDT=BDT](c, a, b, i)
         return
     var tile = RegisterTile[dtype, R, NR_VECS, NELTS]()
     comptime if ACC:
         tile.load(c.sub(i, 0))
     for p in range(k):
         comptime if PFD > 0:
-            _pf_row[dtype, NR_VECS, NELTS](b, p + PFD)
+            _pf_row[BDT, NR_VECS, NELTS](b, p + PFD)
         tile.rank1_update(
             load_a_col[R, dtype](a.addr(i, p), a.stride),
             load_b_row[NR_VECS, NELTS, dtype](b.addr(p, 0)),
@@ -78,11 +79,11 @@ def _kb_block[
 @no_inline
 def _kb_tail[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    b: Tile[BDT, b_org],
     i: Int,
 ):
     """The band's last, narrower column panel, on a tile of just the vectors
@@ -90,17 +91,17 @@ def _kb_tail[
     var nv = (c.cols + NELTS - 1) // NELTS
     comptime for v in range(1, NR_VECS + 1):
         if nv == v:
-            _kb_tail_tile[dtype, R, v, NELTS, ACC](c, a, b, i)
+            _kb_tail_tile[dtype, R, v, NELTS, ACC, BDT=BDT](c, a, b, i)
 
 
 @always_inline
 def _kb_tail_tile[
     dtype: DType, R: Int, NV: Int, NELTS: Int, ACC: Bool,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    b: Tile[BDT, b_org],
     i: Int,
 ):
     var cols = c.cols
@@ -119,8 +120,8 @@ def _kb_tail_tile[
         var bv = InlineArray[SIMD[dtype, NELTS], NV](uninitialized=True)
         comptime for nr in range(NV):
             bv[nr] = masked_load[NELTS](
-                bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
-            )
+                bp + nr * NELTS, masks[nr], SIMD[BDT, NELTS](0)
+            ).cast[dtype]()
         tile.rank1_update(load_a_col[R, dtype](a.addr(i, p), a.stride), bv)
     tile.store_masked_vec(c.sub(i, 0), R, cols)
 
@@ -129,10 +130,11 @@ def _kb_tail_tile[
 def _kb_panel[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
     PFD2: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    b: Tile[BDT, b_org],
     rows_per: Int,
 ):
     """One K panel over a band: column panels outer, row blocks inner. Every
@@ -146,13 +148,13 @@ def _kb_panel[
         for i in range(0, m, rows_per):
             var r = min(rows_per, m - i)
             if i == 0:
-                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD](cp, a, bp, i)
+                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD, BDT=BDT](cp, a, bp, i)
             elif r == R:
-                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD2](cp, a, bp, i)
+                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD2, BDT=BDT](cp, a, bp, i)
             else:
                 comptime for t in range(1, R):
                     if r == t:
-                        _kb_block[dtype, t, NR_VECS, NELTS, ACC, PFD2](
+                        _kb_block[dtype, t, NR_VECS, NELTS, ACC, PFD2, BDT=BDT](
                             cp, a, bp, i
                         )
 
@@ -166,8 +168,12 @@ def prefetch_ncols_gemm[
     ACCS: Int = 28,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """C = A * B over column bands per core, B read in place with software
-    prefetch. For dtypes that compute natively (f32, f64). MRMAX caps the
-    rows per register tile and ACCS the accumulators per tile."""
+    prefetch. MRMAX caps the rows per register tile and ACCS the
+    accumulators per tile. f32 and f64 compute natively; any other dtype
+    (f16, bf16) takes `_prefetch_ncols_widened`."""
+    comptime if dtype != DType.float32 and dtype != DType.float64:
+        _prefetch_ncols_widened[dtype, MRMAX, KC, PFD, PFD2, ACCS](c, a, b)
+        return
     comptime NELTS = simd_width_of[dtype]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -202,3 +208,77 @@ def prefetch_ncols_gemm[
                         )
 
     fork_join(worker, nw)
+
+
+def _prefetch_ncols_widened[
+    dtype: DType, MRMAX: Int, KC: Int, PFD: Int, PFD2: Int, ACCS: Int,
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """`prefetch_ncols_gemm` for a storage dtype narrower than f32. B is
+    read in place in its own dtype and widened on load; each worker widens
+    all of A (a few rows) into scratch and sums its band of C in f32
+    scratch across the K panels, narrowing it into C once at the end, so
+    the K panels add no rounding."""
+    comptime CDT = DType.float32
+    comptime NELTS = simd_width_of[CDT]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var vecs = ceildiv(n, NELTS)
+    var nw = max(1, min(num_physical_cores(), vecs))
+    var rows_per = ceildiv(m, ceildiv(m, MRMAX))
+    var band = ceildiv(vecs, nw) * NELTS
+    var a_len = (m * k + 15) // 16 * 16
+    var per = a_len + m * band
+    var scratch = Scratch(max(1, nw * per) * 4)
+    var base = scratch.ptr.bitcast[Float32]()
+
+    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read rows_per, read per, read a_len, read base}:
+        var j0 = min(n, ((wid * vecs) // nw) * NELTS)
+        var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
+        if j1 <= j0:
+            return
+        var w = j1 - j0
+        var ap = base + wid * per
+        var cp = ap + a_len
+        for r in range(m):
+            var s = a_view.row(r)
+            var d = ap + r * k
+            var j = 0
+            while j + NELTS <= k:
+                (d + j).store((s + j).load[width=NELTS]().cast[CDT]())
+                j += NELTS
+            while j < k:
+                d[j] = s[j].cast[CDT]()
+                j += 1
+        var cw = Tile(cp, m, w, w)
+        for pc in range(0, k, KC):
+            var kc = min(KC, k - pc)
+            var ak = Tile((ap + pc).as_immutable(), m, kc, k)
+            var bk = Tile(b_view.addr(pc, j0), kc, w, b_view.stride)
+            comptime for t in range(1, MRMAX + 1):
+                if rows_per == t:
+                    comptime NV = min(4, ACCS // t)
+                    if pc == 0:
+                        _kb_panel[CDT, t, NV, NELTS, False, PFD, PFD2, BDT=dtype](
+                            cw, ak, bk, rows_per
+                        )
+                    else:
+                        _kb_panel[CDT, t, NV, NELTS, True, PFD, PFD2, BDT=dtype](
+                            cw, ak, bk, rows_per
+                        )
+        for r in range(m):
+            var s = cp + r * w
+            var d = c_view.row(r) + j0
+            var j = 0
+            while j + NELTS <= w:
+                (d + j).store((s + j).load[width=NELTS]().cast[dtype]())
+                j += NELTS
+            while j < w:
+                d[j] = s[j].cast[dtype]()
+                j += 1
+
+    fork_join(worker, nw)
+    scratch.release()
