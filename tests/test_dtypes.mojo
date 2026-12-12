@@ -139,6 +139,7 @@ def main() raises:
     check[DType.bfloat16](33, 47, 51, 0.02)     # tiny serial (odd dims)
     check[DType.bfloat16](2425, 1170, 408, 0.02)  # AMX rows own C (M split, whole B per worker), C prefetch, ragged N and K
     check[DType.bfloat16](1281, 1153, 97, 0.02)   # same, 1-row M tail, 1-column N tail
+    check[DType.bfloat16](257, 2049, 2087, 0.03)  # AMX line-aligned A copy (K stride not a multiple of 32 bytes), ragged M, N and K
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
     check[DType.bfloat16](300, 257, 3, 0.02)    # shallow K off AMX: no-pack
