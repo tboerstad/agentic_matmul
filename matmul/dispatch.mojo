@@ -925,7 +925,7 @@ def matmul_dispatch[
         and k <= 256
         and n % 512 != 0
         and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= (
-            (8 << 20) if m <= 8 else _ksplit_b_cap()
+            _split_b_max() if m <= 8 else _ksplit_b_cap()
         )
     ):
         # f32 few rows, shallow K, wide N past the column split's 2 MB B:
@@ -933,8 +933,9 @@ def matmul_dispatch[
         # and the column split still won while each core's quarter of B
         # fits half its L2: 24x3000x200 1.25x, 16x4403x194 1.38x,
         # 24x3824x145 1.40x, 14x4078x219 1.26x, 31x4202x141 1.14x. Up to 8
-        # rows (one row block) it won to 8 MB: 7x8725x113 1.89x, 5x8710x170
-        # 1.70x, 3x6641x224 1.42x. With 9+ rows past 4 MB it lost
+        # rows (one row block) it won to three quarters of the summed L2
+        # (6 MB): 7x8725x113 1.89x, 5x8710x170 1.70x, 3x6641x224 1.42x;
+        # past it 8x9000x200 lost 0.77x in review. With 9+ rows past 4 MB it lost
         # (24x8903x119 0.90x, 9x5942x247 0.87x), and so did K past 256
         # (3x3536x437 0.85x, 4x4729x479 0.88x). Past N 9000 it turned mixed
         # (8x9500x200 0.72x, 25x9323x105 0.89x, 20x10879x78 0.91x against

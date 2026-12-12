@@ -2209,8 +2209,8 @@ The f32 column split for up to 32 rows with K <= 256 stopped at a 2 MB B
 (3-8 rows: 2 MB, 4 MB at 3-4 rows). Past it the packed routes ran these at
 160-280 GFLOPS where torch reaches 400-580. The column split keeps winning
 while each core's quarter of B fits half its L2 (4 MB of B), and up to 8 rows
-(one row block) to 8 MB: 8x6000x150 1.99x, 6x6898x87 1.90x, 3x8454x165
+(one row block) to 6 MB: 8x6000x150 1.99x, 6x6898x87 1.90x, 3x8454x165
 1.94x, 5x6215x128 1.97x, 24x3000x200 1.23x, 21x6748x92 1.22x, 13x5850x114
-1.36x. N stops at 9000 (8x9500x200 0.72x, 25x9323x105 0.89x past it), C at
-200K elements near the 4 MB B (31x8990x110 0.95x), and K at 256 (3x3536x437
-0.85x).
+1.36x. Past 6 MB at 8 rows it lost (8x9000x200 0.77x in review). N stops
+at 9000 (8x9500x200 0.72x, 25x9323x105 0.89x past it), C at 200K elements
+near the 4 MB B (31x8990x110 0.95x), and K at 256 (3x3536x437 0.85x).
