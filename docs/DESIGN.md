@@ -2202,3 +2202,15 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+### f32 wide N with 40-192 rows: 2D grid
+
+Below 192 rows `_wide_n` ran the N-parallel packed kernel, which packs A on
+every worker and leaves a lopsided last round of 8*NELTS j-tiles (f32
+41x1609x1037 ran at 0.56x of torch). With 40-192 rows and K up to 2048 f32
+now takes the pack-B-only 2D grid, which splits rows too: 41x1609x1037
+1.3-1.8x, 60x1100x1000 1.5x, 175x1061x1048 1.58x, 150x1565x724 1.47x,
+139x2098x878 1.29x, 1.0-1.6x on 50 random shapes. Fewer rows read level or
+lost (22x915x1599 0.91x), and K past 2048 lost (44x3873x2642 0.91x). B
+stops at 16 MB under 128 rows (41x6111x1018 0.94x past it) and at 48 MB from
+128 rows (130x9000x2048 0.97x past it).

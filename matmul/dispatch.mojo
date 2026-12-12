@@ -600,6 +600,25 @@ def _wide_n[
             # (shallow K): f32 2000x6000x127 1.18x, 768x4096x200 1.24x,
             # 4096x4096x128 1.14x over the packed path.
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+        elif (
+            dtype == DType.float32
+            and 40 <= m <= 192
+            and k <= 2048
+            and k * n <= (4 << 20 if m < 128 else 12 << 20)
+        ):
+            # f32 with 40-192 rows: the N-parallel packed kernel below packs
+            # A on every worker and leaves a lopsided last round of j-tiles
+            # (41x1609x1037 ran at 0.56x of torch). The 2D grid splits rows
+            # too: 41x1609x1037 1.82x, 163x1766x804 1.35x, 157x2698x827
+            # 1.26x, 192x3217x639 1.22x, 107x2426x1099 1.13x. Fewer rows
+            # read level or lost (23x4646x716 0.98x, 22x915x1599 0.91x), and
+            # so did K past 2048, where the grid's single K panel per column
+            # grows (44x3873x2642 0.91x, 95x3538x2598 0.94x). Under 128 rows
+            # B stops at 16 MB: past it the gains thinned out to level or lost
+            # (44x3999x2007 0.89x, 76x6043x1908 0.92x, 41x6111x1018 0.94x);
+            # from 128 rows it still won to 48 MB (157x6365x886
+            # 1.09x, 148x4760x1588 1.08x, 130x9000x2048 at 73 MB 0.97x).
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         elif m <= 192:
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         else:
