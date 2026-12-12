@@ -847,10 +847,16 @@ def matmul_dispatch[
             l2 = l2 if l2 > 0 else 2 * 1024 * 1024
             # Up to three quarters of the summed L2s: near the full sum the
             # slices crowd out the partials (300x192x10900, B 8.4 MB:
-            # 0.76x in review), where 6.1 MB still won 1.6x.
+            # 0.76x in review), where 6.1 MB still won 1.6x. With K from 6000
+            # it pays from three quarters of the L2: the thin-N tile streams
+            # a B that just fits the L2 past A's long rows (3188x69x7333,
+            # B 2.0 MB, 1.31x, torch 1.5x ahead before; 1437x53x9715 1.52x,
+            # 728x64x8052 1.3x, 1103x67x6602 1.13x). Shallower K at that B
+            # lost (3104x119x2768 0.82x, 3603x174x2101 0.72x).
             if (
                 m > 256 and 48 <= n <= 192
-                and l2 < thin_b <= _split_b_max()
+                and (l2 < thin_b or (k >= 6000 and 4 * thin_b > 3 * l2))
+                and thin_b <= _split_b_max()
                 and ceildiv(k, 64) >= num_physical_cores()
             ):
                 ksplit_gemm[dtype, 6, 4](c, a, b)
