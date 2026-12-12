@@ -1152,7 +1152,15 @@ def matmul_dispatch[
             ):
                 nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 return
-            if m >= 16 and mnk >= (3 << (17 - SH)):
+            # f32 from 32 rows splits M from 2^18 (300x30x40 1.31x,
+            # 133x71x30 1.28x, 48x80x80 1.26x, 33x90x90 1.25x, 200x50x30
+            # 1.5x, 64x100x50 1.47x, 80x80x50 1.43x, 256x32x32 1.31x).
+            # Between 2^17 and 2^18 it read level or lost (32x64x64 0.80x,
+            # 64x40x60 0.91x, 100x40x40 1.00x).
+            if m >= 16 and (
+                mnk >= (3 << (17 - SH))
+                or (dtype == DType.float32 and m >= 32 and mnk >= (1 << 18))
+            ):
                 nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 return
 

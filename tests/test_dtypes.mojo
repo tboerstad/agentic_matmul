@@ -112,6 +112,7 @@ def main() raises:
     # (wide-N's needs 3+ cores in f32).
     check[DType.float32](64, 1024, 512, 1e-4)     # wide-N small box, 2D grid
     check[DType.float32](7, 2048, 512, 1e-4)      # same, M tail on the 4x3 tile
+    check[DType.float32](133, 71, 30, 1e-4)       # tiny band: M split from 2^18 at 32+ rows (warm pool), ragged tails
     check[DType.float32](96, 1500, 1500, 1e-4)    # wide-N small M, narrow TILE_N
     check[DType.float32](96, 300, 2048, 1e-4)     # tall-K small M, narrow TILE_N
     # M = 6 on the 16-register cascade (the 6-row tile, no masked tail).
