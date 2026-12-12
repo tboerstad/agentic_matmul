@@ -2216,6 +2216,20 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
 
+### Narrow N, deep K, B past the K-split cap
+
+`_ksplit_fits` stops at half the L2 per core (4 MB of B here). Past it,
+narrow N (48-192) with 33-256 rows fell to `_thin_n` or the n <= 192 packed
+tile, which split only rows or a few j-tiles and streamed all of B from L3 per
+core: f32 120-170 GFLOPS (35x170x6862 151, torch 355). Splitting K streams B
+once. f32 takes the no-pack K split up to three quarters of the summed L2
+(and at any B for N 48-63), then the packed K split: 35x170x6862 3.0x,
+100x106x12965 3.0x, 197x117x28437 3.2x, 122x71x15729 3.3x, 60x56x40000 2.8x,
+1.8-3.4x on 26 random shapes. f64 takes the packed K split with 33-127 rows
+(and 17-32 rows past 6 MB): 120x66x11071 2.5x, 82x70x15097 2.5x,
+24x150x10000 1.8x, 1.4-2.5x on 22 random shapes. f64 from 128 rows is the
+thin-N deep-K route's (and read level here), f32 from 257 rows likewise.
+
 ### f32 wide N with 40-192 rows: 2D grid
 
 Below 192 rows `_wide_n` ran the N-parallel packed kernel, which packs A on
