@@ -82,6 +82,8 @@ def main() raises:
         check_ksplit(10, 10, kk)
     check_ksplit(5, 5, 65)
     check_ksplit(6, 8, 64)
+    check_ksplit(10, 943, 4156)  # slice past the L2: column chunks, ragged last chunk
+    check_ksplit(13, 1001, 3001)  # same, row tail block
     # Exercise full MR panels, NR remainders, and M tails for both orientations.
     # M>256 hits the new wide-N 6x32 branch; 257/300 also stress its M-tail.
     var ms = [2, 3, 4, 5, 6, 7, 13, 64, 65, 70, 96, 128, 130, 256, 257, 300, 384, 512]
