@@ -2216,6 +2216,32 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
 
+### AMX: C writes on a tall M with a shallow K
+
+On large bf16 shapes with a shallow K, oneDNN ran 1.25-1.6x ahead of us
+(2425x1170x408 2.5 against 3.95 TFLOPS). Ablations inside the kernel put the
+gap in writing C: skipping the narrowing into C made 2425x1170x408 1.45x
+faster, and narrowing into an L1 dummy 1.35x. Split by N, each worker stores
+32-column strips whose lines sit a C row apart and arrive by RFO from L3,
+which no hardware prefetcher follows; on 2425x1170x408 the narrowing took
+289 us split by N against 108 us split by M. Three changes:
+
+- `_amx_rows_own_c`: with at least 8 A blocks per worker and all of B packed
+  within 5/8 of the L2, the workers split M and each packs the whole B as
+  one group, so each owns whole C rows.
+- The whole-B pack runs 8 j-tiles at a time, to keep the store streams
+  within what the cache follows.
+- `_amx_pf_c`: once C is past 1 MB, prefetch for write the lines a block is
+  about to store, while its last tile products finish.
+
+bf16 3545x1385x226 1.69x, 1500x1500x200 1.55x, 8192x512x128 1.54x,
+5089x2008x137 1.42x, 2425x1170x408 1.31x, 2799x1986x282 1.20x, 832x5028x147
+1.22x; 2048^3 and 4096x4096x1024 level; 44 shapes with no loss past noise.
+The arithmetic order is unchanged, so results are bit-identical. Ruled out
+by measurement: huge pages on C, non-temporal stores, deferred row-wise
+narrowing, next-A prefetch, packing A (0.6x), a shared packed B (0.8-0.97x).
+Found in a Fable 5.2 consult.
+
 ### Few rows over a wide N: prefetching column split
 
 With a few rows each element of B feeds only m FMAs, so these shapes run at
