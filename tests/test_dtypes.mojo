@@ -223,6 +223,10 @@ def main() raises:
     check[DType.float32](373, 83, 5131, 1e-3)   # K split, 257-512 rows, odd tails
     check[DType.float64](301, 101, 4999, 1e-9)  # f64 K split, 257-512 rows
     check[DType.float32](7, 385, 5017, 1e-3)    # K split, few rows, B past 6 MB
+    check[DType.float64](2145, 40, 4656, 1e-9)  # f64 thin N, B past 1 MB: K-panelled no-pack
+    check[DType.float64](603, 33, 9001, 1e-9)   # f64 thin N, K-panelled, ragged last panel
+    check[DType.float64](177, 99, 976, 1e-9)    # f64 N 65-192, 100-255 rows: grid band
+    check[DType.float64](1745, 70, 4184, 1e-9)  # f64 N 65-192, K just past 4096: grid
     check[DType.float32](131, 77, 501, 1e-3)    # thin N 65-127: 6x4 no-pack tile
     check[DType.float32](1031, 103, 333, 1e-3)  # thin N past 96, 1024+ rows: pack-B-only grid
     check[DType.float64](7, 519, 4099, 1e-9)    # f64 6-16 rows, deep K: packed K split

@@ -2216,6 +2216,30 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
 
+## f64 narrow N: K-panelled no-pack, wider grid bands
+
+Two f64 holes below N = 192 showed up in the second SOL survey (2145x40x4656
+at 0.56x of torch):
+
+- N < 64 on the M-parallel no-pack kernel with B past 1 MB: every 6-row block
+  streamed all of B, which fell out of L2 next to the streaming A rows (139
+  GFLOPS; 600x64x9000 ran 70). `nopack_gemm` takes a `KC` parameter: each
+  band sweeps all its row blocks over one 1024-deep panel of B (512 KB at
+  N=64) before the next, adding onto C from the second panel on. 3984x44x9645
+  2.58x, 2145x40x4656 1.5x.
+- N 65-192 on the packed fallback (16-column j-tiles, KC=256): from 100 to 255
+  rows it fell to 65-120 GFLOPS once K passed ~700, and from 256 rows once K
+  passed 4096. The pack-B-only grid now also takes f64 at 100-255 rows with K
+  900-4500, at 64-255 rows with N >= 160 and K <= 4500, and from 256 rows up to
+  K = 5120.
+
+Alternated built binaries vs main (A/A copy), 36 random shapes at 64-300 rows,
+N 60-192, K 500-5500: 169x124x1270 1.85x, 191x107x930 1.76x, 177x99x976
+1.75x, 274x149x4795 1.64x, 218x181x3231 1.59x, 149x175x4257 1.36x; and 36 at
+64-4000 rows, N 65-192: 641x87x4468 2.57x, 2328x138x4676 2.30x, 2276x120x4332
+2.26x, 2236x122x4588 2.10x, 825x142x4220 2.09x. Nothing below 0.97 on the
+route (two flags on the old grid band read 1.00-1.01 on 12 rounds).
+
 ## f32 thin N, 49-127 columns: 6x4 tile, grid from 1024 rows
 
 Thin f32 N that is not a multiple of 64 ran the 10x2 no-pack tile, which
