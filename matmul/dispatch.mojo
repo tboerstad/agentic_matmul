@@ -1065,6 +1065,33 @@ def matmul_dispatch[
         comptime if dtype == DType.float32 or dtype == DType.float64:
             ksplit_gemm[dtype, 6, 4](c, a, b)
     elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 3 <= m <= 32
+        and m < n <= 9000
+        and m * n <= 200000
+        and k <= 256
+        and n % 512 != 0
+        and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= (
+            _split_b_max() if m <= 8 else _ksplit_b_cap()
+        )
+    ):
+        # f32 few rows, shallow K, wide N past the column split's 2 MB B:
+        # the packed routes ran these at 160-280 GFLOPS (torch 400-580),
+        # and the column split still won while each core's quarter of B
+        # fits half its L2: 24x3000x200 1.25x, 16x4403x194 1.38x,
+        # 24x3824x145 1.40x, 14x4078x219 1.26x, 31x4202x141 1.14x. Up to 8
+        # rows (one row block) it won to three quarters of the summed L2
+        # (6 MB): 7x8725x113 1.89x, 5x8710x170 1.70x, 3x6641x224 1.42x;
+        # past it 8x9000x200 lost 0.77x in review. With 9+ rows past 4 MB it lost
+        # (24x8903x119 0.90x, 9x5942x247 0.87x), and so did K past 256
+        # (3x3536x437 0.85x, 4x4729x479 0.88x). Past N 9000 it turned mixed
+        # (8x9500x200 0.72x, 25x9323x105 0.89x, 20x10879x78 0.91x against
+        # 8x10998x82 1.35x), so N stops there, and near the 4 MB B a C past
+        # 200K elements read level or lost (31x8990x110 0.95x, 24x8903x119
+        # 0.90x, 25x9323x105 0.89x).
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+    elif (
         not _IS_16_REG
         and (
             3 <= m <= 8
