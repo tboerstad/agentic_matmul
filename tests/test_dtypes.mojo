@@ -342,6 +342,8 @@ def main() raises:
     check[DType.float16](256, 256, 512, f16_amx_tol(512))   # AMX, 2^25 exactly: first 4-worker product
     check[DType.float16](300, 300, 300, f16_amx_tol(300))   # AMX, 2 workers, all tails
     check[DType.float16](129, 130, 517, f16_amx_tol(517))   # AMX, 2 workers, odd tails
+    check[DType.float16](517, 263, 611, f16_amx_tol(611))   # off AMX-FP16: f32 cascade on widened copies, ragged tails
+    check[DType.float16](70, 129, 7001, f16_amx_tol(7001))  # same, K >= 4N with few rows
     print("all passed")
 
 
