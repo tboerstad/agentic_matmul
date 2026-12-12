@@ -31,6 +31,7 @@ from matmul.packed import (
     packed_ksplit_gemm,
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
+from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
 
@@ -818,6 +819,29 @@ def _tall_k[
 # ===========================================================================
 
 
+def _widen_f16_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Whether an f16 shape (ACCURATE, no AMX-FP16) runs through the f32
+    cascade on widened copies. It won where the f16 cascade falls to its
+    generic packed kernels, N up to M or a K of 4N and more: 2163x524x1433
+    1.33x, 2048^3 1.37x, 1589x1174x5840 1.38x, 475x345x2643 1.24x,
+    3106x65x8172 1.19x, 512x2048x11008 1.27x, 845x459x1159 1.29x. A wide N
+    already runs well in f16 and lost to the copies (96x11008x2048 0.71x,
+    128x2000x2000 0.87x, 202x750x2167 0.87x), and so did fewer than 64 rows
+    (33x722x1907 0.76x) and shapes under about 2.3e8 multiply-adds, where
+    the copies weigh more (300x300x746 0.80x, 64x64x16384 0.81x, 512^3
+    0.83x, 200x200x4000 0.96x; from 400x400x1500 and 640^3 it won 1.16x),
+    and so did a C under 100K elements over a deep K (256x256x4096 0.94x)."""
+    # The f32 copies stay allocated between calls, so they stop at 256 MB
+    # (larger shapes keep the f16 cascade).
+    return (
+        m >= 64
+        and (n <= m or k >= 4 * n)
+        and m * n * k >= (7 << 25)
+        and m * n >= 100000
+        and 4 * (m * k + k * n + m * n) <= (256 << 20)
+    )
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -899,6 +923,22 @@ def matmul_dispatch[
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
             return
+    # f16 under ACCURATE without AMX-FP16 accumulates in f32 either way; the
+    # f32 cascade, fed with widened copies of A and B, ran its shapes at
+    # 70-85% of the FMA peak where the f16 cascade reached 55%
+    # (matmul/widen.mojo).
+    comptime if dtype == DType.float16 and not FAST:
+        if _widen_f16_ok(m, n, k):
+            var held = widen_acquire()
+            if held:
+                var cache = held.value()
+                widen_inputs(cache, a, b)
+                matmul_dispatch[DType.float32, Precision.ACCURATE](
+                    cache[].c, cache[].a, cache[].b
+                )
+                widen_output(cache, c)
+                widen_release(cache)
+                return
     # f32 under Precision.FAST: the same bf16 tile kernel, with A rounded to
     # bf16 in a pre-pass and B as it packs, accumulating in f32 (torch's
     # set_float32_matmul_precision("medium")).
