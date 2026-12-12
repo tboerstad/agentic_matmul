@@ -693,6 +693,40 @@ def _amx_store_c_pair[
 
 
 @always_inline
+def _amx_pf_c[
+    dtype: DType, c_org: MutOrigin
+](c: Tile[dtype, c_org], i0: Int, j0: Int, rows: Int, cols: Int):
+    """Prefetch for write the C lines a 32-column block is about to store:
+    the first and the last byte of each row's span (one line when the span
+    is line-aligned, two when it straddles)."""
+    comptime ESZ = size_of[Scalar[dtype]]()
+    for r in range(rows):
+        prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+            c.addr(i0 + r, j0)
+        )
+        prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+            c.addr(i0 + r, j0 + cols - 1).bitcast[UInt8]() + (ESZ - 1)
+        )
+
+
+def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """Whether a bf16 shape splits the rows with the whole of B as one group
+    per worker: at least 8 A blocks per worker, and all of B packed within
+    5/8 of the L2 (so one K block). On a tall M with a shallow K, writing C
+    is a third of the call, and split by N each worker stores 32-column
+    strips whose lines sit a C row apart (2425x1170x408: 289 us of narrowing
+    into C split by N, 108 us split by M). Owning whole C rows, each worker
+    writes long runs of lines instead."""
+    var l2 = l2_cache_size()
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    var kp = 32 * ceildiv(k, 32)
+    return (
+        ceildiv(m, 32) >= 8 * workers
+        and kp * 64 * ceildiv(n, 32) <= (5 * l2_eff) // 8
+    )
+
+
+@always_inline
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin
 ](
@@ -900,6 +934,19 @@ def amx_bf16_gemm_geo[
     if num_workers <= 0:
         num_workers = _amx_workers[TDT](m, n, k)
     var split_m = num_workers > 1 and _amx_split_m[TDT](m, n, k, num_workers)
+    # Tall M, shallow K, all of B packed within 5/8 of the L2: split the rows
+    # and let every worker pack the whole B as one group (see
+    # `_amx_rows_own_c`).
+    var rows_own_c = False
+    comptime if TDT == dtype and dtype == DType.bfloat16:
+        rows_own_c = (
+            num_workers > 1 and _amx_rows_own_c(m, n, k, num_workers)
+        )
+    if rows_own_c:
+        split_m = True
+    # Prefetch the C lines of a block for write once C is too big to stay in
+    # the L2s between calls.
+    var pf_c = m * n * size_of[Scalar[dtype]]() >= (1 << 20)
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
@@ -916,7 +963,9 @@ def amx_bf16_gemm_geo[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
-    var group = max(1, min(group_req, per))
+    var group = per if rows_own_c else max(1, min(group_req, per))
+    # Pack 8 j-tiles (16 panels) at a time when the group is the whole B.
+    var pack_sub = 8 if rows_own_c else group
     # With a single K block the accumulators never leave the registers, so
     # the M block only sizes the scratch: keep it at one A block.
     var mbb = max(1, min(mbb_req, mblocks)) if num_kblocks > 1 else 1
@@ -956,7 +1005,7 @@ def amx_bf16_gemm_geo[
             pad_in_worker, m, n, k,
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
-            sc_per_worker,
+            sc_per_worker, pf_c, pack_sub,
         )
     else:
         # TDT is dtype here; the bitcasts only restate that for the parser.
@@ -969,7 +1018,7 @@ def amx_bf16_gemm_geo[
             c_view, a_view, b_view, b_view, bp_d, bp_d, kt_d, mt_d, sc_buf,
             pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
             split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-            tile_elems, bp_per_worker, sc_per_worker,
+            tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub,
         )
     scratch.release()
 
@@ -1013,6 +1062,8 @@ def _amx_sweep[
     tile_elems: Int,
     bp_per_worker: Int,
     sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
@@ -1025,7 +1076,7 @@ def _amx_sweep[
     the second fork_join, and every worker then pulling the other workers'
     rows of the copy across cores (256^3 38 us against bf16's 10 us)."""
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf}:
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf, read pf_c, read pack_sub}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -1060,9 +1111,14 @@ def _amx_sweep[
                     # A single K block is packed once per group and reused
                     # by every M block; K blocks are repacked per M block.
                     if num_kblocks > 1 or ic == mb0:
-                        _pack_vnni_group(
-                            b_view, bp, jg * 32, n, k0, kc, tile_elems, tiles
-                        )
+                        # Every packed panel is its own store stream;
+                        # `pack_sub` j-tiles at a time keeps the stream
+                        # count within what the cache follows.
+                        for t0 in range(0, tiles, pack_sub):
+                            _pack_vnni_group(
+                                b_view, bp + t0 * tile_elems, (jg + t0) * 32,
+                                n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                            )
                     var last = kb == num_kblocks - 1
                     var steps = kc // 32
 
@@ -1141,6 +1197,10 @@ def _amx_sweep[
                                             half, two_tall, two_wide,
                                         )
 
+                            # Ask for the C lines this block is about to
+                            # write while the last tile products finish.
+                            if pf_c and last:
+                                _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
                             # Park the f32 tiles in the scratch; after the
                             # last K block narrow them to the bf16 C.
                             _tile_store[0](scg, 64)
