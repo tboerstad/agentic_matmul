@@ -863,6 +863,13 @@ def matmul_dispatch[
                 return
         else:
             if m >= 128 and 64 <= n <= 192 and k >= 5000:
+                # Up to N = 128 and a 6 MB B the no-pack split ran ahead of
+                # the packed one (3188x69x7333 1.29x, 1000x64x8000 1.47x,
+                # 3000x100x6000 1.2x); wider N or a bigger B lost on it
+                # (442x185x5733 0.66x, 2246x71x14508 0.79x).
+                if n <= 128 and thin_b <= _split_b_max():
+                    ksplit_gemm[dtype, 6, 4](c, a, b)
+                    return
                 comptime NELTS_T = simd_width_of[dtype]()
                 packed_ksplit_gemm[dtype, 6, 4 * NELTS_T, 512, 2, 8 * NELTS_T](
                     c, a, b
