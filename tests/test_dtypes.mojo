@@ -218,6 +218,8 @@ def main() raises:
     check[DType.float32](1001, 69, 7333, 3e-3)  # thin N, deep K, B just under the L2: K split
     check[DType.float64](61, 333, 4099, 1e-9)   # f64 packed K split, uneven K slices
     check[DType.float32](9, 130, 1100, 1e-3)    # packed K split, one partial panel per tile
+    check[DType.float32](223, 321, 4001, 1e-3)  # packed K split, 192-300 rows
+    check[DType.float64](255, 333, 3001, 1e-9)  # f64 packed K split, 192-256 rows
     check[DType.float32](373, 83, 5131, 1e-3)   # K split, 257-512 rows, odd tails
     check[DType.float64](301, 101, 4999, 1e-9)  # f64 K split, 257-512 rows
     check[DType.float32](7, 385, 5017, 1e-3)    # K split, few rows, B past 6 MB
