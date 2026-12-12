@@ -19,7 +19,7 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
 from matmul.kblock import prefetch_ncols_gemm
-from matmul.ksplit import ksplit_gemm
+from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
@@ -842,6 +842,31 @@ def _widen_f16_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Whether an f16 shape (ACCURATE, no AMX-FP16) runs the K split that
+    widens A per row block (`widen_ksplit_gemm`). Up to N = 320 with K from
+    1024 it ran ahead of both the f16 cascade and the widened f32 copies:
+    3106x65x8172 1.13x, 1000x64x8000 1.6x, 400x100x8000 1.9x, 200x192x3000
+    1.9x, 32x200x6000 2.1x, 300x300x1500 1.4x, 250x320x2000 1.5x,
+    3000x16x6000 1.35x. Past 256K elements of C, or 128K under K = 2048,
+    the f32 partials weigh more than the split saves (4000x100x3000 0.93x,
+    2000x150x2500 0.97x, 2000x128x1024 0.93x, 3000x80x1200 0.93x),
+    and a B slice past three quarters of the L2 streams from L3 for every
+    row block (334x384x6690 0.75x, 8x300x8000 level). Under 32 rows the
+    f16 cascade's few-row routes held (16x128x8000 0.90x)."""
+    var l2 = l2_cache_size()
+    l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+    var slice_b = ceildiv(k, 64 * num_physical_cores()) * 64 * n * 4
+    return (
+        m >= 32
+        and n <= 320
+        and k >= 1024
+        and (m * n <= (1 << 17) or (m * n <= (1 << 18) and k >= 2048))
+        and 4 * slice_b <= 3 * l2
+        and ceildiv(k, 64) >= num_physical_cores()
+    )
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -951,6 +976,12 @@ def matmul_dispatch[
     # f32 cascade, fed with widened copies of A and B, ran its shapes at
     # 70-85% of the FMA peak where the f16 cascade reached 55%
     # (matmul/widen.mojo).
+    # Up to N = 320 over a deep K, a K split that widens A one row block at
+    # a time skips the f32 copy of A (`_widen_ksplit_ok`).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        if _widen_ksplit_ok(m, n, k):
+            widen_ksplit_gemm[dtype, 6, 4](c, a, b)
+            return
     comptime if dtype == DType.float16 and not FAST:
         if _widen_f16_ok(m, n, k):
             var held = widen_acquire()
