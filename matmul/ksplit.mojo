@@ -1,5 +1,6 @@
 """K-split GEMM for small M x N with a deep K."""
 
+from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
@@ -15,11 +16,29 @@ def _ksplit_slice[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
 ](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
-    """One worker's K slice: all of C over the slice's columns of A."""
-    for i in range(0, a.rows, MR):
-        _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS](
-            c, a, b, i, min(MR, a.rows - i)
-        )
+    """One worker's K slice: all of C over the slice's columns of A.
+
+    Every MR-row block streams the slice of B. With more than one row block
+    and a slice past the L2, the blocks would each fetch it again from L3
+    (f32 10x943x4156: a 3.9 MB slice per core, read twice), so the slice is
+    walked in column chunks of at most half the L2, all row blocks per chunk:
+    10x943x4156 1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x. Chunking slices
+    between half and all of the L2 lost on N = 256 (32x256x8000 0.94x)."""
+    var cw = b.cols
+    if a.rows > MR:
+        comptime elem = size_of[Scalar[dtype]]()
+        comptime VW = NR_VECS * NELTS
+        var l2 = l2_cache_size()
+        if l2 > 0 and b.rows * b.cols * elem > l2:
+            cw = max(VW, (l2 // (2 * b.rows * elem)) // VW * VW)
+    for j0 in range(0, b.cols, cw):
+        var w = min(cw, b.cols - j0)
+        var cc = Tile[dtype, c_org](c.ptr + j0, c.rows, w, c.stride)
+        var bc = Tile[dtype, b_org](b.ptr + j0, b.rows, w, b.stride)
+        for i in range(0, a.rows, MR):
+            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS](
+                cc, a, bc, i, min(MR, a.rows - i)
+            )
 
 
 def ksplit_gemm[
