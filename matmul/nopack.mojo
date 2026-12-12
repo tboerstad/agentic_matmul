@@ -208,7 +208,7 @@ def serial_gemm[
 
 def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
-    WIDEN: Bool = False,
+    WIDEN: Bool = False, WIDEN_B: Bool = True,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -238,10 +238,12 @@ def nopack_gemm[
     comptime if WIDEN:
         comptime assert KC == 0, "WIDEN runs the single-panel sweep"
         # Each worker widens its own band of A to f32 first, so the tile's
-        # A broadcasts read f32 straight from memory (see `_widen_a_into`).
+        # A broadcasts read f32 straight from memory (see `_widen_a_into`),
+        # and with WIDEN_B a private f32 copy of all of B, whose convert
+        # then runs once per element instead of once per row block.
         var k = a_view.cols
         var n = b_view.cols
-        var b_len = (k * n + 15) // 16 * 16
+        var b_len = (k * n + 15) // 16 * 16 if WIDEN_B else 0
         var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
         var aw = scratch.ptr.bitcast[Float32]()
         var bw0 = aw + m * k
@@ -252,16 +254,21 @@ def nopack_gemm[
             if i1 <= i0:
                 return
             _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
-            var bp = bw0 + worker_id * b_len
-            _widen_a_into(b_view, 0, k, bp)
             var at = Tile(aw.as_immutable(), m, k, k)
-            var bt = Tile(bp.as_immutable(), k, n, n)
-            for i in range(i0, i1, MR):
-                _nopack_rows[
-                    dtype, CDT, MR, NR_VECS, NELTS,
-                    ADT=DType.float32, BDT=DType.float32,
-                ](c_view, at, bt, i, min(MR, i1 - i)
-                )
+            comptime if WIDEN_B:
+                var bp = bw0 + worker_id * b_len
+                _widen_a_into(b_view, 0, k, bp)
+                var bt = Tile(bp.as_immutable(), k, n, n)
+                for i in range(i0, i1, MR):
+                    _nopack_rows[
+                        dtype, CDT, MR, NR_VECS, NELTS,
+                        ADT=DType.float32, BDT=DType.float32,
+                    ](c_view, at, bt, i, min(MR, i1 - i))
+            else:
+                for i in range(i0, i1, MR):
+                    _nopack_rows[
+                        dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
+                    ](c_view, at, b_view, i, min(MR, i1 - i))
 
         fork_join(wworker, num_workers)
         scratch.release()

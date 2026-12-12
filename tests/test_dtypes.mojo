@@ -357,6 +357,12 @@ def main() raises:
     check[DType.float16](61, 250, 100, f16_amx_tol(100))   # same, 61 rows
     check[DType.float16](131, 97, 203, f16_amx_tol(203))   # off AMX-FP16: M split widening A and B per worker, 3-row tail
     check[DType.float16](200, 300, 50, f16_amx_tol(50))    # same, shallow K
+    check[DType.float16](5, 1001, 900, f16_amx_tol(900))   # off AMX-FP16: prefetching column split, f16 B in place, ragged N
+    check[DType.float16](9, 2001, 900, f16_amx_tol(900))   # same, B past the widening split's 3 MB, two K panels
+    check[DType.float16](47, 1300, 900, f16_amx_tol(900))  # same, 8-row blocks with a 7-row tail
+    check[DType.float16](301, 77, 401, f16_amx_tol(401))   # off AMX-FP16: thin-N M split widening A and B
+    check[DType.float16](21, 99, 3001, f16_amx_tol(3001))  # off AMX-FP16: M split widening A only, f16 B, ragged N
+    check[DType.float16](67, 333, 700, f16_amx_tol(700))   # same, 67 rows
     print("all passed")
 
 
