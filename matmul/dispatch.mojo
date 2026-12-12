@@ -828,10 +828,13 @@ def _widen_f16_ok(m: Int, n: Int, k: Int) -> Bool:
     already runs well in f16 and lost to the copies (96x11008x2048 0.71x,
     128x2000x2000 0.87x, 202x750x2167 0.87x), and so did fewer than 64 rows
     (33x722x1907 0.76x) and small cubes (256^3 0.82x, 384^3 0.94x)."""
+    # The f32 copies stay allocated between calls, so they stop at 192 MB
+    # (8192^2 operands fit; larger shapes keep the f16 cascade).
     return (
         m >= 64
         and (n <= m or k >= 4 * n)
         and m * n * k >= (1 << 26)
+        and 4 * (m * k + k * n + m * n) <= (192 << 20)
     )
 
 
