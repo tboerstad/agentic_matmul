@@ -25,7 +25,7 @@ from std.sys.intrinsics import masked_load, masked_store
 @no_inline
 def _nopack_block[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -45,6 +45,8 @@ def _nopack_block[
     var j = 0
     while j + NR <= n:
         var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+        comptime if ACC:
+            tile.load(c.sub(i, j))
         # Unrolled 4 K-steps for tiles of up to 6 rows (f32 3000x64x500
         # 1.10x, 100x255x512 1.07x). Taller tiles keep one step: the 10x2
         # tile spilled once unrolled (2048x100x200 0.71x). A runtime gate on
@@ -68,13 +70,13 @@ def _nopack_block[
         tile.store(c.sub(i, j))
         j += NR
     if j < n:
-        _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS](c, a, b, i, j)
+        _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ACC=ACC](c, a, b, i, j)
 
 
 @no_inline
 def _nopack_block_tail[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -93,13 +95,13 @@ def _nopack_block_tail[
     var nv = (c.cols - j + NELTS - 1) // NELTS
     comptime for v in range(1, NR_VECS + 1):
         if nv == v:
-            _masked_tail_tile[dtype, cdtype, R, v, NELTS](c, a, b, i, j)
+            _masked_tail_tile[dtype, cdtype, R, v, NELTS, ACC=ACC](c, a, b, i, j)
 
 
 @always_inline
 def _masked_tail_tile[
     dtype: DType, cdtype: DType, R: Int, NV: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -117,6 +119,8 @@ def _masked_tail_tile[
     comptime for nr in range(NV):
         masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
     var tile = RegisterTile[cdtype, R, NV, NELTS]()
+    comptime if ACC:
+        tile.load_masked(c.sub(i, j), R, cols)
     for p in range(k):
         var bp = b.addr(p, j)
         var bv = InlineArray[SIMD[cdtype, NELTS], NV](uninitialized=True)
@@ -131,7 +135,7 @@ def _masked_tail_tile[
 @always_inline
 def _nopack_rows[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -145,11 +149,11 @@ def _nopack_rows[
     on an r-row tile of its own, so its rows still share each B-load and keep
     r independent accumulator chains per column vector."""
     if r == MR:
-        _nopack_block[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, i)
+        _nopack_block[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](c, a, b, i)
     else:
         comptime for t in range(1, MR):
             if r == t:
-                _nopack_block[dtype, cdtype, t, NR_VECS, NELTS](c, a, b, i)
+                _nopack_block[dtype, cdtype, t, NR_VECS, NELTS, ACC=ACC](c, a, b, i)
 
 
 
@@ -175,7 +179,7 @@ def serial_gemm[
 
 
 def nopack_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -206,10 +210,29 @@ def nopack_gemm[
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
         var i0 = worker_id * rows_per
         var i1 = min(m, i0 + rows_per)
-        for i in range(i0, i1, MR):
-            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
-                c_view, a_view, b_view, i, min(MR, i1 - i)
-            )
+        comptime if KC == 0:
+            for i in range(i0, i1, MR):
+                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                    c_view, a_view, b_view, i, min(MR, i1 - i)
+                )
+        else:
+            # K panels: the band sweeps all its row blocks over one KC-deep
+            # panel of B before the next, so that panel stays in L2 instead
+            # of the whole B streaming from L3 once per row block.
+            var k = a_view.cols
+            for pc in range(0, k, KC):
+                var kc = min(KC, k - pc)
+                var ak = Tile(a_view.addr(0, pc), m, kc, a_view.stride)
+                var bk = Tile(b_view.addr(pc, 0), kc, b_view.cols, b_view.stride)
+                for i in range(i0, i1, MR):
+                    if pc == 0:
+                        _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                            c_view, ak, bk, i, min(MR, i1 - i)
+                        )
+                    else:
+                        _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ACC=True](
+                            c_view, ak, bk, i, min(MR, i1 - i)
+                        )
 
     fork_join(worker, num_workers)
 
