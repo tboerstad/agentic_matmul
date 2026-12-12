@@ -18,6 +18,7 @@ from matmul.amx import (
 from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
+from matmul.kblock import prefetch_ncols_gemm
 from matmul.ksplit import ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
@@ -908,6 +909,32 @@ def matmul_dispatch[
         # f32 8x1024x400 0.87x), and past a 4 MB B f64 measured level.
         comptime if dtype == DType.float32 or dtype == DType.float64:
             ksplit_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and not _IS_16_REG
+        and 2 <= m <= (64 if dtype == DType.float32 else 16)
+        and m < n
+        and n >= 256
+        and n % 512 != 0
+        and k >= 32
+        and m * n * k >= (1 << 22)
+    ):
+        # Few rows over a wide N: each element of B feeds only m FMAs, so
+        # the run time is the time to bring B in. The packed kernels copy
+        # B into panels first, and that copy left the FMAs idle (f32
+        # 9x5454x400: 100 us of packing against 83 us of compute); the
+        # plain column split reads B in place but its stride walk defeats
+        # the hardware prefetchers. The prefetching column split reads B in
+        # place and prefetches each B row a few K steps ahead: f32
+        # 9x5454x400 2.1x (230 -> 480 GFLOPS, torch 300), 11x5358x623 1.9x,
+        # 21x3890x549 1.3x, 2x4941x431 1.9x, 11x1181x504 2.1x, 25x3999x381
+        # 1.5x, 39x2254x1071 1.4x; f64 11x1181x504 1.7x, 13x2176x3463 1.7x.
+        # f64 from 17 rows lost (36x6986x104 0.66x, 65x4307x213 0.62x), and
+        # so did f32 past 64 rows on some shapes (74x4169x29 0.92x). N in
+        # 512-column steps puts B rows 2 KB apart and lost (12x512x2000
+        # 0.71x, 16x1024x1000 0.78x).
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            prefetch_ncols_gemm[dtype](c, a, b)
     elif (
         not _IS_16_REG
         and (

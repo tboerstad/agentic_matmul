@@ -214,6 +214,12 @@ def main() raises:
     check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
     check[DType.float32](73, 909, 3793, 1e-3)   # packed K split, 1-row M tail, ragged N
+    check[DType.float32](9, 5454, 400, 1e-3)    # few rows, wide N: prefetching column split
+    check[DType.float32](21, 3891, 1049, 2e-3)  # same, 3 row blocks, 3 K panels, ragged band
+    check[DType.float32](63, 1001, 777, 2e-3)   # same at 64 rows
+    check[DType.float32](2, 1231, 2459, 2e-3)   # same, 2 rows
+    check[DType.float64](13, 3713, 1495, 1e-9)  # f64 prefetching column split
+    check[DType.float64](5, 869, 1059, 1e-9)    # same, 5 rows, ragged band
     check[DType.float64](61, 333, 4099, 1e-9)   # f64 packed K split, uneven K slices
     check[DType.float32](9, 130, 1100, 1e-3)    # packed K split, one partial panel per tile
     check[DType.float32](373, 83, 5131, 1e-3)   # K split, 257-512 rows, odd tails
