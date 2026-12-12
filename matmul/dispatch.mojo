@@ -1287,6 +1287,25 @@ def matmul_dispatch[
         # at 448 (sq448 and 560x448x448 still win 1.14x and 1.31x). Taller boxes
         # (768x384x384, 1000x400x400) read level and keep the packed routes.
         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+    elif (
+        dtype == DType.float64
+        and not _IS_16_REG
+        and 64 <= m < n
+        and (k <= 14 or (m >= 480 and k <= 32))
+        and k * n * size_of[Scalar[dtype]]() <= (3 << 18)
+    ):
+        # f64 with K up to 32 and N above M: the wide-N path packs B for
+        # FMAs that take less time than writing C, and the M-parallel
+        # no-pack kernel over a B of a few hundred KB won: 732x1869x14
+        # 101 -> 170 GFLOPS (torch 173), 900x1700x8 2.2x, 1500x2500x12
+        # 1.8x, 2000x3000x16 1.35x, 2000x4000x24 1.1x.
+        # Under 480 rows K from 16 up lost (217x1626x32 0.86x, 150x1626x28
+        # 0.91x) while K up to 14 still won (64x1500x14 1.19x, 300x3000x13
+        # 1.15x). Past K = 32 it read level or lost (1000x1869x50 0.91x), and
+        # so did a B past 768 KB, which each 6-row block re-reads from L2
+        # (400x6000x24 0.89x, 500x8000x32 0.63x). The f32 shallow-K route
+        # above covers M >= N too; in f64 that read level (800x800x14).
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif _box_fits_l2[dtype, FAST=FAST](m, n, k):
         _small_box[FAST=FAST](c, a, b)
     elif n <= 192:

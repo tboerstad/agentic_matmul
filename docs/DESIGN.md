@@ -2216,6 +2216,17 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
 
+### f64 shallow K with N above M
+
+With K up to 32 and N above M, f64 used to take the wide-N path, which packs
+B for FMAs that cost less than writing C. The M-parallel no-pack kernel
+(6 rows x 4 vectors) over an L2-resident B wins there: 732x1869x14 101 -> 176
+GFLOPS (torch 173), 900x1700x8 2.1x, 1500x2500x12 1.7x, 2000x3000x16 1.4x,
+1000x2000x32 1.16x, 1.1-1.9x on 30 random shapes in the band. Under 480 rows
+K from 16 up lost (217x1626x32 0.86x), so there K stops at 14. B stops at
+768 KB (400x6000x24 0.89x, 500x8000x32 0.63x), and K past 32 read level or
+lost (1000x1869x50 0.91x).
+
 ## f64 narrow N: K-panelled no-pack, wider grid bands
 
 Two f64 holes below N = 192 showed up in the second SOL survey (2145x40x4656
