@@ -18,6 +18,7 @@ from matmul.microkernel import (
 )
 from matmul.tile import Tile
 from matmul.trace import ROUTE_NOPACK, record_route
+from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import masked_load, masked_store
@@ -26,11 +27,11 @@ from std.sys.intrinsics import masked_load, masked_store
 @no_inline
 def _nopack_block[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
     i: Int,
 ):
     """Rows [i, i+R) of C over its full NR-wide columns on an R-row register
@@ -55,7 +56,7 @@ def _nopack_block[
         # alone (3000x64x500 0.63x), so every K takes the same loop.
         # f32 only: f64 read 1.02-1.04x and f16 0.82-0.85x on small shapes
         # (128^3, 33x47x51).
-        comptime KU = 4 if (R <= 6 and dtype == DType.float32) else 1
+        comptime KU = 4 if (R <= 6 and ADT == DType.float32) else 1
         var k4 = k - k % KU
         for p0 in range(0, k4, KU):
             comptime for u in range(KU):
@@ -71,17 +72,17 @@ def _nopack_block[
         tile.store(c.sub(i, j))
         j += NR
     if j < n:
-        _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ACC=ACC](c, a, b, i, j)
+        _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ACC=ACC, ADT=ADT, BDT=BDT](c, a, b, i, j)
 
 
 @no_inline
 def _nopack_block_tail[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
     i: Int,
     j: Int,
 ):
@@ -96,17 +97,17 @@ def _nopack_block_tail[
     var nv = (c.cols - j + NELTS - 1) // NELTS
     comptime for v in range(1, NR_VECS + 1):
         if nv == v:
-            _masked_tail_tile[dtype, cdtype, R, v, NELTS, ACC=ACC](c, a, b, i, j)
+            _masked_tail_tile[dtype, cdtype, R, v, NELTS, ACC=ACC, ADT=ADT, BDT=BDT](c, a, b, i, j)
 
 
 @always_inline
 def _masked_tail_tile[
     dtype: DType, cdtype: DType, R: Int, NV: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
     i: Int,
     j: Int,
 ):
@@ -127,7 +128,7 @@ def _masked_tail_tile[
         var bv = InlineArray[SIMD[cdtype, NELTS], NV](uninitialized=True)
         comptime for nr in range(NV):
             bv[nr] = masked_load[NELTS](
-                bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
+                bp + nr * NELTS, masks[nr], SIMD[BDT, NELTS](0)
             ).cast[cdtype]()
         tile.rank1_update(load_a_col[R, cdtype](a.addr(i, p), a.stride), bv)
     tile.store_masked_vec(c.sub(i, j), R, cols)
@@ -136,11 +137,11 @@ def _masked_tail_tile[
 @always_inline
 def _nopack_rows[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
     i: Int,
     r: Int,
 ):
@@ -150,12 +151,39 @@ def _nopack_rows[
     on an r-row tile of its own, so its rows still share each B-load and keep
     r independent accumulator chains per column vector."""
     if r == MR:
-        _nopack_block[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](c, a, b, i)
+        _nopack_block[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC, ADT=ADT, BDT=BDT](c, a, b, i)
     else:
         comptime for t in range(1, MR):
             if r == t:
-                _nopack_block[dtype, cdtype, t, NR_VECS, NELTS, ACC=ACC](c, a, b, i)
+                _nopack_block[dtype, cdtype, t, NR_VECS, NELTS, ACC=ACC, ADT=ADT, BDT=BDT](c, a, b, i)
 
+
+
+@always_inline
+def _widen_a_into[
+    dtype: DType, a_org: ImmutOrigin
+](
+    a: Tile[dtype, a_org],
+    r0: Int,
+    rows: Int,
+    dst: UnsafePointer[Float32, MutUntrackedOrigin],
+):
+    """Rows [r0, r0+rows) of A widened to f32 into a dense buffer at dst.
+    For f16/bf16 no-pack tiles: gathering an f16 scalar and broadcasting it
+    costs two ALU ops per row per K step on the FMA ports, where an f32
+    broadcast from memory runs on a load port."""
+    comptime W = 16
+    var cols = a.cols
+    for r in range(rows):
+        var s = a.row(r0 + r)
+        var d = dst + r * cols
+        var j = 0
+        while j + W <= cols:
+            (d + j).store((s + j).load[width=W]().cast[DType.float32]())
+            j += W
+        while j < cols:
+            d[j] = s[j].cast[DType.float32]()
+            j += 1
 
 
 def serial_gemm[
@@ -180,7 +208,8 @@ def serial_gemm[
 
 
 def nopack_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
+    WIDEN: Bool = False,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -211,6 +240,37 @@ def nopack_gemm[
         ROUTE_NOPACK, MR, NR_VECS, NELTS, size_of[Scalar[CDT]](),
         size_of[Scalar[dtype]](), KC, 0, 0,
     )
+    comptime if WIDEN:
+        comptime assert KC == 0, "WIDEN runs the single-panel sweep"
+        # Each worker widens its own band of A to f32 first, so the tile's
+        # A broadcasts read f32 straight from memory (see `_widen_a_into`).
+        var k = a_view.cols
+        var n = b_view.cols
+        var b_len = (k * n + 15) // 16 * 16
+        var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
+        var aw = scratch.ptr.bitcast[Float32]()
+        var bw0 = aw + m * k
+
+        def wworker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read rows_per, read aw, read bw0, read b_len}:
+            var i0 = worker_id * rows_per
+            var i1 = min(m, i0 + rows_per)
+            if i1 <= i0:
+                return
+            _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
+            var bp = bw0 + worker_id * b_len
+            _widen_a_into(b_view, 0, k, bp)
+            var at = Tile(aw.as_immutable(), m, k, k)
+            var bt = Tile(bp.as_immutable(), k, n, n)
+            for i in range(i0, i1, MR):
+                _nopack_rows[
+                    dtype, CDT, MR, NR_VECS, NELTS,
+                    ADT=DType.float32, BDT=DType.float32,
+                ](c_view, at, bt, i, min(MR, i1 - i)
+                )
+
+        fork_join(wworker, num_workers)
+        scratch.release()
+        return
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
         var i0 = worker_id * rows_per
@@ -243,7 +303,8 @@ def nopack_gemm[
 
 
 def nopack_ncols_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
+    WIDEN: Bool = False,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
     band of C's columns, in whole vectors, and runs the M-row register tile
@@ -259,6 +320,34 @@ def nopack_ncols_gemm[
     var n = c_view.cols
     var vecs = ceildiv(n, NELTS)
     var nw = max(1, min(num_physical_cores(), vecs))
+    comptime if WIDEN:
+        # Every worker reads all of A, so each widens a private f32 copy
+        # (a few rows: the copy is small next to its band of columns). B
+        # stays f16: each element feeds only the few rows, so widening it
+        # ahead of the tile saves nothing.
+        var k = a_view.cols
+        var per = (m * k + 15) // 16 * 16
+        var scratch = Scratch(max(1, nw * per) * 4)
+        var aw0 = scratch.ptr.bitcast[Float32]()
+
+        def wworker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read per, read aw0}:
+            var j0 = min(n, ((wid * vecs) // nw) * NELTS)
+            var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
+            if j1 <= j0:
+                return
+            var ap = aw0 + wid * per
+            _widen_a_into(a_view, 0, m, ap)
+            var at = Tile(ap.as_immutable(), m, k, k)
+            var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
+            var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
+            for i in range(0, m, MR):
+                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
+                    cw, at, bw, i, min(MR, m - i)
+                )
+
+        fork_join(wworker, nw)
+        scratch.release()
+        return
 
     def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read vecs, read nw}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)

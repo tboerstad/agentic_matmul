@@ -19,7 +19,7 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
 from matmul.kblock import prefetch_ncols_gemm
-from matmul.ksplit import ksplit_gemm
+from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
@@ -842,6 +842,31 @@ def _widen_f16_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Whether an f16 shape (ACCURATE, no AMX-FP16) runs the K split that
+    widens A per row block (`widen_ksplit_gemm`). Up to N = 320 with K from
+    1024 it ran ahead of both the f16 cascade and the widened f32 copies:
+    3106x65x8172 1.13x, 1000x64x8000 1.6x, 400x100x8000 1.9x, 200x192x3000
+    1.9x, 32x200x6000 2.1x, 300x300x1500 1.4x, 250x320x2000 1.5x,
+    3000x16x6000 1.35x. Past 256K elements of C, or 128K under K = 2048,
+    the f32 partials weigh more than the split saves (4000x100x3000 0.93x,
+    2000x150x2500 0.97x, 2000x128x1024 0.93x, 3000x80x1200 0.93x),
+    and a B slice past three quarters of the L2 streams from L3 for every
+    row block (334x384x6690 0.75x, 8x300x8000 level). Under 32 rows the
+    f16 cascade's few-row routes held (16x128x8000 0.90x)."""
+    var l2 = l2_cache_size()
+    l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+    var slice_b = ceildiv(k, 64 * num_physical_cores()) * 64 * n * 4
+    return (
+        m >= 32
+        and n <= 320
+        and k >= 1024
+        and (m * n <= (1 << 17) or (m * n <= (1 << 18) and k >= 2048))
+        and 4 * slice_b <= 3 * l2
+        and ceildiv(k, 64) >= num_physical_cores()
+    )
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -951,6 +976,12 @@ def matmul_dispatch[
     # f32 cascade, fed with widened copies of A and B, ran its shapes at
     # 70-85% of the FMA peak where the f16 cascade reached 55%
     # (matmul/widen.mojo).
+    # Up to N = 320 over a deep K, a K split that widens A one row block at
+    # a time skips the f32 copy of A (`_widen_ksplit_ok`).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        if _widen_ksplit_ok(m, n, k):
+            widen_ksplit_gemm[dtype, 6, 4](c, a, b)
+            return
     comptime if dtype == DType.float16 and not FAST:
         if _widen_f16_ok(m, n, k):
             var held = widen_acquire()
@@ -962,6 +993,32 @@ def matmul_dispatch[
                 )
                 widen_output(cache, c)
                 widen_release(cache)
+                return
+    # Smaller f16 shapes stay in f16 storage, and the no-pack tiles widen A
+    # (and B, for many rows) to f32 per worker first (`WIDEN`): an f16 A
+    # broadcast costs two ALU ops on the FMA ports per row and K step.
+    # Few rows (8-64) split C's columns: 13x534x2181 2.3x, 29x219x1013 2.1x,
+    # 18x516x933 2.0x, 14x145x1434 1.9x, 39x561x2179 1.9x, 63x587x1637
+    # 1.6x, 9x842x664 1.6x, 62x364x374 1.5x. A narrower N or a B past 3 MB
+    # lost (28x68x1093 0.82x, 26x971x2048 0.86x, 38x964x1820 0.83x), and
+    # from 41 rows so did a B past 2 MB (64x1500x1000 0.89x). At 64 rows an
+    # N up to 128 stays on the thin-N route (64x128x600 0.90x).
+    # From 128 rows with a B whose f32 copy fits 1 MB, each worker widens
+    # all of B and splits M: 150x217x865 2.1x, 256^3 1.6x, 597x450x140
+    # 1.6x, 427x148x965 1.5x, 224x176x631 1.4x, 300^3 1.4x, 128^3 1.25x,
+    # 303x1005x167 1.25x. Larger copies lost (269x251x1519 0.87x, 564x492x994
+    # 0.68x), and so did N under 96 (130x93x1420 0.90x).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        if m * n * k >= (1 << 19):
+            if (
+                8 <= m <= 64
+                and n >= (128 if m < 64 else 192)
+                and k * n * 2 <= ((3 << 20) if m <= 40 else (2 << 20))
+            ):
+                nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
+                return
+            if m >= 128 and n >= 96 and k * n * 4 <= (1 << 20):
+                nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                 return
     # f32 under Precision.FAST: the same bf16 tile kernel, with A rounded to
     # bf16 in a pre-pass and B as it packs, accumulating in f32 (torch's
