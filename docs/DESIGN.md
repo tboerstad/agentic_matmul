@@ -2216,6 +2216,34 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
 
+### Few rows over a wide N: prefetching column split
+
+With a few rows each element of B feeds only m FMAs, so these shapes run at
+the speed B comes in from L3. The packed kernels copy B into panels first,
+and on f32 9x5454x400 that copy (about 80 GB/s) took 100 us of the 174 us
+while the FMAs waited. The plain column split (`nopack_ncols_gemm`) skips the
+copy but walks B 3-4 cache lines per K step at the stride of a whole B row,
+which the hardware prefetchers do not follow. Reading the B bands alone ran
+at 105-156 GB/s on four cores, so bandwidth was not the wall.
+
+`prefetch_ncols_gemm` (matmul/kblock.mojo) splits C's columns over the
+cores in whole vectors and walks each band K panel (512) by K panel, one
+NR-wide column panel at a time, with every row block of C run over that
+piece of B before the next. The first row block prefetches the B row 8 K
+steps ahead, the later ones 4. Row blocks are made even (R = ceil(m /
+ceil(m / 9))) on an R x min(4, 28 / R) vector tile. Results are bit-identical
+to the packed kernels' (same K order per element).
+
+Routed for f32 with 2-64 rows and f64 with 2-16 rows, N >= 256 above M,
+K >= 32, M*N*K >= 2^22, B up to 64 MB (past about 100 MB the K split won in
+review, f32 9x3000x30000 0.81x): f32 9x5454x400 2.1x (230 -> 480 GFLOPS, torch 300),
+11x2121x857 2.4x, 15x4784x165 1.85x, 9x1583x3162 1.83x, 8x3050x4267 1.65x,
+47x2434x448 1.43x; f64 15x1731x313 2.4x, 5x869x1059 2.6x, 2x3841x4404
+2.0x, 13x3713x1495 1.6x; 66 random shapes in the band 0.97-2.6x. f64 from
+17 rows lost (36x6986x104 0.66x, 65x4307x213 0.62x), f32 past 64 rows read
+mixed, and N in 512-column steps (B rows 2 KB apart) lost (12x512x2000
+0.71x, 16x1024x1000 0.78x). Idea and prototype from a Fable 5.2 consult.
+
 ### f32 few rows, shallow K, wide N past 2 MB
 
 The f32 column split for up to 32 rows with K <= 256 stopped at a 2 MB B
