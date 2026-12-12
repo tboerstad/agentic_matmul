@@ -827,14 +827,18 @@ def _widen_f16_ok(m: Int, n: Int, k: Int) -> Bool:
     3106x65x8172 1.19x, 512x2048x11008 1.27x, 845x459x1159 1.29x. A wide N
     already runs well in f16 and lost to the copies (96x11008x2048 0.71x,
     128x2000x2000 0.87x, 202x750x2167 0.87x), and so did fewer than 64 rows
-    (33x722x1907 0.76x) and small cubes (256^3 0.82x, 384^3 0.94x)."""
-    # The f32 copies stay allocated between calls, so they stop at 192 MB
-    # (8192^2 operands fit; larger shapes keep the f16 cascade).
+    (33x722x1907 0.76x) and shapes under about 2.3e8 multiply-adds, where
+    the copies weigh more (300x300x746 0.80x, 64x64x16384 0.81x, 512^3
+    0.83x, 200x200x4000 0.96x; from 400x400x1500 and 640^3 it won 1.16x),
+    and so did a C under 100K elements over a deep K (256x256x4096 0.94x)."""
+    # The f32 copies stay allocated between calls, so they stop at 256 MB
+    # (larger shapes keep the f16 cascade).
     return (
         m >= 64
         and (n <= m or k >= 4 * n)
-        and m * n * k >= (1 << 26)
-        and 4 * (m * k + k * n + m * n) <= (192 << 20)
+        and m * n * k >= (7 << 25)
+        and m * n >= 100000
+        and 4 * (m * k + k * n + m * n) <= (256 << 20)
     )
 
 
