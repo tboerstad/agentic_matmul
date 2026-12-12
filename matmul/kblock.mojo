@@ -1,0 +1,204 @@
+"""Column-split no-pack GEMM with software prefetch of B, for a few rows of
+C over a wide N whose B lives in L3.
+
+At 9-32 rows each element of B feeds only a few FMAs, so the run time is the
+time to bring B in from L3. The packed kernels copy B into panels first, and
+that copy ran at about 80 GB/s while the FMAs waited (f32 9x5454x400: 100 us
+of packing, 83 us of compute). The plain column split reads B in place but
+walks it 3-4 cache lines per K step at a stride of a whole B row, which the
+hardware prefetchers do not follow. This kernel reads B in place and asks
+for each B row a few K steps ahead itself.
+
+Every core owns a band of C's columns, in whole vectors. The band is walked
+K panel by K panel, and inside a K panel one NR-wide column panel at a time:
+all row blocks of C run over that KC x NR piece of B before the next piece.
+The first row block prefetches B PFD K steps ahead, so the piece arrives
+from L3 under its FMAs; the later row blocks prefetch PFD2 steps ahead and
+read the same piece from L1/L2. The row blocks are made as even as possible
+(R = ceil(m / ceil(m / MRMAX)) rows each) and the tile is R rows by
+min(4, ACCS / R) vectors, so there is no short remainder block."""
+
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from matmul.microkernel import RegisterTile, load_a_col, load_b_row
+from matmul.tile import Tile
+from std.math import ceildiv
+from std.sys import num_physical_cores, simd_width_of
+from std.sys.intrinsics import PrefetchOptions, masked_load, prefetch
+
+
+@always_inline
+def _pf_row[
+    dtype: DType, NR_VECS: Int, NELTS: Int, org: ImmutOrigin
+](b: Tile[dtype, org], p: Int):
+    """Prefetch the NR-wide piece of B row p into L1 (one hint per vector
+    plus the last element, in case the piece straddles one more line)."""
+    var pf = b.addr(p, 0)
+    comptime for l in range(NR_VECS):
+        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+            pf + l * NELTS
+        )
+    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+        pf + NR_VECS * NELTS - 1
+    )
+
+
+@no_inline
+def _kb_block[
+    dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+):
+    """Rows [i, i+R) of C over one column panel (c.cols <= NR) and the K
+    range of the `a` / `b` views. ACC adds to C (later K panels); PFD > 0
+    prefetches the B row PFD K steps ahead. Prefetching past the last row
+    of the panel is harmless: a prefetch never faults."""
+    comptime NR = NR_VECS * NELTS
+    var k = a.cols
+    if c.cols < NR:
+        _kb_tail[dtype, R, NR_VECS, NELTS, ACC](c, a, b, i)
+        return
+    var tile = RegisterTile[dtype, R, NR_VECS, NELTS]()
+    comptime if ACC:
+        tile.load(c.sub(i, 0))
+    for p in range(k):
+        comptime if PFD > 0:
+            _pf_row[dtype, NR_VECS, NELTS](b, p + PFD)
+        tile.rank1_update(
+            load_a_col[R, dtype](a.addr(i, p), a.stride),
+            load_b_row[NR_VECS, NELTS, dtype](b.addr(p, 0)),
+        )
+    tile.store(c.sub(i, 0))
+
+
+@no_inline
+def _kb_tail[
+    dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+):
+    """The band's last, narrower column panel, on a tile of just the vectors
+    it needs with B read through a lane mask."""
+    var nv = (c.cols + NELTS - 1) // NELTS
+    comptime for v in range(1, NR_VECS + 1):
+        if nv == v:
+            _kb_tail_tile[dtype, R, v, NELTS, ACC](c, a, b, i)
+
+
+@always_inline
+def _kb_tail_tile[
+    dtype: DType, R: Int, NV: Int, NELTS: Int, ACC: Bool,
+    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    i: Int,
+):
+    var cols = c.cols
+    var k = a.cols
+    var lane = SIMD[DType.int32, NELTS]()
+    comptime for e in range(NELTS):
+        lane[e] = Int32(e)
+    var masks = InlineArray[SIMD[DType.bool, NELTS], NV](uninitialized=True)
+    comptime for nr in range(NV):
+        masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
+    var tile = RegisterTile[dtype, R, NV, NELTS]()
+    comptime if ACC:
+        tile.load_masked(c.sub(i, 0), R, cols)
+    for p in range(k):
+        var bp = b.addr(p, 0)
+        var bv = InlineArray[SIMD[dtype, NELTS], NV](uninitialized=True)
+        comptime for nr in range(NV):
+            bv[nr] = masked_load[NELTS](
+                bp + nr * NELTS, masks[nr], SIMD[dtype, NELTS](0)
+            )
+        tile.rank1_update(load_a_col[R, dtype](a.addr(i, p), a.stride), bv)
+    tile.store_masked_vec(c.sub(i, 0), R, cols)
+
+
+@always_inline
+def _kb_panel[
+    dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
+    PFD2: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    rows_per: Int,
+):
+    """One K panel over a band: column panels outer, row blocks inner. Every
+    row block has R rows except possibly a shorter last one."""
+    comptime NR = NR_VECS * NELTS
+    var m = a.rows
+    for j in range(0, c.cols, NR):
+        var w = min(NR, c.cols - j)
+        var cp = Tile(c.ptr + j, m, w, c.stride)
+        var bp = Tile(b.ptr + j, b.rows, w, b.stride)
+        for i in range(0, m, rows_per):
+            var r = min(rows_per, m - i)
+            if i == 0:
+                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD](cp, a, bp, i)
+            elif r == R:
+                _kb_block[dtype, R, NR_VECS, NELTS, ACC, PFD2](cp, a, bp, i)
+            else:
+                comptime for t in range(1, R):
+                    if r == t:
+                        _kb_block[dtype, t, NR_VECS, NELTS, ACC, PFD2](
+                            cp, a, bp, i
+                        )
+
+
+def prefetch_ncols_gemm[
+    dtype: DType,
+    MRMAX: Int = 9,
+    KC: Int = 512,
+    PFD: Int = 8,
+    PFD2: Int = 4,
+    ACCS: Int = 28,
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B over column bands per core, B read in place with software
+    prefetch. For dtypes that compute natively (f32, f64). MRMAX caps the
+    rows per register tile and ACCS the accumulators per tile."""
+    comptime NELTS = simd_width_of[dtype]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var vecs = ceildiv(n, NELTS)
+    var nw = max(1, min(num_physical_cores(), vecs))
+    var rows_per = ceildiv(m, ceildiv(m, MRMAX))
+
+    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read rows_per}:
+        var j0 = min(n, ((wid * vecs) // nw) * NELTS)
+        var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
+        if j1 <= j0:
+            return
+        var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
+        for pc in range(0, k, KC):
+            var kc = min(KC, k - pc)
+            var ak = Tile(a_view.addr(0, pc), m, kc, a_view.stride)
+            var bk = Tile(b_view.addr(pc, j0), kc, j1 - j0, b_view.stride)
+            comptime for t in range(1, MRMAX + 1):
+                if rows_per == t:
+                    comptime NV = min(4, ACCS // t)
+                    if pc == 0:
+                        _kb_panel[dtype, t, NV, NELTS, False, PFD, PFD2](
+                            cw, ak, bk, rows_per
+                        )
+                    else:
+                        _kb_panel[dtype, t, NV, NELTS, True, PFD, PFD2](
+                            cw, ak, bk, rows_per
+                        )
+
+    fork_join(worker, nw)

@@ -216,11 +216,44 @@ def main() raises:
     check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
     check[DType.float32](73, 909, 3793, 1e-3)   # packed K split, 1-row M tail, ragged N
+    check[DType.float32](9, 5454, 400, 1e-3)    # few rows, wide N: prefetching column split
+    check[DType.float32](21, 3891, 1049, 2e-3)  # same, 3 row blocks, 3 K panels, ragged band
+    check[DType.float32](63, 1001, 777, 2e-3)   # same at 64 rows
+    check[DType.float32](2, 1231, 2459, 2e-3)   # same, 2 rows
+    check[DType.float64](13, 3713, 1495, 1e-9)  # f64 prefetching column split
+    check[DType.float64](5, 869, 1059, 1e-9)    # same, 5 rows, ragged band
+    check[DType.float32](21, 3878, 163, 1e-3)   # few rows, shallow K, B past 2 MB: column split
+    check[DType.float32](7, 8725, 113, 1e-3)    # same, up to 8 rows to 6 MB
+    check[DType.float64](6, 322, 3760, 1e-9)    # f64 few rows past 6 MB: no-pack K split
+    check[DType.float64](13, 201, 5109, 1e-9)   # same from 7 rows: packed K split, M tail
+    check[DType.float64](11, 65, 15001, 1e-9)   # same at N 64-127
+    check[DType.float32](35, 170, 6862, 2e-3)   # narrow N deep K, B past 4 MB: no-pack K split
+    check[DType.float32](141, 133, 15845, 3e-3) # same past 6 MB: packed K split, ragged N
+    check[DType.float32](61, 57, 40001, 4e-3)   # same, N 48-63: no-pack K split
+    check[DType.float64](121, 66, 11071, 1e-9)  # f64 narrow N deep K: packed K split
+    check[DType.float64](23, 150, 10001, 1e-9)  # f64 17-32 rows past 6 MB
+    check[DType.float32](41, 1609, 1037, 1e-3)  # wide N, 40-192 rows: 2D grid, ragged N
+    check[DType.float32](175, 1061, 1048, 1e-3) # same, 1-row M tail
+    check[DType.float32](84, 416, 455, 1e-3)    # tall K, ragged last j-tile: 2D grid
+    check[DType.float32](181, 401, 527, 1e-3)   # same, 1-row M tail
+    check[DType.float64](1001, 69, 7333, 1e-9)  # f64 thin N deep K, B under 6 MB: no-pack K split
+    check[DType.float32](1001, 69, 7333, 3e-3)  # thin N, deep K, B just under the L2: K split
     check[DType.float64](61, 333, 4099, 1e-9)   # f64 packed K split, uneven K slices
     check[DType.float32](9, 130, 1100, 1e-3)    # packed K split, one partial panel per tile
+    check[DType.float32](223, 321, 4001, 1e-3)  # packed K split, 192-300 rows
+    check[DType.float64](255, 333, 3001, 1e-9)  # f64 packed K split, 192-256 rows
     check[DType.float32](373, 83, 5131, 1e-3)   # K split, 257-512 rows, odd tails
     check[DType.float64](301, 101, 4999, 1e-9)  # f64 K split, 257-512 rows
     check[DType.float32](7, 385, 5017, 1e-3)    # K split, few rows, B past 6 MB
+    check[DType.float64](2145, 40, 4656, 1e-9)  # f64 thin N, B past 1 MB: K-panelled no-pack
+    check[DType.float64](603, 33, 9001, 1e-9)   # f64 thin N, K-panelled, ragged last panel
+    check[DType.float64](177, 99, 976, 1e-9)    # f64 N 65-192, 100-255 rows: grid band
+    check[DType.float64](1745, 70, 4184, 1e-9)  # f64 N 65-192, K just past 4096: grid
+    check[DType.float32](131, 77, 501, 1e-3)    # thin N 65-127: 6x4 no-pack tile
+    check[DType.float32](1031, 103, 333, 1e-3)  # thin N past 96, 1024+ rows: pack-B-only grid
+    check[DType.float64](7, 519, 4099, 1e-9)    # f64 6-16 rows, deep K: packed K split
+    check[DType.float32](433, 79, 7239, 1e-3)   # thin N, B past the L2: K split
+    check[DType.float64](131, 101, 5003, 1e-9)  # f64 thin N, deep K: packed K split
     check[DType.float64](703, 701, 699, 1e-9)   # f64 square-ish, uneven columns: 2D grid
     check[DType.float32](431, 401, 397, 1e-3)   # f32 near-square, no-pack M split, all tails
     check[DType.float32](448, 448, 448, 1e-3)   # f32 near-square at the top of the B cut

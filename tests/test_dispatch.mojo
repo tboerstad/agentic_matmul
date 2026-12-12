@@ -82,6 +82,8 @@ def main() raises:
         check_ksplit(10, 10, kk)
     check_ksplit(5, 5, 65)
     check_ksplit(6, 8, 64)
+    check_ksplit(10, 943, 4156)  # slice past the L2: column chunks, ragged last chunk
+    check_ksplit(13, 1001, 3001)  # same, row tail block
     # Exercise full MR panels, NR remainders, and M tails for both orientations.
     # M>256 hits the new wide-N 6x32 branch; 257/300 also stress its M-tail.
     var ms = [2, 3, 4, 5, 6, 7, 13, 64, 65, 70, 96, 128, 130, 256, 257, 300, 384, 512]
@@ -98,6 +100,9 @@ def main() raises:
     check(37, 4, 5000)    # N = 4 row-dot
     check(500, 3, 129)    # N = 3 row-dot
     check(513, 515, 517)  # near-square, K > N > M: square-ish route
+    check(732, 1869, 14)  # f64 shallow K, N > M: M-parallel no-pack, ragged N
+    check(481, 1627, 31)  # same route at its K and row edges
+    check(67, 1501, 3)    # same route, few rows, K below the unroll
     check(64, 64, 4096)   # K-split
     check(1000, 100, 1000)  # mid N on the 2D pack-B-only grid
     check(5, 193, 777)      # few rows, column-parallel no-pack
