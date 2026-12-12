@@ -866,6 +866,10 @@ def _amx_convert_block[
                 memset_zero(d + full + 32, kc - full - 32)
 
 
+comptime _AMX_PACK_A_MIN_TILES = 8
+comptime _AMX_PACK_A_MAX_K = 1024
+
+
 def _amx_tile_dtype[dtype: DType]() -> DType:
     """The dtype the tiles multiply in: bf16 for bf16 and for f32 (the FAST
     precision mode rounds f32 inputs to bf16), f16 for f16."""
@@ -963,7 +967,38 @@ def amx_bf16_gemm_geo[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
+    # A tile row is 64 bytes, and when the rows of A do not start on cache
+    # lines (K not a multiple of 32, or A itself unaligned) every row of
+    # every tile load straddles two lines: a K step took 84 ns at the
+    # 249x4791x3185 stride against 46 ns line-aligned, and 38-50 ns against
+    # 30-36 ns with the block in the L1 (K = 282 and 408).
     var group = per if rows_own_c else max(1, min(group_req, per))
+    var a_split = False
+    comptime if not CONVERT_A:
+        a_split = (
+            (a_view.stride * size_of[Scalar[dtype]]()) % 32 != 0
+            or Int(a_view.ptr) % 64 != 0
+        )
+    # With at least `_AMX_PACK_A_MIN_TILES` j-tiles in a group, each worker
+    # copies the 32-row A block it is about to sweep into line-aligned rows
+    # of its own, once per group and K block (the same per-worker block the
+    # f32 path rounds into), and the sweep then needs neither padded tail.
+    # The copy costs about one to two K steps per K step copied and every
+    # j-tile of the group gets it back, so it needs a big group; with fewer
+    # j-tiles it lost (0.72-0.91x at 4-6 j-tiles). A block of at most 16
+    # rows gave back 5% (16x4096x4001), and past K 1024 the copy read level
+    # or lost (256x2000x1100 0.87x in review).
+    var pack_a = False
+    comptime if dtype == DType.bfloat16:
+        pack_a = (
+            a_split
+            and group >= _AMX_PACK_A_MIN_TILES
+            and m > 16
+            and k <= _AMX_PACK_A_MAX_K
+        )
+    if pack_a:
+        m_rem = 0
+        k_rem = 0
     # Pack 8 j-tiles (16 panels) at a time when the group is the whole B.
     var pack_sub = 8 if rows_own_c else group
     # With a single K block the accumulators never leave the registers, so
@@ -980,7 +1015,7 @@ def amx_bf16_gemm_geo[
     var bp_per_worker = group * tile_elems
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
-    var ac_per_worker = 32 * kc_len if CONVERT_A else 0
+    var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a) else 0
     var scratch = Scratch(
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
         + 2 * mt_elems
@@ -1005,7 +1040,7 @@ def amx_bf16_gemm_geo[
             pad_in_worker, m, n, k,
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
-            sc_per_worker, pf_c, pack_sub,
+            sc_per_worker, pf_c, pack_sub, False,
         )
     else:
         # TDT is dtype here; the bitcasts only restate that for the parser.
@@ -1015,10 +1050,11 @@ def amx_bf16_gemm_geo[
         if m_rem > 0 and not pad_in_worker:
             _amx_pad_a_tail(a_view, mt_d, kp)
         _amx_sweep(
-            c_view, a_view, b_view, b_view, bp_d, bp_d, kt_d, mt_d, sc_buf,
+            c_view, a_view, b_view, b_view,
+            ac_buf.bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
             pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
             split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-            tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub,
+            tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
         )
     scratch.release()
 
@@ -1064,6 +1100,7 @@ def _amx_sweep[
     sc_per_worker: Int,
     pf_c: Bool,
     pack_sub: Int,
+    pack_a: Bool,
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
@@ -1076,7 +1113,7 @@ def _amx_sweep[
     the second fork_join, and every worker then pulling the other workers'
     rows of the copy across cores (256^3 38 us against bf16's 10 us)."""
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf, read pf_c, read pack_sub}:
+    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf, read pf_c, read pack_sub, read pack_a}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -1133,6 +1170,9 @@ def _amx_sweep[
                         var padded_block = m_rem > 0 and ib == mblocks - 1
                         comptime if CONVERT_A:
                             _amx_convert_block(a_src, ablk, i0, k0, kc)
+                        else:
+                            if pack_a:
+                                _amx_convert_block(a_view, ablk, i0, k0, kc)
                         # Steps read straight from A; the K tail step (if
                         # this K block holds it) comes from the padded copy.
                         var src_steps = steps
@@ -1177,7 +1217,13 @@ def _amx_sweep[
                                         bpg + s * 512, half, two_tall, two_wide,
                                     )
                             else:
-                                if padded_block:
+                                if pack_a:
+                                    for s in range(steps):
+                                        _amx_k_step(
+                                            ablk + s * 32, 16 * kc, 2 * kc,
+                                            bpg + s * 512, half, two_tall, two_wide,
+                                        )
+                                elif padded_block:
                                     for s in range(steps):
                                         _amx_k_step(
                                             mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
