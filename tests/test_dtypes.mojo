@@ -142,6 +142,8 @@ def main() raises:
     check[DType.bfloat16](257, 2049, 2087, 0.03)  # AMX, A rows off the cache lines, deep K (read in place), ragged M, N and K
     check[DType.bfloat16](1100, 1986, 282, 0.02)  # AMX per-block A copy (big group, A rows off the cache lines)
     check[DType.bfloat16](333, 1999, 281, 0.02)   # same, ragged M, N and K
+    check[DType.bfloat16](12, 5233, 19, 0.02)     # few rows, shallow K under 2^22: column split ahead of serial AMX
+    check[DType.bfloat16](23, 1001, 127, 0.02)    # same, ragged N and K
     check[DType.bfloat16](65, 4096, 2048, 0.03)   # thin M, A rows 4 KB apart
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k

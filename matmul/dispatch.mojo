@@ -914,6 +914,30 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
+    # bf16 with under 32 rows and K up to 128 below 2^22, the band where AMX
+    # runs on one core: the column split's four cores ran 1.8-3.3x faster
+    # (8x4096x64, 12x5233x19, 16x2000x32, 18x3012x26, 24x1000x16,
+    # 20x1500x100). Near 32 rows a narrow N kept serial AMX ahead
+    # (31x256x128 0.52x, 31x512x128 0.90x, 24x300x128 0.88x), 25-31 rows
+    # at K 128 lost even at N 1000 (31x1000x128 0.84x), and so did products
+    # under 2^19 (8x300x64 0.89x, 8x300x16 0.47x; the cascade's own warm
+    # check owns that range, and asking twice in one call warmed it). Only
+    # while the pool is warm: a cold wake cost more than the call
+    # (31x1000x128 cold 88 -> 217 us in review, 31x2000x60 0.62x). Without
+    # AMX the cascade picks as before.
+    comptime if dtype == DType.bfloat16:
+        var mnk_b = m * n * k
+        if (
+            8 <= m < 32
+            and n >= (256 if m <= 16 else (400 if m <= 24 else 1000))
+            and k <= (128 if m <= 24 else 64)
+            and (1 << 19) <= mnk_b < (1 << 22)
+            and pool_is_warm()
+            and amx_usable[dtype]()
+        ):
+            nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+            return
+
     # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
     # tdpbf16ps for bf16 on any shape above the tiny cutoff with at least 8
     # rows, tdpfp16ps for f16 inside the stricter amx_f16_shape_ok gate on
