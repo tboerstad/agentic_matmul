@@ -2186,6 +2186,19 @@ the partial sums cost more than they save: f32 at most 32 rows with N >= 2000
 (32x2000x8000 0.92x), f64 at most 16 rows or N >= 1500 (8x512x2048 0.86x,
 150x1500x3000 0.92x).
 
+## Tall K from 192 to 300 rows, narrow N: packed K split
+
+From 192 rows the tall-K packed path uses 4*NELTS-wide j-tiles, so N up to
+640 gives each core one or two tiles (f32 N=320 is 5 tiles on 4 cores). The
+packed K split above shares out evenly here too. Route: 192-300 rows (f32) or
+192-256 rows (f64), N <= 640, K >= 3073 (f32) or 3000 (f64). From 256 rows,
+N=256 and N=512 stay packed (f32 256x256x6000 0.89x in-process), and so does
+N < 320. N <= 192 never reaches `_tall_k` (the `n <= 192` branch takes it). Alternated built binaries vs the previous route (A/A copy), 30
+random shapes, 185-310 rows: f32 223x268x3949 1.92x, 216x277x8425 1.76x,
+226x307x6296 1.71x, 252x513x9590 1.49x, 214x591x3636 1.38x; f64 223x268x3949
+1.55x, 216x277x8425 1.54x, 224x390x3971 1.41x. None below 0.97 (A/A spread
+0.96-1.05).
+
 ## K split: 257-512 rows, and few rows past three quarters of the L2s
 
 `_ksplit_fits` stopped at 256 rows. Up to 32K C elements (so at most 128
@@ -2228,3 +2241,185 @@ The arithmetic order is unchanged, so results are bit-identical. Ruled out
 by measurement: huge pages on C, non-temporal stores, deferred row-wise
 narrowing, next-A prefetch, packing A (0.6x), a shared packed B (0.8-0.97x).
 Found in a Fable 5.2 consult.
+
+### Few rows over a wide N: prefetching column split
+
+With a few rows each element of B feeds only m FMAs, so these shapes run at
+the speed B comes in from L3. The packed kernels copy B into panels first,
+and on f32 9x5454x400 that copy (about 80 GB/s) took 100 us of the 174 us
+while the FMAs waited. The plain column split (`nopack_ncols_gemm`) skips the
+copy but walks B 3-4 cache lines per K step at the stride of a whole B row,
+which the hardware prefetchers do not follow. Reading the B bands alone ran
+at 105-156 GB/s on four cores, so bandwidth was not the wall.
+
+`prefetch_ncols_gemm` (matmul/kblock.mojo) splits C's columns over the
+cores in whole vectors and walks each band K panel (512) by K panel, one
+NR-wide column panel at a time, with every row block of C run over that
+piece of B before the next. The first row block prefetches the B row 8 K
+steps ahead, the later ones 4. Row blocks are made even (R = ceil(m /
+ceil(m / 9))) on an R x min(4, 28 / R) vector tile. Results are bit-identical
+to the packed kernels' (same K order per element).
+
+Routed for f32 with 2-64 rows and f64 with 2-16 rows, N >= 256 above M,
+K >= 32, M*N*K >= 2^22, B up to 64 MB (past about 100 MB the K split won in
+review, f32 9x3000x30000 0.81x): f32 9x5454x400 2.1x (230 -> 480 GFLOPS, torch 300),
+11x2121x857 2.4x, 15x4784x165 1.85x, 9x1583x3162 1.83x, 8x3050x4267 1.65x,
+47x2434x448 1.43x; f64 15x1731x313 2.4x, 5x869x1059 2.6x, 2x3841x4404
+2.0x, 13x3713x1495 1.6x; 66 random shapes in the band 0.97-2.6x. f64 from
+17 rows lost (36x6986x104 0.66x, 65x4307x213 0.62x), f32 past 64 rows read
+mixed, and N in 512-column steps (B rows 2 KB apart) lost (12x512x2000
+0.71x, 16x1024x1000 0.78x). Idea and prototype from a Fable 5.2 consult.
+
+### f32 few rows, shallow K, wide N past 2 MB
+
+The f32 column split for up to 32 rows with K <= 256 stopped at a 2 MB B
+(3-8 rows: 2 MB, 4 MB at 3-4 rows). Past it the packed routes ran these at
+160-280 GFLOPS where torch reaches 400-580. The column split keeps winning
+while each core's quarter of B fits half its L2 (4 MB of B), and up to 8 rows
+(one row block) to 6 MB: 8x6000x150 1.99x, 6x6898x87 1.90x, 3x8454x165
+1.94x, 5x6215x128 1.97x, 24x3000x200 1.23x, 21x6748x92 1.22x, 13x5850x114
+1.36x. Past 6 MB at 8 rows it lost (8x9000x200 0.77x in review). N stops
+at 9000 (8x9500x200 0.72x, 25x9323x105 0.89x past it), C at 200K elements
+near the 4 MB B (31x8990x110 0.95x), and K at 256 (3x3536x437 0.85x).
+
+### f64 few rows, N 64-400, B past 6 MB
+
+The few-row split routes stop at three quarters of the summed L2 (6 MB),
+and the f64 few-row packed K split covers 6-16 rows only from N 256 with
+K >= 4000. Below that N, or K, f64 with 5-16 rows ran the packed routes at
+50-70 GFLOPS (6x322x3760 43 against torch 81). It now splits K: the no-pack
+split up to 6 rows (one row block), the packed split from 7. 6x322x3760
+1.89x (level with torch), 6x289x3238 2.85x, 5x138x9644 2.41x, 7x286x3355
+1.91x, 1.22-2.85x on 28 random shapes. N 64-127 joined after review: 10x127x7000
+1.66x, 6x64x13000 4.0x, 15x75x26039 1.90x, 1.35-4.0x on 24 random shapes.
+
+### Narrow N, deep K, B past the K-split cap
+
+`_ksplit_fits` stops at half the L2 per core (4 MB of B here). Past it,
+narrow N (48-192) with 33-256 rows fell to `_thin_n` or the n <= 192 packed
+tile, which split only rows or a few j-tiles and streamed all of B from L3 per
+core: f32 120-170 GFLOPS (35x170x6862 151, torch 355). Splitting K streams B
+once. f32 takes the no-pack K split up to three quarters of the summed L2
+(and at any B for N 48-63), then the packed K split: 35x170x6862 3.0x,
+100x106x12965 3.0x, 197x117x28437 3.2x, 122x71x15729 3.3x, 60x56x40000 2.8x,
+1.8-3.4x on 26 random shapes. f64 takes the packed K split with 33-127 rows
+(and 17-32 rows past 6 MB): 120x66x11071 2.5x, 82x70x15097 2.5x,
+24x150x10000 1.8x, 1.4-2.5x on 22 random shapes. f64 from 128 rows is the
+thin-N deep-K route's (and read level here), f32 from 257 rows likewise.
+
+### f32 wide N with 40-192 rows: 2D grid
+
+Below 192 rows `_wide_n` ran the N-parallel packed kernel, which packs A on
+every worker and leaves a lopsided last round of 8*NELTS j-tiles (f32
+41x1609x1037 ran at 0.56x of torch). With 40-192 rows and K up to 2048 f32
+now takes the pack-B-only 2D grid, which splits rows too: 41x1609x1037
+1.3-1.8x, 60x1100x1000 1.5x, 175x1061x1048 1.58x, 150x1565x724 1.47x,
+139x2098x878 1.29x, 1.0-1.6x on 50 random shapes. Fewer rows read level or
+lost (22x915x1599 0.91x), and K past 2048 lost (44x3873x2642 0.91x). B
+stops at 16 MB under 128 rows (41x6111x1018 0.94x past it) and at 48 MB from
+128 rows (130x9000x2048 0.97x past it).
+
+### f32 tall K: ragged last j-tile counts by its width
+
+Below 192 rows `_tall_k` sends a shape to the 2D grid when its 8*NELTS
+j-tiles split unevenly over the cores. It counted whole tiles, so f32 N=416
+(4 tiles, the last 32 wide) looked balanced while one core idled most of the
+round: 84x416x455 ran at 0.72x of torch. In f32 below K = 1024 the test now
+weighs the last tile by its width: 84x416x455 1.34x (level with torch),
+158x450x537 1.35x, 181x401x527 1.49x, 60x900x1000 1.24x. From K = 1024 the
+packed K split held (65x416x1200 grid 0.90x), and f64 read mixed (84x416x455
+0.95x, 38x678x769 1.23x), so both keep the whole-tile count.
+
+### K split: column chunks for slices past the L2
+
+`ksplit_gemm` gives each core a K slice of B and runs every MR-row block of
+C over it. When the slice is larger than the L2 and C has more than one row
+block, each block fetched the slice from L3 again (f32 10x943x4156: a 3.9 MB
+slice per core, read twice, 0.69x of torch). The slice is now walked in
+column chunks of at most half the L2, all row blocks per chunk: 10x943x4156
+1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x, 12x400x8000 1.25x, 7x385x5017
+1.19x. Chunking slices between half and all of the L2 lost on N = 256
+(32x256x8000 0.94x), so that range is left as it was.
+
+### f64 shallow K with N above M
+
+With K up to 32 and N above M, f64 used to take the wide-N path, which packs
+B for FMAs that cost less than writing C. The M-parallel no-pack kernel
+(6 rows x 4 vectors) over an L2-resident B wins there: 732x1869x14 101 -> 176
+GFLOPS (torch 173), 900x1700x8 2.1x, 1500x2500x12 1.7x, 2000x3000x16 1.4x,
+1000x2000x32 1.16x, 1.1-1.9x on 30 random shapes in the band. Under 480 rows
+K from 16 up lost (217x1626x32 0.86x), so there K stops at 14. B stops at
+768 KB (400x6000x24 0.89x, 500x8000x32 0.63x), and K past 32 read level or
+lost (1000x1869x50 0.91x).
+
+## f64 narrow N: K-panelled no-pack, wider grid bands
+
+Two f64 holes below N = 192 showed up in the second SOL survey (2145x40x4656
+at 0.56x of torch):
+
+- N < 64 on the M-parallel no-pack kernel with B past 1 MB: every 6-row block
+  streamed all of B, which fell out of L2 next to the streaming A rows (139
+  GFLOPS; 600x64x9000 ran 70). `nopack_gemm` takes a `KC` parameter: each
+  band sweeps all its row blocks over one 1024-deep panel of B (512 KB at
+  N=64) before the next, adding onto C from the second panel on. 3984x44x9645
+  2.58x, 2145x40x4656 1.5x.
+- N 65-192 on the packed fallback (16-column j-tiles, KC=256): from 100 to 255
+  rows it fell to 65-120 GFLOPS once K passed ~700, and from 256 rows once K
+  passed 4096. The pack-B-only grid now also takes f64 at 100-255 rows with K
+  900-4500, at 64-255 rows with N >= 160 and K <= 4500, and from 256 rows up to
+  K = 5120.
+
+Alternated built binaries vs main (A/A copy), 36 random shapes at 64-300 rows,
+N 60-192, K 500-5500: 169x124x1270 1.85x, 191x107x930 1.76x, 177x99x976
+1.75x, 274x149x4795 1.64x, 218x181x3231 1.59x, 149x175x4257 1.36x; and 36 at
+64-4000 rows, N 65-192: 641x87x4468 2.57x, 2328x138x4676 2.30x, 2276x120x4332
+2.26x, 2236x122x4588 2.10x, 825x142x4220 2.09x. Nothing below 0.97 on the
+route (two flags on the old grid band read 1.00-1.01 on 12 rounds).
+
+## f32 thin N, 49-127 columns: 6x4 tile, grid from 1024 rows
+
+Thin f32 N that is not a multiple of 64 ran the 10x2 no-pack tile, which
+sweeps N in 32-column passes. From N = 65 the 6x4 tile (64 columns, 4 B
+vectors per 6 A broadcasts) is faster, except at N = 96 (three full 10x2
+passes, level). From 1024 rows the pack-B-only grid beats both for N <= 64
+and N > 96, from K = 256 (below it the grid lost, 5000x120x64 0.83x).
+Alternated built binaries vs main (A/A copy), 32 random shapes,
+64-5000 rows, N 40-127, K 128-4000: 85x103x1273 1.19x, 377x104x2361 1.16x,
+546x106x2501 1.16x, 1174x104x1260 1.15x, 1692x62x305 1.15x, 456x104x1663
+1.14x, 132x110x1202 1.13x; none below 0.96 (N=96 and N<48, both off the
+route). f32 1454x91x1224 was 0.83x of torch in the SOL survey.
+
+## f64 6-16 rows, N 256-800, deep K: packed K split
+
+The f64 few-row routes (column split, no-pack K split) ran at 40-100 GFLOPS
+on 6-16 rows with N 256-800 and a deep K, where 24 rows already reach 150
+(6x519x5912 was 0.79x of torch). The packed K split keeps the full 6-row tile
+busy on each core's quarter of K. Route: 6-16 rows, N 256-800, K >= 4000 (K
+>= 2500 from N=400). In-process it read level at 24 and 32 rows, lost at
+N=1024 and up (8x1024x3000 0.90x), and lost at K=2500 with N=300 (0.74-0.82x).
+
+Alternated built binaries vs main (A/A copy), 30 random shapes, 4-20 rows,
+N 200-1000, K 2000-10000: 7x275x7165 1.90x, 16x297x8924 1.83x, 9x320x8005
+1.72x, 13x391x6277 1.48x, 9x548x8724 1.35x, 11x591x9843 1.31x, 7x435x7037
+1.19x, 14x474x8089 1.12x. Three flags off the route (5x639x8571,
+7x950x2659, 20x758x3245) read 0.99-1.02 on 12 rounds.
+
+## Many rows, narrow N, B past the L2: K split
+
+N between 48 and 192 columns takes the M-parallel thin routes, which stream
+all of B from L3 once per row block. Once B passes the L2 they slow down as it
+grows: f32 432x79xK ran 212 GFLOPS at K=4000 and 109 at K=10000 (torch 428 on
+432x79x7239, the largest loss in the SOL survey). Split by K, each core keeps
+its quarter of B in its L2. f32 takes the no-pack `ksplit_gemm[6, 4]` from 257
+rows with B between the L2 and three quarters of the summed L2s (near the full
+sum it lost, 300x192x10900 0.76x). f64 takes the packed K split
+from 128 rows, N >= 64, K >= 5000 (at K=4000 it lost, 700x144x4000 0.83x;
+N=50 lost too, 300x50x7000 0.81x).
+
+Alternated built binaries vs main (A/A copy), 30 random shapes, 129-3000
+rows, N 40-200, K 1500-12000: f32 678x98x10931 3.44x, 757x92x8601 3.00x,
+1662x84x8463 2.95x, 972x120x11825 2.92x, 1987x138x8348 2.71x, 753x99x5370
+2.56x; f64 1662x84x8463 2.22x, 757x92x8601 2.17x, 1987x138x8348 2.05x,
+225x87x11011 1.99x, 1814x107x7637 1.88x, 150x145x5998 1.80x. Nothing on the
+route lost; three f32 flags off the route (149x58x8817, 195x53x4687,
+150x145x5998) read 1.00-1.02 on 14 rounds.
