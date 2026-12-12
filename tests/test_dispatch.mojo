@@ -98,6 +98,9 @@ def main() raises:
     check(37, 4, 5000)    # N = 4 row-dot
     check(500, 3, 129)    # N = 3 row-dot
     check(513, 515, 517)  # near-square, K > N > M: square-ish route
+    check(732, 1869, 14)  # f64 shallow K, N > M: M-parallel no-pack, ragged N
+    check(481, 1627, 31)  # same route at its K and row edges
+    check(67, 1501, 3)    # same route, few rows, K below the unroll
     check(64, 64, 4096)   # K-split
     check(1000, 100, 1000)  # mid N on the 2D pack-B-only grid
     check(5, 193, 777)      # few rows, column-parallel no-pack
