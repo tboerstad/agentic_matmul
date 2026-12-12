@@ -1020,6 +1020,36 @@ def matmul_dispatch[
             if m >= 128 and n >= 96 and k * n * 4 <= (1 << 20):
                 nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                 return
+            # Thin N (32-95 columns) over 200+ rows: the same M split with
+            # all of B widened per worker (2000x80x500 1.8x, 3000x40x100
+            # 1.8x, 500x48x1000 1.65x, 1000x64x300 1.45x, 200x95x2600 1.34x,
+            # 377x87x72 1.3x, 3014x71x423 1.27x, 2955x73x2919 1.16x). Past
+            # K = 1200 under 70 columns it read level or lost (627x40x2276
+            # 0.95x, 1455x50x2866 0.96x), and so did 24 columns (229x24x167
+            # 0.92x).
+            if (
+                m >= 200 and 32 <= n < 96 and (k <= 1200 or n >= 70)
+                and k * n * 4 <= (1 << 20)
+            ):
+                nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+                return
+            # Fewer rows over a narrower N or a smaller B: A widened, B read
+            # in f16 (each B element feeds too few rows to pay for its own
+            # copy). 10-32 rows at N 64-127 over any K to a 2 MB B:
+            # 18x85x7562 1.35x, 30x100x2000 1.33x, 10x90x10000 1.2x,
+            # 20x64x3000 1.13x; 33-127 rows to K = 1200 and a 1 MB B:
+            # 110x200x300 2.0x, 72x300x700 1.75x, 56x126x176 1.5x,
+            # 100x100x1000 1.45x, 69x368x1133 1.4x, 127x400x1000 1.16x. Deeper
+            # K lost (75x150x2000 0.90x, 64x96x2000 0.86x, 70x700x1500
+            # 0.87x), and so did 8 rows (8x100x1500 0.93x).
+            if (
+                10 <= m <= 32 and 64 <= n < 128 and k * n * 2 <= (2 << 20)
+            ) or (
+                33 <= m < 128 and n >= 64 and k <= 1200
+                and k * n * 2 <= (1 << 20)
+            ):
+                nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+                return
             # Up to 48 rows with a B past those bounds, the prefetching
             # column split reads B in place in f16 (A and C's partial sums
             # in f32 scratch): 4x8000x1000 1.9x, 10x2847x2721 1.65x,
