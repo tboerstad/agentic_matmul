@@ -849,6 +849,50 @@ def matmul_dispatch[
         if _ksplit_fits[dtype](m, n, k):
             ksplit_gemm[dtype, 6, 4](c, a, b)
             return
+        # Many rows on a narrow N (48-192 columns) with a B past the L2:
+        # the M-parallel thin routes stream all of B from L3 once per row
+        # block, and slow down as B grows (f32 432x79xK: 212 GFLOPS at
+        # K=4000, 109 at 10000). Split by K each core keeps its slice of B
+        # in L2. f32 (no-pack split, B 2-6 MB): 432x79x7000 2.9x,
+        # 700x144x7000 2.6x, 1400x192x7000 2.1x, 300x144x4000 1.3x, while
+        # 432x192x4000 read 0.98x. f64 (packed split, K >= 5000, from 128
+        # rows): 432x79x6000 2.1x, 700x144x6000 2.0x, 1400x100x7000 1.8x,
+        # 128x192x7000 1.6x; at K=4000 it lost (700x144x4000 0.83x), and so
+        # did N=50 (300x50x7000 0.81x).
+        var thin_b = k * n * size_of[Scalar[dtype]]()
+        comptime if dtype == DType.float32:
+            var l2 = l2_cache_size()
+            l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+            # Up to three quarters of the summed L2s: near the full sum the
+            # slices crowd out the partials (300x192x10900, B 8.4 MB:
+            # 0.76x in review), where 6.1 MB still won 1.6x. With K from 6000
+            # it pays from three quarters of the L2: the thin-N tile streams
+            # a B that just fits the L2 past A's long rows (3188x69x7333,
+            # B 2.0 MB, 1.31x, torch 1.5x ahead before; 1437x53x9715 1.52x,
+            # 728x64x8052 1.3x, 1103x67x6602 1.13x). Shallower K at that B
+            # lost (3104x119x2768 0.82x, 3603x174x2101 0.72x).
+            if (
+                m > 256 and 48 <= n <= 192
+                and (l2 < thin_b or (k >= 6000 and 4 * thin_b > 3 * l2))
+                and thin_b <= _split_b_max()
+                and ceildiv(k, 64) >= num_physical_cores()
+            ):
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+                return
+        else:
+            if m >= 128 and 64 <= n <= 192 and k >= 5000:
+                # Up to N = 128 and a 6 MB B the no-pack split ran ahead of
+                # the packed one (3188x69x7333 1.29x, 1000x64x8000 1.47x,
+                # 3000x100x6000 1.2x); wider N or a bigger B lost on it
+                # (442x185x5733 0.66x, 2246x71x14508 0.79x).
+                if n <= 128 and thin_b <= _split_b_max():
+                    ksplit_gemm[dtype, 6, 4](c, a, b)
+                    return
+                comptime NELTS_T = simd_width_of[dtype]()
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS_T, 512, 2, 8 * NELTS_T](
+                    c, a, b
+                )
+                return
         # 2-4 rows with a B past the column-parallel no-pack bound (4 MB):
         # every route here streams B from memory, and splitting K gives each
         # core a contiguous quarter of B's rows, read once, with only a

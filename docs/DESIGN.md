@@ -2215,3 +2215,23 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+## Many rows, narrow N, B past the L2: K split
+
+N between 48 and 192 columns takes the M-parallel thin routes, which stream
+all of B from L3 once per row block. Once B passes the L2 they slow down as it
+grows: f32 432x79xK ran 212 GFLOPS at K=4000 and 109 at K=10000 (torch 428 on
+432x79x7239, the largest loss in the SOL survey). Split by K, each core keeps
+its quarter of B in its L2. f32 takes the no-pack `ksplit_gemm[6, 4]` from 257
+rows with B between the L2 and three quarters of the summed L2s (near the full
+sum it lost, 300x192x10900 0.76x). f64 takes the packed K split
+from 128 rows, N >= 64, K >= 5000 (at K=4000 it lost, 700x144x4000 0.83x;
+N=50 lost too, 300x50x7000 0.81x).
+
+Alternated built binaries vs main (A/A copy), 30 random shapes, 129-3000
+rows, N 40-200, K 1500-12000: f32 678x98x10931 3.44x, 757x92x8601 3.00x,
+1662x84x8463 2.95x, 972x120x11825 2.92x, 1987x138x8348 2.71x, 753x99x5370
+2.56x; f64 1662x84x8463 2.22x, 757x92x8601 2.17x, 1987x138x8348 2.05x,
+225x87x11011 1.99x, 1814x107x7637 1.88x, 150x145x5998 1.80x. Nothing on the
+route lost; three f32 flags off the route (149x58x8817, 195x53x4687,
+150x145x5998) read 1.00-1.02 on 14 rounds.
