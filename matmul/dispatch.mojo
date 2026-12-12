@@ -186,6 +186,14 @@ def _split_b_max() -> Int:
     return ((l2 if l2 > 0 else 2 * 1024 * 1024) * num_physical_cores() * 3) // 4
 
 
+def _ksplit_b_cap() -> Int:
+    """Largest B (bytes) that `_ksplit_fits` takes: half the L2 times the
+    cores, so each core's K slice fits half its L2 (4 MB on a 4-core part
+    with 2 MB L2s)."""
+    var l2 = l2_cache_size()
+    return ((l2 if l2 > 0 else 2 * 1024 * 1024) // 2) * num_physical_cores()
+
+
 def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Small M x N (each <= 256, M * N <= 32K) whose B outgrows half the L2
     while a quarter-per-core slice of it still fits: the M-parallel routes stream all
@@ -213,7 +221,7 @@ def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     # Just past half the L2 the M-parallel kernel still keeps most of B
     # cached (f32 256x128x2049, B 1.05 MB: 0.87x; f64 64x64x2100: 0.88x),
     # so the split starts at 5/8 of the L2.
-    return b_bytes > (5 * half) // 4 and b_bytes <= half * num_physical_cores()
+    return b_bytes > (5 * half) // 4 and b_bytes <= _ksplit_b_cap()
 
 
 # ===========================================================================
@@ -1007,6 +1015,38 @@ def matmul_dispatch[
         # 24x300x7000 won 1.31x and 32x256x8000 1.64x.
         comptime if dtype == DType.float32:
             ksplit_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and not _IS_16_REG
+        and (33 <= m <= 256 if dtype == DType.float32 else 17 <= m < 128)
+        and (48 if dtype == DType.float32 else 64) <= n <= 192
+        and k * n * size_of[Scalar[dtype]]() > (
+            _ksplit_b_cap() if m >= 33 else _split_b_max()
+        )
+    ):
+        # Narrow N, deep K, B past the `_ksplit_fits` cap: the narrow-N
+        # routes (`_thin_n` and the n <= 192 packed tile) split only rows or
+        # a few j-tiles and streamed all of B from L3 per core, 120-170
+        # GFLOPS in f32. Splitting K streams B once: f32 35x170x6862 151 ->
+        # 440 GFLOPS (torch 355), 35x129x10122 3.3x, 100x106x12965 2.5x
+        # (no-pack K split up to three quarters of the summed L2), then the
+        # packed K split: 140x132x15845 2.6x, 197x117x28437 2.9x, 69x131x29564
+        # 2.5x. f64 120x66x11071 2.6x, 82x70x15097 2.5x, 52x142x19853 2.0x,
+        # 99x179x16676 1.5x, and with 17-32 rows past the few-row split
+        # routes' 6 MB: 24x150x10000 1.8x, 20x80x20000 1.8x. f64 from 128
+        # rows read level (160x80x13248 0.99x, 232x91x14110 0.99x), and so
+        # did f32 from N 200. f32 N 48-63 keeps the no-pack K split at any B
+        # (60x56x40000 3.4x over its route, the packed split 2.8x); below 48
+        # it read level (100x24x60000 0.95x).
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            if dtype == DType.float32 and (
+                n < 64 or k * n * size_of[Scalar[dtype]]() <= _split_b_max()
+            ):
+                ksplit_gemm[dtype, 6, 4](c, a, b)
+            else:
+                packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](
+                    c, a, b
+                )
     elif m <= 5:
         _small_batch[FAST=FAST](c, a, b)
     elif n <= 8 * NELTS and (
