@@ -188,7 +188,7 @@ def _split_b_max() -> Int:
 
 def _ksplit_b_cap() -> Int:
     """Largest B (bytes) that `_ksplit_fits` takes: half the L2 times the
-    cores, so each core's share fits half its L2 (4 MB on a 4-core part
+    cores, so each core's K slice fits half its L2 (4 MB on a 4-core part
     with 2 MB L2s)."""
     var l2 = l2_cache_size()
     return ((l2 if l2 > 0 else 2 * 1024 * 1024) // 2) * num_physical_cores()
