@@ -214,6 +214,9 @@ def main() raises:
     check[DType.float64](403, 2001, 127, 1e-9)  # f64 grid, row blocked
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
     check[DType.float32](73, 909, 3793, 1e-3)   # packed K split, 1-row M tail, ragged N
+    check[DType.float64](6, 322, 3760, 1e-9)    # f64 few rows past 6 MB: no-pack K split
+    check[DType.float64](13, 201, 5109, 1e-9)   # same from 7 rows: packed K split, M tail
+    check[DType.float64](11, 65, 15001, 1e-9)   # same at N 64-127
     check[DType.float32](35, 170, 6862, 2e-3)   # narrow N deep K, B past 4 MB: no-pack K split
     check[DType.float32](141, 133, 15845, 3e-3) # same past 6 MB: packed K split, ragged N
     check[DType.float32](61, 57, 40001, 4e-3)   # same, N 48-63: no-pack K split
