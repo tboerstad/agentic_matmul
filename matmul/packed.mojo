@@ -18,6 +18,7 @@ from matmul.microkernel import (
 )
 from matmul.tile import Tile
 from matmul.workspace import Scratch
+from matmul.trace import ROUTE_GRID, ROUTE_PACKED, record_route
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
@@ -213,6 +214,11 @@ def packed_gemm[
     var kc_eff = min(KC, k)
     var bp_per_worker = ceildiv(TILE_N, NR) * kc_eff * NR + KU * NR
     var bp_bytes = (num_workers * bp_per_worker * size_of[Scalar[CDT]]() + 63) & ~63
+    comptime A_MODE = (2 if SHARED_A else 1) if PACK_A else 0
+    record_route(
+        ROUTE_PACKED, MR, NR_VECS, NELTS, size_of[Scalar[CDT]](),
+        size_of[Scalar[dtype]](), kc_eff, TILE_N, A_MODE,
+    )
 
     var ap_per_worker: Int = 0
     var ap_elems: Int = 1  # min size-1 slice when PACK_A is off (A read unpacked)
@@ -357,6 +363,10 @@ def pack_b_only_2d[
     var num_cols = ceildiv(n, NR)
     var num_i_panels = ceildiv(m, MR)
     var num_workers = num_physical_cores()
+    record_route(
+        ROUTE_GRID, MR, NR_VECS, NELTS, size_of[Scalar[CDT]](),
+        size_of[Scalar[dtype]](), k, NR, 0,
+    )
 
     # Split the grid by FMA work. A partial last column runs only the vectors
     # its live columns touch (see `partial_n_microkernel`), so its tiles cost

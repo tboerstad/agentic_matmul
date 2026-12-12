@@ -97,6 +97,7 @@ from matmul.cpu_cache import cpuid, l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
+from matmul.trace import ROUTE_AMX, record_route
 from matmul.workspace import Scratch
 from std.ffi import _Global, external_call
 from std.math import ceildiv
@@ -932,6 +933,7 @@ def amx_bf16_gemm_geo[
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
+    record_route(ROUTE_AMX, 32, 2, 16, 2, size_of[Scalar[dtype]](), kc_req, 0, 0)
 
     var num_j_tiles = ceildiv(n, 32)
     var num_workers = workers_req

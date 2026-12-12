@@ -106,6 +106,20 @@ cache-hot across reps versus the cold-DRAM roofline (see docs/SOL.md idea 5). Th
 numbers are re-measured every run, so they transfer across machines and
 nightlies; the tables in docs/SOL.md are from specific boots and will not match yours.
 
+## The performance model (why a shape is as fast as it is)
+
+`docs/MODEL.md` formalizes the hardware: a `Machine` of about twenty numbers
+(cycles per 64-byte cache line for each access the kernels make, at each cache
+level, plus clock, cache sizes, launch cost and straggle) and one time formula
+per kernel family. `matmul/calibrate.mojo` measures the machine on the box it
+runs on; `matmul/model.mojo` predicts a GEMM's time and splits it by cause
+(FMA limit, tile loss, per-call cost, A, B and C traffic, pack, straggle,
+launch). Build and run `bench/model.mojo` to see predicted against measured
+for the focus shapes on your machine, and to see which term a shape is paying
+for before you tune it. The parallel drivers record their kernel choice in
+`matmul/trace.mojo`; a new parallel driver should call `record_route` so the
+model can see it.
+
 ## Style preferences
 
 - When providing links to the user, always use raw plain text. Do not wrap them in markdown bold (`**`) or other formatting

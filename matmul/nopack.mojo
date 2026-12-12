@@ -17,8 +17,9 @@ from matmul.microkernel import (
     load_b_row,
 )
 from matmul.tile import Tile
+from matmul.trace import ROUTE_NOPACK, record_route
 from std.math import ceildiv
-from std.sys import num_physical_cores, simd_width_of
+from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import masked_load, masked_store
 
 
@@ -206,6 +207,10 @@ def nopack_gemm[
     var m = a_view.rows
     var num_workers = num_physical_cores()
     var rows_per = ceildiv(m, num_workers)
+    record_route(
+        ROUTE_NOPACK, MR, NR_VECS, NELTS, size_of[Scalar[CDT]](),
+        size_of[Scalar[dtype]](), KC, 0, 0,
+    )
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
         var i0 = worker_id * rows_per

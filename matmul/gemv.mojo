@@ -4,6 +4,7 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
 from matmul.fork_join import fork_join
+from matmul.trace import ROUTE_GEMV, record_route
 from std.math import ceildiv
 from std.memory import memset_zero
 from std.memory.unsafe_pointer import alloc
@@ -102,6 +103,10 @@ def decode_gemv[
     var n = c_view.cols
     var k = a_view.cols
     var nw = num_physical_cores()
+    record_route(
+        ROUTE_GEMV, 1, 1, simd_width_of[CDT](), size_of[Scalar[CDT]](),
+        size_of[Scalar[dtype]](), 0, 0, 0,
+    )
 
     # min size-1 alloc when storage == compute (C accumulated in place).
     var stage_len = 1
