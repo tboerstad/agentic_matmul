@@ -186,6 +186,14 @@ def _split_b_max() -> Int:
     return ((l2 if l2 > 0 else 2 * 1024 * 1024) * num_physical_cores() * 3) // 4
 
 
+def _ksplit_b_cap() -> Int:
+    """Largest B (bytes) that `_ksplit_fits` takes: half the L2 times the
+    cores, so each core's share fits half its L2 (4 MB on a 4-core part
+    with 2 MB L2s)."""
+    var l2 = l2_cache_size()
+    return ((l2 if l2 > 0 else 2 * 1024 * 1024) // 2) * num_physical_cores()
+
+
 def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Small M x N (each <= 256, M * N <= 32K) whose B outgrows half the L2
     while a quarter-per-core slice of it still fits: the M-parallel routes stream all
@@ -213,7 +221,7 @@ def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     # Just past half the L2 the M-parallel kernel still keeps most of B
     # cached (f32 256x128x2049, B 1.05 MB: 0.87x; f64 64x64x2100: 0.88x),
     # so the split starts at 5/8 of the L2.
-    return b_bytes > (5 * half) // 4 and b_bytes <= half * num_physical_cores()
+    return b_bytes > (5 * half) // 4 and b_bytes <= _ksplit_b_cap()
 
 
 # ===========================================================================
@@ -908,6 +916,32 @@ def matmul_dispatch[
         # f32 8x1024x400 0.87x), and past a 4 MB B f64 measured level.
         comptime if dtype == DType.float32 or dtype == DType.float64:
             ksplit_gemm[dtype, 6, 4](c, a, b)
+    elif (
+        dtype == DType.float32
+        and not _IS_16_REG
+        and 3 <= m <= 32
+        and m < n <= 9000
+        and m * n <= 200000
+        and k <= 256
+        and n % 512 != 0
+        and (1 << 21) < k * n * size_of[Scalar[dtype]]() <= (
+            (8 << 20) if m <= 8 else _ksplit_b_cap()
+        )
+    ):
+        # f32 few rows, shallow K, wide N past the column split's 2 MB B:
+        # the packed routes ran these at 160-280 GFLOPS (torch 400-580),
+        # and the column split still won while each core's quarter of B
+        # fits half its L2: 24x3000x200 1.25x, 16x4403x194 1.38x,
+        # 24x3824x145 1.40x, 14x4078x219 1.26x, 31x4202x141 1.14x. Up to 8
+        # rows (one row block) it won to 8 MB: 7x8725x113 1.89x, 5x8710x170
+        # 1.70x, 3x6641x224 1.42x. With 9+ rows past 4 MB it lost
+        # (24x8903x119 0.90x, 9x5942x247 0.87x), and so did K past 256
+        # (3x3536x437 0.85x, 4x4729x479 0.88x). Past N 9000 it turned mixed
+        # (8x9500x200 0.72x, 25x9323x105 0.89x, 20x10879x78 0.91x against
+        # 8x10998x82 1.35x), so N stops there, and near the 4 MB B a C past
+        # 200K elements read level or lost (31x8990x110 0.95x, 24x8903x119
+        # 0.90x, 25x9323x105 0.89x).
+        nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif (
         not _IS_16_REG
         and (
