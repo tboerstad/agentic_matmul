@@ -1,0 +1,601 @@
+"""Global schedule optimizer over the compositional Schedule IR.
+
+Generates principled, hardware-derived candidate schedules across:
+  - Legal engines (`simd`, `amx`) and compute dtypes
+  - Exact Z3-optimal and Pareto register tiles (outer-product, mixed
+    full+half vector, 1-row K-unrolled GEMV, K-vectorized rowdot, AMX tiles)
+  - 3D parallel decompositions `(pm, pn, pk)` and load-balanced 2D grids
+  - Critical cache-blocking sizes derived from `(L1, L2, L3)` capacities
+  - Loop orders, per-operand packing, pre-widening, and software prefetching
+
+Uses admissible branch-and-bound lower bounding to prune dominated schedules
+before calling `evaluate`, verifies the optimum with Z3, and computes the gap
+to the provable Speed-of-Light lower bound.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Iterable
+
+from solver.cost_model import CostBreakdown, evaluate
+from solver.hardware import DType, HardwareSpec
+from solver.lower_bound import LowerBound, compute_lower_bound
+from solver.schedule import (
+    EngineKind,
+    Problem,
+    Schedule,
+    check_feasibility,
+    map_to_repo_kernel,
+)
+from solver.verify import VerificationReport, prove_register_tile_optimum, verify_schedule
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    schedule: Schedule
+    cost: CostBreakdown
+    kernel_name: str
+
+
+@dataclass(frozen=True)
+class SolveResult:
+    problem: Problem
+    hardware: HardwareSpec
+    best: CandidateResult
+    top_candidates: tuple[CandidateResult, ...]
+    lower_bound: LowerBound
+    simd_lower_bound: LowerBound
+    verification: VerificationReport | None
+    evaluated_count: int
+    pruned_count: int
+
+
+def _ceildiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _parallel_configs(hw: HardwareSpec, prob: Problem) -> list[tuple[int, int, int, bool]]:
+    """All principled parallel partitions `(pm, pn, pk, grid_2d)` up to `hw.cores`."""
+    configs: list[tuple[int, int, int, bool]] = [(1, 1, 1, False)]
+    p = hw.cores
+    if p <= 1:
+        return configs
+
+    worker_counts = sorted({2, p} if p > 2 else {p})
+    for w in worker_counts:
+        if w > p:
+            continue
+        configs.append((w, 1, 1, False))  # M-split
+        configs.append((1, w, 1, False))  # N-split
+        configs.append((1, 1, w, False))  # K-split
+        configs.append((1, w, 1, True))  # 2D grid over M x N tiles
+    if p >= 4:
+        configs.append((2, p // 2, 1, False))
+    return list(dict.fromkeys(configs))
+
+
+def _simd_tiles(
+    hw: HardwareSpec, prob: Problem, cdt: DType, use_z3_tiles: bool = True
+) -> list[tuple[str, int, int, int, int]]:
+    """Return `(vec_axis, mr, nr_full, nr_half, ku)` candidates from hardware rules."""
+    lanes = hw.lanes(cdt)
+    m, n, k = prob.m, prob.n, prob.k
+    tiles: list[tuple[str, int, int, int, int]] = []
+
+    if m == 1:
+        tiles.append(("n", 1, 1, 0, 8))
+    if 2 <= m <= 5 and hw.vec_regs >= 16:
+        max_nv = 4 if hw.vec_regs >= 32 else 2
+        tiles.append(("n", m, max_nv, 0, 2 if hw.vec_regs >= 32 else 4))
+
+    # Row-dot (K-vectorized) when N is tiny.
+    if n <= 8:
+        for r in (4, 8):
+            if r * n + n + 1 <= hw.vec_regs:
+                tiles.append(("k", r, n, 0, 1))
+            if r * n * 2 + n + 1 <= hw.vec_regs:
+                tiles.append(("k", r, n, 0, 2))
+
+    # Z3 exact register-tile optimum for (m, n, k) on both packed and unpacked modes.
+    if use_z3_tiles:
+        for widen in (False, True) if prob.storage_dtype != cdt else (False,):
+            for ku_opt in (1, 2) if hw.vec_regs >= 32 else (1, 4):
+                z3_opt = prove_register_tile_optimum(
+                    hw, cdt, m, n, k, widen_in_loop=widen, ku=ku_opt
+                )
+                if z3_opt.status == "optimal":
+                    tiles.append(
+                        ("n", z3_opt.mr, z3_opt.nr_full_vecs, z3_opt.nr_half_vecs, ku_opt)
+                    )
+
+    # Canonical Pareto register tiles covering wide, tall, square, and thin-N shapes.
+    if hw.vec_regs >= 32:
+        canonical = [
+            ("n", 6, 4, 0, 2),
+            ("n", 6, 4, 0, 4),
+            ("n", 6, 2, 0, 4),
+            ("n", 8, 3, 0, 2),
+            ("n", 10, 2, 0, 1),
+            ("n", 9, 3, 0, 1),
+            ("n", 12, 1, 0, 1),
+            ("n", 6, 1, 0, 1),
+            ("n", 12, 1, 1, 1),
+            ("n", 9, 2, 1, 1),
+        ]
+    else:
+        canonical = [
+            ("n", 4, 3, 0, 4),
+            ("n", 6, 2, 0, 4),
+            ("n", 6, 1, 0, 4),
+            ("n", 4, 2, 0, 4),
+        ]
+    for t in canonical:
+        tiles.append(t)
+
+    # Deduplicate while preserving order.
+    return list(dict.fromkeys(tiles))
+
+
+def _kc_candidates(hw: HardwareSpec, k: int, nr_bytes: int) -> list[int]:
+    """Critical K-panel depths derived from L1/L2 capacities."""
+    cands = {k}
+    for cap_frac in (hw.l1.capacity_bytes // 2, hw.l2.capacity_bytes // 4, hw.l2.capacity_bytes // 2, hw.l2.capacity_bytes):
+        if nr_bytes > 0:
+            depth = max(32, min(k, (cap_frac // nr_bytes // 32) * 32))
+            if depth > 0:
+                cands.add(depth)
+    for rung in (64, 128, 256, 512, 1024, 2048, 4096):
+        if rung < k:
+            cands.add(rung)
+    return sorted(cands)
+
+
+def _amx_kc_candidates(hw: HardwareSpec, k: int, tile_bytes: int) -> list[int]:
+    cands = {min(k, 32 * _ceildiv(k, 32))}
+    for rung in (512, 1024, 2048, 3072):
+        if rung < k:
+            cands.add(rung)
+    if tile_bytes > 0:
+        cap = (hw.l2.capacity_bytes // 2 // tile_bytes) * 32
+        if 32 <= cap < k:
+            cands.add(cap)
+    return sorted(cands)
+
+
+def _admissible_tile_worker_lb_ns(
+    hw: HardwareSpec,
+    prob: Problem,
+    engine: EngineKind,
+    cdt: DType,
+    mr: int,
+    nr_cols: int,
+    pm: int,
+    pn: int,
+    pk: int,
+    grid_2d: bool,
+    base_lb: LowerBound,
+) -> float:
+    """Admissible lower bound on time for a given tile + parallelism assignment."""
+    active = pm * pn * pk
+    m, n, k = prob.m, prob.n, prob.k
+    peak_core_fpc = hw.peak_flops_per_cycle_per_core(cdt, engine)
+    worker_flops = prob.flops() / float(active)
+    compute_lb_cy = worker_flops / peak_core_fpc
+    # Scale compulsory memory LB conservatively when fewer than all cores run.
+    core_ratio = float(hw.cores) / float(active)
+    bw_lb_cy = max(
+        base_lb.l1_cycles * core_ratio if not hw.l1.shared else base_lb.l1_cycles,
+        base_lb.l2_cycles * core_ratio if not hw.l2.shared else base_lb.l2_cycles,
+        base_lb.l3_cycles,
+        base_lb.dram_cycles,
+    )
+    sync_lb = 0.0 if active <= 1 else (hw.sync.fork_warm_ns if prob.warm_pool else hw.sync.fork_cold_ns)
+    return max(compute_lb_cy, bw_lb_cy) / hw.ghz + sync_lb
+
+
+def generate_candidates(
+    hw: HardwareSpec,
+    prob: Problem,
+    allow_amx: bool = True,
+    use_z3_tiles: bool = True,
+) -> Iterable[tuple[float, Schedule]]:
+    """Yield `(admissible_lb_ns, schedule)` pairs across the unified schedule space."""
+    m, n, k = prob.m, prob.n, prob.k
+    modes = prob.legal_compute_modes(hw)
+    if not allow_amx:
+        modes = [mode for mode in modes if mode[0] != "amx"]
+
+    par_configs = _parallel_configs(hw, prob)
+    seen: set[Schedule] = set()
+
+    for engine, cdt in modes:
+        lb = compute_lower_bound(hw, prob, engine=engine, compute_dtype=cdt)
+        if engine == "amx" and hw.amx is not None:
+            amx_tiles = [(32, 2), (32, 1), (16, 2), (16, 1)]
+            for mr, tn in amx_tiles:
+                nr = tn * hw.amx.tile_n
+                tm = mr // hw.amx.tile_m
+                if tm * tn + tm + tn > hw.amx.tile_regs:
+                    continue
+                kcs = _amx_kc_candidates(hw, k, nr * 2)
+                for pm, pn, pk, grid_2d in par_configs:
+                    if grid_2d or pk > 1:
+                        continue
+                    if pm > 1 and pn > 1:
+                        continue
+                    tile_lb = _admissible_tile_worker_lb_ns(
+                        hw, prob, engine, cdt, mr, nr, pm, pn, pk, grid_2d, lb
+                    )
+                    for kc in kcs:
+                        max_grp = max(1, (hw.l2.capacity_bytes * 3 // 8) // max(1, kc * nr * 2))
+                        grp_nc = min(n, max_grp * nr)
+                        pa_opts = (
+                            ("per_worker", "widen_per_worker")
+                            if prob.storage_dtype == DType.F32
+                            else ("none", "per_worker")
+                        )
+                        for pa in pa_opts:
+                            for pb, lo, mc, nc in (
+                                ("per_worker_group", "nc_kc_mc", min(m, 32), grp_nc),
+                                ("per_worker_group", "mc_kc_nc", min(m, 32), min(n, max(nr, grp_nc))),
+                                ("per_worker_panel", "nc_kc_mc", m, nr),
+                            ):
+                                # Row-major group reuse modeled via grid2d_rowblock when grp > nr and pm == 1.
+                                if pb == "per_worker_group" and grp_nc > nr and pm == 1:
+                                    s_grp = Schedule(
+                                        engine="amx",
+                                        compute_dtype=cdt,
+                                        vec_axis="n",
+                                        mr=mr,
+                                        nr_full_vecs=tn,
+                                        nr_half_vecs=0,
+                                        ku=1,
+                                        kc=kc,
+                                        mc=mr,
+                                        nc=grp_nc,
+                                        loop_order="grid2d_rowblock",
+                                        pm=pm,
+                                        pn=pn,
+                                        pk=pk,
+                                        grid_2d=True,
+                                        pack_a=pa,
+                                        pack_b="per_worker_group",
+                                        sw_prefetch_b=False,
+                                        stage_c_f32=kc < k,
+                                    )
+                                    if s_grp not in seen:
+                                        seen.add(s_grp)
+                                        yield tile_lb, s_grp
+                                s = Schedule(
+                                    engine="amx",
+                                    compute_dtype=cdt,
+                                    vec_axis="n",
+                                    mr=mr,
+                                    nr_full_vecs=tn,
+                                    nr_half_vecs=0,
+                                    ku=1,
+                                    kc=kc,
+                                    mc=mc,
+                                    nc=nc,
+                                    loop_order=lo,  # type: ignore[arg-type]
+                                    pm=pm,
+                                    pn=pn,
+                                    pk=pk,
+                                    grid_2d=False,
+                                    pack_a=pa,
+                                    pack_b=pb,  # type: ignore[arg-type]
+                                    sw_prefetch_b=False,
+                                    stage_c_f32=kc < k,
+                                )
+                                if s not in seen:
+                                    seen.add(s)
+                                    yield tile_lb, s
+            continue
+
+        # SIMD schedules.
+        lanes = hw.lanes(cdt)
+        s_tiles = _simd_tiles(hw, prob, cdt, use_z3_tiles=use_z3_tiles)
+        widen_needed = prob.storage_dtype != cdt
+
+        for vec_axis, mr, nv_f, nv_h, ku in s_tiles:
+            if vec_axis == "k":
+                for pm, pn, pk, grid_2d in par_configs:
+                    if grid_2d or pn > 1 or pk > 1:
+                        continue
+                    s = Schedule(
+                        engine="simd",
+                        compute_dtype=cdt,
+                        vec_axis="k",
+                        mr=mr,
+                        nr_full_vecs=nv_f,
+                        nr_half_vecs=0,
+                        ku=ku,
+                        kc=k,
+                        mc=mr,
+                        nc=nv_f,
+                        loop_order="mc_kc_nc",
+                        pm=pm,
+                        pn=1,
+                        pk=1,
+                        grid_2d=False,
+                        pack_a="none",
+                        pack_b="transpose_cols" if n > 1 else "none",
+                        sw_prefetch_b=False,
+                        stage_c_f32=False,
+                    )
+                    if s not in seen:
+                        seen.add(s)
+                        yield lb.total_ns, s
+                continue
+
+            nr_cols = nv_f * lanes + nv_h * (lanes // 2)
+            for pm, pn, pk, grid_2d in par_configs:
+                # Skip M-parallel for M=1 or column-split when useless.
+                if m == 1 and (pm > 1 or grid_2d):
+                    continue
+                if n <= lanes and pn > 1 and not grid_2d:
+                    continue
+
+                tile_lb = _admissible_tile_worker_lb_ns(
+                    hw, prob, engine, cdt, mr, nr_cols, pm, pn, pk, grid_2d, lb
+                )
+
+                # 1) N-parallel / Serial Goto packed BLIS family (nc_kc_mc).
+                if not grid_2d and pm == 1 and pk == 1:
+                    kcs = _kc_candidates(hw, k, nr_cols * cdt.bytes)
+                    tn_opts = sorted({nr_cols, min(n, 2 * nr_cols), min(n, 4 * nr_cols)})
+                    pa_opts = ("none", "per_worker", "shared")
+                    for kc in kcs:
+                        for tn in tn_opts:
+                            if tn < nr_cols:
+                                continue
+                            for pa in pa_opts:
+                                s = Schedule(
+                                    engine="simd",
+                                    compute_dtype=cdt,
+                                    vec_axis="n",
+                                    mr=mr,
+                                    nr_full_vecs=nv_f,
+                                    nr_half_vecs=nv_h,
+                                    ku=ku,
+                                    kc=kc,
+                                    mc=m,
+                                    nc=tn,
+                                    loop_order="nc_kc_mc",
+                                    pm=1,
+                                    pn=pn,
+                                    pk=1,
+                                    grid_2d=False,
+                                    pack_a=pa,  # type: ignore[arg-type]
+                                    pack_b="per_worker_panel",
+                                    sw_prefetch_b=False,
+                                    stage_c_f32=(widen_needed and kc < k),
+                                )
+                                if s not in seen:
+                                    seen.add(s)
+                                    yield tile_lb, s
+
+                # 2) 2D grid pack-B-only family (grid2d_col & grid2d_rowblock).
+                if grid_2d:
+                    for lo in ("grid2d_col", "grid2d_rowblock"):
+                        nc_grp = nr_cols if lo == "grid2d_col" else min(n, nr_cols * max(2, (hw.l2.capacity_bytes // 2) // max(1, k * nr_cols * cdt.bytes)))
+                        s = Schedule(
+                            engine="simd",
+                            compute_dtype=cdt,
+                            vec_axis="n",
+                            mr=mr,
+                            nr_full_vecs=nv_f,
+                            nr_half_vecs=nv_h,
+                            ku=ku,
+                            kc=k,
+                            mc=min(m, 8 * mr) if lo == "grid2d_rowblock" else m,
+                            nc=max(nr_cols, nc_grp),
+                            loop_order=lo,  # type: ignore[arg-type]
+                            pm=pm,
+                            pn=pn,
+                            pk=1,
+                            grid_2d=True,
+                            pack_a="none",
+                            pack_b="per_worker_group" if lo == "grid2d_rowblock" else "per_worker_panel",
+                            sw_prefetch_b=False,
+                            stage_c_f32=False,
+                        )
+                        if s not in seen:
+                            seen.add(s)
+                            yield tile_lb, s
+
+                # 3) M-parallel / serial nopack & pack_b_all_msplit (mc_kc_nc).
+                if not grid_2d and pn == 1 and pk == 1:
+                    kcs_np = [k]
+                    if k > 1024:
+                        kcs_np.append(min(k, max(256, (hw.l2.capacity_bytes // 2) // max(1, n * cdt.bytes))))
+                        kcs_np.append(1024)
+                    for kc in sorted(set(kcs_np)):
+                        for pa, pb in (
+                            [("none", "none"), ("none", "shared_all")]
+                            + ([("widen_per_worker", "widen_per_worker"), ("widen_shared", "widen_shared")] if widen_needed else [])
+                        ):
+                            if pb == "shared_all" and pm == 1:
+                                continue
+                            s = Schedule(
+                                engine="simd",
+                                compute_dtype=cdt,
+                                vec_axis="n",
+                                mr=mr,
+                                nr_full_vecs=nv_f,
+                                nr_half_vecs=nv_h,
+                                ku=ku,
+                                kc=kc,
+                                mc=mr,
+                                nc=n,
+                                loop_order="mc_kc_nc",
+                                pm=pm,
+                                pn=1,
+                                pk=1,
+                                grid_2d=False,
+                                pack_a=pa,  # type: ignore[arg-type]
+                                pack_b=pb,  # type: ignore[arg-type]
+                                sw_prefetch_b=False,
+                                stage_c_f32=False,
+                            )
+                            if s not in seen:
+                                seen.add(s)
+                                yield tile_lb, s
+
+                # 4) Column-split (pn > 1, pm == 1, pk == 1) nopack & prefetch_ncols.
+                if not grid_2d and pn > 1 and pm == 1 and pk == 1:
+                    n_w_est = _ceildiv(n, pn)
+                    kcs_col = [k]
+                    if k >= 256:
+                        kcs_col.append(min(k, max(128, (hw.l2.capacity_bytes // 2) // max(1, nr_cols * cdt.bytes))))
+                    for kc in sorted(set(kcs_col)):
+                        for pf in (False, True):
+                            for pa in (("none", "widen_per_worker") if widen_needed else ("none",)):
+                                s = Schedule(
+                                    engine="simd",
+                                    compute_dtype=cdt,
+                                    vec_axis="n",
+                                    mr=mr,
+                                    nr_full_vecs=nv_f,
+                                    nr_half_vecs=nv_h,
+                                    ku=ku,
+                                    kc=kc,
+                                    mc=m,
+                                    nc=min(n_w_est, nr_cols) if pf else n_w_est,
+                                    loop_order="kc_mc_nc",
+                                    pm=1,
+                                    pn=pn,
+                                    pk=1,
+                                    grid_2d=False,
+                                    pack_a=pa,  # type: ignore[arg-type]
+                                    pack_b="none",
+                                    sw_prefetch_b=pf,
+                                    stage_c_f32=False,
+                                )
+                                if s not in seen:
+                                    seen.add(s)
+                                    yield tile_lb, s
+
+                # 5) K-split family (pk > 1).
+                if not grid_2d and pk > 1 and pm == 1 and pn == 1:
+                    k_slice = _ceildiv(k, pk)
+                    cw_l2 = max(nr_cols, min(n, ((hw.l2.capacity_bytes // 2) // max(1, k_slice * cdt.bytes)) // nr_cols * nr_cols))
+                    nc_opts = sorted({n, cw_l2, min(n, 2 * nr_cols)})
+                    for nc_val in nc_opts:
+                        for pb, pa, lo, kc_val in (
+                            ("none", "none", "kc_mc_nc", k_slice),
+                            ("per_worker_panel", "per_worker", "nc_kc_mc", min(k_slice, 512)),
+                            *(
+                                [("none", "widen_per_worker", "kc_mc_nc", k_slice)]
+                                if widen_needed
+                                else []
+                            ),
+                        ):
+                            s = Schedule(
+                                engine="simd",
+                                compute_dtype=cdt,
+                                vec_axis="n",
+                                mr=mr,
+                                nr_full_vecs=nv_f,
+                                nr_half_vecs=nv_h,
+                                ku=ku,
+                                kc=kc_val,
+                                mc=m,
+                                nc=nc_val,
+                                loop_order=lo,  # type: ignore[arg-type]
+                                pm=1,
+                                pn=1,
+                                pk=pk,
+                                grid_2d=False,
+                                pack_a=pa,  # type: ignore[arg-type]
+                                pack_b=pb,  # type: ignore[arg-type]
+                                sw_prefetch_b=False,
+                                stage_c_f32=widen_needed,
+                            )
+                            if s not in seen:
+                                seen.add(s)
+                                yield tile_lb, s
+
+
+def solve(
+    hw: HardwareSpec,
+    prob: Problem,
+    top_k: int = 5,
+    allow_amx: bool = True,
+    verify_with_z3: bool = True,
+    warm_inputs: bool = True,
+    repo_only: bool = False,
+) -> SolveResult:
+    """Find the globally optimal Schedule for `(hw, prob)` via branch-and-bound."""
+    modes = prob.legal_compute_modes(hw)
+    if not allow_amx:
+        modes = [m for m in modes if m[0] != "amx"]
+
+    simd_modes = [m for m in modes if m[0] == "simd"]
+    simd_lb = compute_lower_bound(
+        hw, prob, engine="simd", compute_dtype=simd_modes[0][1] if simd_modes else None, warm_inputs=warm_inputs
+    )
+
+    best_lbs = [
+        compute_lower_bound(hw, prob, engine=e, compute_dtype=d, warm_inputs=warm_inputs)
+        for e, d in modes
+    ]
+    overall_lb = min(best_lbs, key=lambda lb: lb.total_ns)
+
+    # Sort candidates by admissible lower bound first so branch-and-bound prunes aggressively.
+    raw = list(
+        generate_candidates(hw, prob, allow_amx=allow_amx, use_z3_tiles=verify_with_z3)
+    )
+    raw.sort(key=lambda item: item[0])
+
+    best_ns = float("inf")
+    best_cand: CandidateResult | None = None
+    distinct_best: dict[str, CandidateResult] = {}
+    evaluated = 0
+    pruned = 0
+
+    for cand_lb, sched in raw:
+        if cand_lb > best_ns and len(distinct_best) >= top_k:
+            pruned += 1
+            continue
+        if check_feasibility(hw, prob, sched):
+            continue
+        kname = map_to_repo_kernel(hw, prob, sched)
+        if repo_only and kname.startswith("NEW_KERNEL_CANDIDATE"):
+            continue
+        cost = evaluate(hw, prob, sched, warm_inputs=warm_inputs)
+        evaluated += 1
+        if not cost.feasible:
+            continue
+        cand = CandidateResult(schedule=sched, cost=cost, kernel_name=kname)
+        if cost.total_ns < best_ns:
+            best_ns = cost.total_ns
+            best_cand = cand
+        prev = distinct_best.get(kname)
+        if prev is None or cost.total_ns < prev.cost.total_ns:
+            distinct_best[kname] = cand
+
+    assert best_cand is not None, f"no feasible schedule found for {prob} on {hw.name}"
+
+    top = tuple(
+        sorted(distinct_best.values(), key=lambda c: c.cost.total_ns)[:top_k]
+    )
+    verification = (
+        verify_schedule(hw, prob, best_cand.schedule, cost=best_cand.cost, warm_inputs=warm_inputs)
+        if verify_with_z3
+        else None
+    )
+
+    return SolveResult(
+        problem=prob,
+        hardware=hw,
+        best=best_cand,
+        top_candidates=top,
+        lower_bound=overall_lb,
+        simd_lower_bound=simd_lb,
+        verification=verification,
+        evaluated_count=evaluated,
+        pruned_count=pruned,
+    )

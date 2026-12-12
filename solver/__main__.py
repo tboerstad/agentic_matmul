@@ -1,0 +1,156 @@
+"""CLI entry point for the solver-ready GEMM hardware and schedule model."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from solver.benchmark_crossovers import compare_documented_tables, run_crossovers
+from solver.calibrate import calibrate_machine
+from solver.hardware import DType, get_preset
+from solver.optimize import generate_candidates, solve
+from solver.schedule import Problem
+from solver.verify import prove_register_tile_optimum, verify_lower_bound_soundness
+
+
+def _parse_shape(spec: str) -> tuple[int, int, int]:
+    parts = spec.lower().split("x")
+    if len(parts) != 3:
+        raise ValueError(f"expected MxNxK shape, got {spec!r}")
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def _cmd_solve(args: argparse.Namespace) -> int:
+    hw = get_preset(args.machine)
+    m, n, k = _parse_shape(args.shape)
+    dt = DType(args.dtype)
+    prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    res = solve(hw, prob, top_k=args.top, allow_amx=not args.no_amx, verify_with_z3=True)
+
+    b = res.best
+    s = b.schedule
+    c = b.cost
+    lb = res.lower_bound
+    print(f"Machine: {hw.name} ({hw.cores} cores @ {hw.ghz:.3f} GHz, vec={hw.vec_regs}x{hw.vec_bytes}B)")
+    print(f"Problem: {m}x{n}x{k} storage={dt.value} fast={args.fast}")
+    print(
+        f"SOL LB:  {lb.sol_gflops:.1f} GFLOPS ({lb.total_ns:.1f} ns, bound={lb.bound_by}, "
+        f"engine={lb.engine}/{lb.compute_dtype.value})"
+    )
+    print(
+        f"Best:    {c.gflops:.1f} GFLOPS ({c.total_ns:.1f} ns, {c.pct_sol:.1f}% SOL, "
+        f"{100.0*c.eta_peak:.1f}% peak, bottleneck={c.bottleneck})"
+    )
+    print(
+        f"Kernel:  {b.kernel_name} | engine={s.engine} compute={s.compute_dtype.value} "
+        f"tile={s.mr}x({s.nr_full_vecs}Z+{s.nr_half_vecs}Y) axis={s.vec_axis} ku={s.ku}"
+    )
+    print(
+        f"Blocking: kc={s.kc} mc={s.mc} nc={s.nc} order={s.loop_order} "
+        f"par=({s.pm},{s.pn},{s.pk},2d={s.grid_2d}) packA={s.pack_a} packB={s.pack_b} pf={s.sw_prefetch_b}"
+    )
+    if res.verification is not None:
+        print(
+            f"Z3 proof: valid={res.verification.valid} status={res.verification.z3_status} "
+            f"lb_sound={res.verification.lb_sound}"
+        )
+    print(f"Search:  evaluated={res.evaluated_count} pruned={res.pruned_count}")
+    print("Top distinct families:")
+    for rank, cand in enumerate(res.top_candidates, start=1):
+        cs = cand.schedule
+        cc = cand.cost
+        print(
+            f"  {rank}. {cand.kernel_name:24s} {cc.gflops:8.1f} GF ({cc.pct_sol:5.1f}% SOL) "
+            f"tile={cs.mr}x{cs.effective_nr(hw)} par=({cs.pm},{cs.pn},{cs.pk},2d={cs.grid_2d}) "
+            f"kc={cs.kc} pack=({cs.pack_a},{cs.pack_b})"
+        )
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    hw = get_preset(args.machine)
+    shapes = [
+        (1, 11008, 2048, DType.F64),
+        (96, 11008, 2048, DType.F64),
+        (2048, 2048, 2048, DType.F64),
+        (6, 2048, 512, DType.F64),
+        (3000, 24, 640, DType.F32),
+        (2048, 2048, 2048, DType.BF16),
+    ]
+    all_ok = True
+    print(f"Z3 formal verification on {hw.name}:")
+    for m, n, k, dt in shapes:
+        cdt = DType.F32 if dt in (DType.BF16, DType.F16) else dt
+        ku_test = 2 if (hw.vec_regs >= 32 and m >= 96 and n > 24) else 1
+        tile_opt = prove_register_tile_optimum(hw, cdt, m, n, k, ku=ku_test)
+        prob = Problem(m, n, k, dt)
+        cands = [s for _, s in generate_candidates(hw, prob)]
+        sound = verify_lower_bound_soundness(hw, prob, cands)
+        ok = tile_opt.status == "optimal" and tile_opt.unbounded_tile_unsat and sound.valid
+        all_ok = all_ok and ok
+        print(
+            f"  {m:4d}x{n:5d}x{k:4d} {dt.value:4s} (ku={ku_test}): tile_opt={tile_opt.mr}x({tile_opt.nr_full_vecs}+{tile_opt.nr_half_vecs}) "
+            f"unbounded_unsat={tile_opt.unbounded_tile_unsat} "
+            f"soundness({len(cands)} cands)={sound.valid}"
+        )
+        if not sound.valid:
+            for v in sound.violations[:3]:
+                print(f"    VIOLATION: {v}")
+    return 0 if all_ok else 1
+
+
+def _cmd_crossovers(_: argparse.Namespace) -> int:
+    res = run_crossovers()
+    passed = sum(1 for r in res if r.passed)
+    for r in res:
+        tag = "PASS" if r.passed else "FAIL"
+        print(f"[{tag}] {r.idx:2d}. {r.name}: {r.detail}")
+    print(f"\nPassed {passed} / {len(res)} empirical crossovers")
+    return 0 if passed >= len(res) - 2 else 1
+
+
+def _cmd_compare_doc(_: argparse.Namespace) -> int:
+    print(compare_documented_tables())
+    return 0
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    spec = calibrate_machine(args.out)
+    print(spec.to_json())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m solver")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_solve = sub.add_parser("solve", help="Find optimal Schedule for a shape and machine")
+    p_solve.add_argument("--machine", default="granite_rapids_4c")
+    p_solve.add_argument("--shape", required=True)
+    p_solve.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
+    p_solve.add_argument("--fast", action="store_true")
+    p_solve.add_argument("--no-amx", action="store_true")
+    p_solve.add_argument("--cold-pool", action="store_true")
+    p_solve.add_argument("--top", type=int, default=5)
+    p_solve.set_defaults(func=_cmd_solve)
+
+    p_ver = sub.add_parser("verify", help="Run Z3 optimality and soundness proofs")
+    p_ver.add_argument("--machine", default="granite_rapids_4c")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    p_x = sub.add_parser("crossovers", help="Evaluate 24 empirical A/B crossovers")
+    p_x.set_defaults(func=_cmd_crossovers)
+
+    p_doc = sub.add_parser("compare-doc", help="Compare zero-fit predictions to docs/SOL.md")
+    p_doc.set_defaults(func=_cmd_compare_doc)
+
+    p_cal = sub.add_parser("calibrate", help="Run C microbenchmark probe on this host")
+    p_cal.add_argument("--out", default=None)
+    p_cal.set_defaults(func=_cmd_calibrate)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

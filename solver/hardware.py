@@ -1,0 +1,515 @@
+"""Pure, kernel-independent architectural hardware specification.
+
+Every parameter here describes an observable property of the CPU, ISA, cache
+hierarchy, TLB, or thread runtime. None of the numbers are fitted to GEMM
+execution times or existing micro-kernels, and transient multi-tenant VM
+artifacts (straggle, stolen cache capacity) are excluded so optimization targets
+true architectural Speed of Light (SOL).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Optional
+
+
+class DType(str, Enum):
+    F64 = "f64"
+    F32 = "f32"
+    BF16 = "bf16"
+    F16 = "f16"
+
+    @property
+    def bytes(self) -> int:
+        if self is DType.F64:
+            return 8
+        if self is DType.F32:
+            return 4
+        return 2
+
+
+@dataclass(frozen=True)
+class CacheLevel:
+    """One level of the memory hierarchy."""
+
+    name: str
+    capacity_bytes: int
+    associativity: int
+    line_bytes: int
+    shared: bool
+    bw_per_core_bpc: float  # bytes per core cycle for one active core
+    bw_agg_bpc: float  # aggregate bytes per core cycle across all cores
+    latency_cycles: float
+    write_allocate_factor: float = 2.0
+    prefetch_streams: int = 16
+
+    def effective_bw_bpc(self, active_cores: int) -> float:
+        """Per-worker effective bandwidth in bytes per core cycle."""
+        n = max(1, active_cores)
+        if not self.shared:
+            return self.bw_per_core_bpc
+        return min(self.bw_per_core_bpc, self.bw_agg_bpc / float(n))
+
+    @property
+    def num_sets(self) -> int:
+        if self.capacity_bytes <= 0 or self.associativity <= 0 or self.line_bytes <= 0:
+            return 1
+        return max(1, self.capacity_bytes // (self.associativity * self.line_bytes))
+
+    @property
+    def set_stride_bytes(self) -> int:
+        """Address stride that maps consecutive rows onto the exact same cache set."""
+        return self.num_sets * self.line_bytes
+
+
+@dataclass(frozen=True)
+class TlbSpec:
+    """Data TLB geometry and miss penalties in core clock cycles."""
+
+    page_bytes: int = 4096
+    l1_entries: int = 64
+    l2_entries: int = 1536
+    l1_miss_cycles: float = 7.0
+    l2_miss_cycles: float = 40.0
+
+
+@dataclass(frozen=True)
+class AmxSpec:
+    """Intel AMX tile unit parameters."""
+
+    tile_regs: int = 8
+    tile_m: int = 16
+    tile_n: int = 16
+    tile_k_bytes: int = 64  # 32 bf16 or f16 elements
+    tdp_cycles: float = 16.0  # cycles per tdpbf16ps / tdpfp16ps instruction
+    tile_load_bpc: float = 84.0  # peak L1 tile-load stream throughput
+    tile_load_l2_bpc: float = 44.0  # sustained L2 tile-load stream throughput
+    tile_cfg_cycles: float = 200.0  # ldtilecfg + tilerelease per worker call
+    split_line_factor: float = 1.7  # slowdown factor when strided tileloadd splits 64B lines
+    supports_bf16: bool = True
+    supports_fp16: bool = True
+
+    @property
+    def k_elems(self) -> int:
+        return self.tile_k_bytes // 2
+
+
+@dataclass(frozen=True)
+class SyncSpec:
+    """Parallel region synchronization costs in nanoseconds."""
+
+    fork_warm_ns: float = 2000.0
+    fork_cold_ns: float = 35000.0
+    phase_barrier_ns: float = 1500.0
+
+
+@dataclass(frozen=True)
+class HardwareSpec:
+    """Complete architectural machine specification."""
+
+    name: str
+    cores: int
+    ghz: float
+    vec_regs: int
+    vec_bytes: int
+    fma_units: float
+    fma_latency: float
+    load_ports: float
+    store_ports: float
+    half_vec_fma_cost: float
+    widen_scalar_alu_cost: float
+    widen_vec_alu_cost: float
+    has_avx512_fp16: bool
+    l1: CacheLevel
+    l2: CacheLevel
+    l3: CacheLevel
+    dram: CacheLevel
+    tlb: TlbSpec
+    sync: SyncSpec
+    amx: Optional[AmxSpec] = None
+
+    def lanes(self, dtype: DType) -> int:
+        return self.vec_bytes // dtype.bytes
+
+    def max_acc_regs(self, widen_in_loop: bool = False) -> int:
+        """Maximum accumulator registers usable alongside operand staging."""
+        reserve = 3 if widen_in_loop else 2
+        return max(1, self.vec_regs - reserve)
+
+    def peak_flops_per_cycle_per_core(
+        self, compute_dtype: DType, engine: str = "simd"
+    ) -> float:
+        if engine == "amx":
+            if self.amx is None:
+                return 0.0
+            flops_per_tile_op = (
+                2.0 * self.amx.tile_m * self.amx.tile_n * self.amx.k_elems
+            )
+            return flops_per_tile_op / self.amx.tdp_cycles
+        return float(self.lanes(compute_dtype)) * 2.0 * self.fma_units
+
+    def peak_gflops(self, compute_dtype: DType, engine: str = "simd") -> float:
+        return (
+            float(self.cores)
+            * self.ghz
+            * self.peak_flops_per_cycle_per_core(compute_dtype, engine)
+        )
+
+    def level(self, name: str) -> CacheLevel:
+        if name == "L1":
+            return self.l1
+        if name == "L2":
+            return self.l2
+        if name == "L3":
+            return self.l3
+        if name == "DRAM":
+            return self.dram
+        raise ValueError(f"unknown cache level: {name}")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def to_json(self, path: Optional[Path | str] = None, indent: int = 2) -> str:
+        payload = json.dumps(self.to_dict(), indent=indent)
+        if path is not None:
+            Path(path).write_text(payload + "\n", encoding="utf-8")
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict) -> HardwareSpec:
+        amx_data = data.get("amx")
+        return cls(
+            name=data["name"],
+            cores=int(data["cores"]),
+            ghz=float(data["ghz"]),
+            vec_regs=int(data["vec_regs"]),
+            vec_bytes=int(data["vec_bytes"]),
+            fma_units=float(data["fma_units"]),
+            fma_latency=float(data["fma_latency"]),
+            load_ports=float(data["load_ports"]),
+            store_ports=float(data["store_ports"]),
+            half_vec_fma_cost=float(data["half_vec_fma_cost"]),
+            widen_scalar_alu_cost=float(data["widen_scalar_alu_cost"]),
+            widen_vec_alu_cost=float(data["widen_vec_alu_cost"]),
+            has_avx512_fp16=bool(data["has_avx512_fp16"]),
+            l1=CacheLevel(**data["l1"]),
+            l2=CacheLevel(**data["l2"]),
+            l3=CacheLevel(**data["l3"]),
+            dram=CacheLevel(**data["dram"]),
+            tlb=TlbSpec(**data["tlb"]),
+            sync=SyncSpec(**data["sync"]),
+            amx=AmxSpec(**amx_data) if amx_data is not None else None,
+        )
+
+    @classmethod
+    def from_json(cls, path_or_str: Path | str) -> HardwareSpec:
+        p = Path(path_or_str)
+        raw = p.read_text(encoding="utf-8") if p.exists() else str(path_or_str)
+        return cls.from_dict(json.loads(raw))
+
+
+# ---------------------------------------------------------------------------
+# Architectural presets from CPU datasheets and sol/ microbenchmarks
+# ---------------------------------------------------------------------------
+
+
+def granite_rapids_4c() -> HardwareSpec:
+    """4-core Xeon 6 / Granite Rapids class (AVX-512, AMX-BF16/FP16, AVX-512 FP16).
+
+    Clock and L3/DRAM/L2 bandwidths follow the sol/ empirical microbenchmarks
+    reported in docs/SOL.md (310 GFLOPS f64 peak, 513 GB/s L2, 108 GB/s L3,
+    57 GB/s DRAM). Microarchitectural widths come from the Redwood Cove /
+    Granite Rapids core pipeline.
+    """
+    ghz = 310.0 / (4.0 * 32.0)  # 2.421875 GHz all-core AVX-512 turbo
+    l2_bpc_1t = 513.0 / 4.0 / ghz
+    l3_1t = 27.7 / ghz
+    l3_agg = 108.0 / ghz
+    dram_1t = 14.6 / ghz
+    dram_agg = 57.0 / ghz
+    return HardwareSpec(
+        name="granite_rapids_4c",
+        cores=4,
+        ghz=ghz,
+        vec_regs=32,
+        vec_bytes=64,
+        fma_units=2.0,
+        fma_latency=4.0,
+        load_ports=3.0,
+        store_ports=2.0,
+        half_vec_fma_cost=0.5,
+        widen_scalar_alu_cost=1.0,
+        widen_vec_alu_cost=0.5,
+        has_avx512_fp16=True,
+        l1=CacheLevel(
+            name="L1",
+            capacity_bytes=48 * 1024,
+            associativity=12,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=192.0,
+            bw_agg_bpc=4.0 * 192.0,
+            latency_cycles=5.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=32,
+        ),
+        l2=CacheLevel(
+            name="L2",
+            capacity_bytes=2 * 1024 * 1024,
+            associativity=16,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=l2_bpc_1t,
+            bw_agg_bpc=4.0 * l2_bpc_1t,
+            latency_cycles=14.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=32,
+        ),
+        l3=CacheLevel(
+            name="L3",
+            capacity_bytes=260 * 1024 * 1024,
+            associativity=16,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=l3_1t,
+            bw_agg_bpc=l3_agg,
+            latency_cycles=60.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=24,
+        ),
+        dram=CacheLevel(
+            name="DRAM",
+            capacity_bytes=64 * 1024 * 1024 * 1024,
+            associativity=1,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=dram_1t,
+            bw_agg_bpc=dram_agg,
+            latency_cycles=220.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=16,
+        ),
+        tlb=TlbSpec(
+            page_bytes=4096,
+            l1_entries=96,
+            l2_entries=2048,
+            l1_miss_cycles=8.0,
+            l2_miss_cycles=45.0,
+        ),
+        sync=SyncSpec(fork_warm_ns=2000.0, fork_cold_ns=35000.0, phase_barrier_ns=1500.0),
+        amx=AmxSpec(
+            tile_regs=8,
+            tile_m=16,
+            tile_n=16,
+            tile_k_bytes=64,
+            tdp_cycles=16.0,
+            tile_load_bpc=84.0,
+            tile_load_l2_bpc=44.0,
+            tile_cfg_cycles=220.0,
+            split_line_factor=1.7,
+            supports_bf16=True,
+            supports_fp16=True,
+        ),
+    )
+
+
+def granite_rapids_4c_no_amx_fp16() -> HardwareSpec:
+    """Sapphire/Emerald Rapids class: AMX-BF16 present, no AMX-FP16 or AVX-512 FP16."""
+    base = granite_rapids_4c()
+    assert base.amx is not None
+    return HardwareSpec(
+        **{
+            **base.to_dict(),
+            "name": "emerald_rapids_4c",
+            "has_avx512_fp16": False,
+            "amx": AmxSpec(
+                **{
+                    **asdict(base.amx),
+                    "supports_fp16": False,
+                }
+            ),
+            "l1": CacheLevel(**base.l1.__dict__),
+            "l2": CacheLevel(**base.l2.__dict__),
+            "l3": CacheLevel(**base.l3.__dict__),
+            "dram": CacheLevel(**base.dram.__dict__),
+            "tlb": TlbSpec(**base.tlb.__dict__),
+            "sync": SyncSpec(**base.sync.__dict__),
+        }
+    )
+
+
+def skylake_4c() -> HardwareSpec:
+    """4-core Xeon Skylake-SP class (2.80 GHz, AVX-512F, 1 MB L2, 33 MB L3, no AMX)."""
+    ghz = 2.80
+    return HardwareSpec(
+        name="skylake_4c",
+        cores=4,
+        ghz=ghz,
+        vec_regs=32,
+        vec_bytes=64,
+        fma_units=2.0,
+        fma_latency=4.0,
+        load_ports=2.0,
+        store_ports=1.0,
+        half_vec_fma_cost=0.5,
+        widen_scalar_alu_cost=1.0,
+        widen_vec_alu_cost=0.5,
+        has_avx512_fp16=False,
+        l1=CacheLevel(
+            name="L1",
+            capacity_bytes=32 * 1024,
+            associativity=8,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=128.0,
+            bw_agg_bpc=4.0 * 128.0,
+            latency_cycles=4.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=24,
+        ),
+        l2=CacheLevel(
+            name="L2",
+            capacity_bytes=1 * 1024 * 1024,
+            associativity=16,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=42.0,
+            bw_agg_bpc=4.0 * 42.0,
+            latency_cycles=14.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=24,
+        ),
+        l3=CacheLevel(
+            name="L3",
+            capacity_bytes=33 * 1024 * 1024,
+            associativity=11,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=10.5,
+            bw_agg_bpc=34.0,
+            latency_cycles=60.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=16,
+        ),
+        dram=CacheLevel(
+            name="DRAM",
+            capacity_bytes=64 * 1024 * 1024 * 1024,
+            associativity=1,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=6.0,
+            bw_agg_bpc=50.0 / ghz,
+            latency_cycles=210.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=16,
+        ),
+        tlb=TlbSpec(
+            page_bytes=4096,
+            l1_entries=64,
+            l2_entries=1536,
+            l1_miss_cycles=8.0,
+            l2_miss_cycles=45.0,
+        ),
+        sync=SyncSpec(fork_warm_ns=2200.0, fork_cold_ns=35000.0, phase_barrier_ns=1500.0),
+        amx=None,
+    )
+
+
+def haswell_2c() -> HardwareSpec:
+    """2-core Xeon Haswell-EP class (2.53 GHz AVX2 turbo, 256 KB L2, 45 MB L3)."""
+    ghz = 81.0 / (2.0 * 16.0)  # 2.53125 GHz from docs/SOL.md 81 GFLOPS f64
+    dram_agg = 17.0 / ghz
+    return HardwareSpec(
+        name="haswell_2c",
+        cores=2,
+        ghz=ghz,
+        vec_regs=16,
+        vec_bytes=32,
+        fma_units=2.0,
+        fma_latency=5.0,
+        load_ports=2.0,
+        store_ports=1.0,
+        half_vec_fma_cost=1.0,
+        widen_scalar_alu_cost=1.0,
+        widen_vec_alu_cost=0.5,
+        has_avx512_fp16=False,
+        l1=CacheLevel(
+            name="L1",
+            capacity_bytes=32 * 1024,
+            associativity=8,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=64.0,
+            bw_agg_bpc=2.0 * 64.0,
+            latency_cycles=4.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=16,
+        ),
+        l2=CacheLevel(
+            name="L2",
+            capacity_bytes=256 * 1024,
+            associativity=8,
+            line_bytes=64,
+            shared=False,
+            bw_per_core_bpc=38.0,
+            bw_agg_bpc=2.0 * 38.0,
+            latency_cycles=12.0,
+            write_allocate_factor=1.5,
+            prefetch_streams=16,
+        ),
+        l3=CacheLevel(
+            name="L3",
+            capacity_bytes=45 * 1024 * 1024,
+            associativity=20,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=12.0,
+            bw_agg_bpc=20.0,
+            latency_cycles=50.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=16,
+        ),
+        dram=CacheLevel(
+            name="DRAM",
+            capacity_bytes=64 * 1024 * 1024 * 1024,
+            associativity=1,
+            line_bytes=64,
+            shared=True,
+            bw_per_core_bpc=dram_agg * 0.85,
+            bw_agg_bpc=dram_agg,
+            latency_cycles=200.0,
+            write_allocate_factor=2.0,
+            prefetch_streams=12,
+        ),
+        tlb=TlbSpec(
+            page_bytes=4096,
+            l1_entries=64,
+            l2_entries=1024,
+            l1_miss_cycles=8.0,
+            l2_miss_cycles=45.0,
+        ),
+        sync=SyncSpec(fork_warm_ns=2000.0, fork_cold_ns=35000.0, phase_barrier_ns=1500.0),
+        amx=None,
+    )
+
+
+PRESETS = {
+    "granite_rapids_4c": granite_rapids_4c,
+    "emerald_rapids_4c": granite_rapids_4c_no_amx_fp16,
+    "skylake_4c": skylake_4c,
+    "haswell_2c": haswell_2c,
+}
+
+
+def get_preset(name: str) -> HardwareSpec:
+    if name in PRESETS:
+        return PRESETS[name]()
+    p = Path(name)
+    if p.exists():
+        return HardwareSpec.from_json(p)
+    raise ValueError(
+        f"unknown machine preset or json path {name!r}; expected one of {sorted(PRESETS)}"
+    )
