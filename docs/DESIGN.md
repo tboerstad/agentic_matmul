@@ -2202,3 +2202,14 @@ Past that, with K >= 2N, f32 still gains from the K split: 7x385x5017 2.0x
 24 MB up to 16 rows and 12 MB above (20x500x9000 0.67x, 30x400x10000 0.75x,
 7x1024x8000 0.73x lost), and with 17+ rows N stops at 320 (20x400x7000 0.70x,
 20x400x6000 0.79x in review). f64 lost on this band, so it is f32 only.
+
+### f32 tall K: ragged last j-tile counts by its width
+
+Below 192 rows `_tall_k` sends a shape to the 2D grid when its 8*NELTS
+j-tiles split unevenly over the cores. It counted whole tiles, so f32 N=416
+(4 tiles, the last 32 wide) looked balanced while one core idled most of the
+round: 84x416x455 ran at 0.72x of torch. In f32 below K = 1024 the test now
+weighs the last tile by its width: 84x416x455 1.34x (level with torch),
+158x450x537 1.35x, 181x401x527 1.49x, 60x900x1000 1.24x. From K = 1024 the
+packed K split held (65x416x1200 grid 0.90x), and f64 read mixed (84x416x455
+0.95x, 38x678x769 1.23x), so both keep the whole-tile count.
