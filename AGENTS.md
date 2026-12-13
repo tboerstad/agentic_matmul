@@ -38,7 +38,7 @@ Granite Rapids; both 4 cores, AVX-512, KVM). Your results WILL differ.**
 
 ## First-time setup after cloning
 
-1. Run `bash setup.sh` to install dependencies (uv, the pinned Mojo nightly — MAX 26.5 → Mojo 1.0.0b3). The pin matters: the 26.6 nightlies (Mojo 1.1.0rc0) removed the `read` capture keyword (now `imm`), `ImmutOrigin`, and moved `parallelize`/`alloc`/`memset_zero`, so they do not compile this repo. Porting to 1.1 is its own task; do not mix it into a kernel change.
+1. Run `bash setup.sh` to install dependencies (uv, the pinned Mojo nightly — MAX 27.1 → Mojo 1.4.0, `modular==27.1.0.dev2026121305`). The pin keeps every host on the same compiler, so numbers stay comparable. A toolchain bump is its own task (port + old-vs-new benchmark of `mojo build` binaries on one host); do not mix it into a kernel change.
 2. Activate the venv: `source .venv/bin/activate`
 3. Verify the setup works: `mojo -I . examples/demo.mojo`
 
@@ -46,7 +46,7 @@ If an existing `.venv` has a stale nightly, the build can fail with errors like
 `'def' functions will soon stop implying 'raises'` (an intermediate nightly
 promoted that deprecation to an error). Upgrade in place:
 `uv pip install --upgrade modular --index https://whl.modular.com/nightly/simple/ --prerelease allow`.
-The code targets Mojo 1.0.0b3+.
+The code targets Mojo 1.4.0 (it was ported from 1.0.0b3 in December 2026).
 
 ## Mojo 101
 
@@ -58,10 +58,13 @@ The code targets Mojo 1.0.0b3+.
 - Use `comptime if` (not `@parameter if`) for compile-time branching on parameter values
 - Inside a struct, reference its parameters with `Self.` prefix: `List[Scalar[Self.dtype]]`, not `List[Scalar[dtype]]`
 - Use `vectorize[simd_width](size, closure)` from `std.algorithm.functional` to auto-vectorize loops with automatic remainder handling — no manual SIMD + scalar tail loop needed
-- Closures declare an explicit capture list in braces after the parameters — one `mut <name>` or `read <name>` entry per enclosing variable they touch: `def name[width: Int](i: Int) {mut acc, read a_val, read n}:`. The per-variable `mut`/`read` annotations make each capture's mutability explicit. The same form is used for both `vectorize` and `parallelize` closures
-- Use `parallelize[func](num_work_items, num_workers)` from `std.algorithm.functional` to distribute work across threads — the worker closure uses the same brace capture list: `def worker(i: Int) {mut c_ptr, read m, read n, read k}:`
-- Use `InlineArray[T, N]` (from `std.collections`) + `comptime for` to replace hand-numbered variables (e.g. `acc0`–`acc3`). The compiler flattens comptime-indexed `InlineArray` elements into registers, producing identical machine code to manual variables — but the code scales when you change tile sizes like MR/NR/KU
-- Declare hoisted closure-capture bindings type-only (`var c_row: type_of(c_ptr)`, `var kc_h: Int`) rather than with a dummy initializer (`var c_row = c_ptr`). The dummy value is always overwritten before the inner closure reads it, and Mojo 1.0.0b1+ flags it as a dead store (`assignment ... was never used`). `type_of(x)` recovers an `UnsafePointer`'s full type including its `origin` parameter
+- Closures declare an explicit capture list in braces after the parameters — one `mut <name>` or `imm <name>` entry per enclosing variable they touch: `def name[width: Int](i: Int) {mut acc, imm a_val, imm n}:` (`read` was the pre-1.1 spelling and is now an error). The per-variable `mut`/`imm` annotations make each capture's mutability explicit. The same form is used for `vectorize`, `parallelize` and `fork_join` closures
+- Kernels launch threads with `fork_join(worker, num_workers)` from `matmul.fork_join` (a spinning helper pool, much cheaper per call). `parallelize(func, num_work_items, num_workers)` now lives in `max.algorithm` (it left `std` in Mojo 1.1) and only `matmul/sol.mojo` uses it. The worker closure uses the same brace capture list: `def worker(i: Int) {mut c_ptr, imm m, imm n, imm k}:`
+- Use `Array[T, N]` (prelude; it was `InlineArray` before Mojo 1.1) + `comptime for` to replace hand-numbered variables (e.g. `acc0`–`acc3`). The compiler flattens comptime-indexed `Array` elements into registers, producing identical machine code to manual variables — but the code scales when you change tile sizes like MR/NR/KU
+- Declare hoisted closure-capture bindings type-only (`var c_row: type_of(c_ptr)`, `var kc_h: Int`) rather than with a dummy initializer (`var c_row = c_ptr`). The dummy value is always overwritten before the inner closure reads it, and Mojo 1.0.0b1+ flags it as a dead store (`assignment ... was never used`). `type_of(x)` recovers a `Pointer`'s full type including its `origin` parameter
+
+- Raw pointers are `Pointer[T, origin]` (prelude; `UnsafePointer` and `ImmutOrigin` were removed in Mojo 1.3/1.1). Memory access is spelled `unsafe_load[width=W](off)` / `unsafe_store(off, v)`, `unsafe_bitcast[U]()`, `as_imm()`, `unsafe_as_noalias()`, and raw heap memory is `unsafe_alloc[T](n, alignment=64)` (from `std.memory.alloc`) with `unsafe_free()`; copies are `unsafe_memcpy` / `unsafe_memset_zero` from `std.memory`. `ptr + i` and `ptr[i]` still work but are deprecated in favor of `ptr.unsafe_offset(i)` and `ptr[unsafe_offset=i]`, and `ptr - i` / `ptr += i` are gone, so write `ptr + (a - b)` or `ptr.unsafe_offset(-i)`
+- `perf_counter_ns()` returns `Int` (it was `UInt`), and a bare list literal `[1, 2]` is an `Array`: annotate `var xs: List[Int] = [...]` when a `List` is needed
 
 ## Development
 

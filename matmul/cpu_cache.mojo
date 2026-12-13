@@ -20,7 +20,7 @@ matmul would sink the tiny shapes.
 
 from std.ffi import _Global
 from std.sys import CompilationTarget
-from std.sys.intrinsics import inlined_assembly
+from std.sys import inlined_assembly
 
 
 struct CpuidResult(TrivialRegisterPassable):

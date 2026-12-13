@@ -4,7 +4,7 @@ from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
-from std.collections import InlineArray
+from std.collections import Array
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
 
@@ -26,12 +26,12 @@ def _rowdot_rows[
     NC: Int,
     U: Int,
     c_org: MutOrigin,
-    a_org: ImmutOrigin,
+    a_org: ImmOrigin,
     b_org: Origin,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
-    bt: UnsafePointer[Scalar[dtype], b_org],
+    bt: Pointer[Scalar[dtype], b_org],
     bs: Int,
     i0: Int,
 ):
@@ -42,15 +42,15 @@ def _rowdot_rows[
     comptime W = simd_width_of[ACC]()
     comptime STEP = W * U
     var k = a.cols
-    var acc = InlineArray[SIMD[ACC, W], R * NC * U](fill=SIMD[ACC, W](0))
+    var acc = Array[SIMD[ACC, W], R * NC * U](fill=SIMD[ACC, W](0))
     var p = 0
     while p + STEP <= k:
         comptime for u in range(U):
-            var bv = InlineArray[SIMD[ACC, W], NC](fill=SIMD[ACC, W](0))
+            var bv = Array[SIMD[ACC, W], NC](fill=SIMD[ACC, W](0))
             comptime for j in range(NC):
-                bv[j] = (bt + j * bs + p + u * W).load[width=W]().cast[ACC]()
+                bv[j] = (bt + j * bs + p + u * W).unsafe_load[width=W]().cast[ACC]()
             comptime for r in range(R):
-                var x = (a.addr(i0 + r, 0) + p + u * W).load[width=W]().cast[
+                var x = (a.addr(i0 + r, 0) + p + u * W).unsafe_load[width=W]().cast[
                     ACC
                 ]()
                 comptime for j in range(NC):
@@ -76,7 +76,7 @@ def _rowdot_run[
 ](
     mut c: Matrix[dtype],
     a: Matrix[dtype],
-    bt: UnsafePointer[Scalar[dtype], b_org],
+    bt: Pointer[Scalar[dtype], b_org],
     bs: Int,
 ):
     """Split A's rows across the cores in R-row groups and run them."""
@@ -92,7 +92,7 @@ def _rowdot_run[
     comptime PER = 65536 if NC <= 2 else 131072
     var nw = max(1, min(num_physical_cores(), (m * k * NC) // PER, groups))
 
-    def worker(wid: Int) {read c_view, read a_view, read bt, read bs, read m, read groups, read nw}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm bt, imm bs, imm m, imm groups, imm nw}:
         var g0 = (wid * groups) // nw
         var g1 = ((wid + 1) * groups) // nw
         for g in range(g0, g1):
@@ -129,7 +129,7 @@ def rowdot_gemm[
         _rowdot_run[NC=1, R=8, U=2](c, a, b.noalias_view().addr(0, 0), k)
         return
     var scratch = Scratch(n * k * size_of[Scalar[dtype]]())
-    var bt = scratch.ptr.bitcast[Scalar[dtype]]()
+    var bt = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
     var b_view = b.noalias_view()
     for p in range(k):
         var row = b_view.addr(p, 0)

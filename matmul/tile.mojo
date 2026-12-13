@@ -23,7 +23,7 @@ struct Tile[dtype: DType, origin: Origin](Copyable):
     and a writable target (C); a store through an immutable-origin Tile is a type
     error, exactly as it should be."""
 
-    var ptr: UnsafePointer[Scalar[Self.dtype], Self.origin]
+    var ptr: Pointer[Scalar[Self.dtype], Self.origin]
     var rows: Int
     var cols: Int
     var stride: Int
@@ -41,12 +41,12 @@ struct Tile[dtype: DType, origin: Origin](Copyable):
         )
 
     @always_inline
-    def row(self, r: Int) -> UnsafePointer[Scalar[Self.dtype], Self.origin]:
+    def row(self, r: Int) -> Pointer[Scalar[Self.dtype], Self.origin]:
         """Pointer to the start of row r."""
         return self.ptr + r * self.stride
 
     @always_inline
-    def addr(self, r: Int, c: Int) -> UnsafePointer[
+    def addr(self, r: Int, c: Int) -> Pointer[
         Scalar[Self.dtype], Self.origin
     ]:
         """Pointer to element (r, c), the base a strided operand loader walks."""

@@ -148,10 +148,10 @@ def measure[
 
     # Warm both before timing.
     matmul_dispatch(c, a, b)
-    linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+    linalg_matmul(c_tile, a_tile, b_tile)
 
-    var t0: UInt
-    var t1: UInt
+    var t0: Int
+    var t1: Int
     var dt: Float64
     var d_min = Float64(1e30)
     var l_min = Float64(1e30)
@@ -160,7 +160,7 @@ def measure[
         dt = Float64(t1 - t0)
         if dt < d_min: d_min = dt
         t0 = perf_counter_ns()
-        linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+        linalg_matmul(c_tile, a_tile, b_tile)
         t1 = perf_counter_ns()
         dt = Float64(t1 - t0)
         if dt < l_min: l_min = dt
@@ -171,28 +171,28 @@ def measure[
 # The shape set: headline Qwen shapes, the heavy compute-bound GEMMs where the
 # P-core cap bites, and a few small cache-resident boxes.
 def shapes() -> Tuple[List[String], List[Int], List[Int], List[Int]]:
-    var labels = [
+    var labels: List[String] = [
         String("decode  "), "prefill ",
         "sq512   ", "sq1024  ", "sq2048  ",
         "M512-g  ", "up-m256 ", "up-m512 ", "dn-m512 ",
         "sq128   ", "sq256   ", "sq384   ", "box512  ", "oddN    ",
         "sq300   ", "sq320   ",
     ]
-    var ms = [
+    var ms: List[Int] = [
         1, 96,
         512, 1024, 2048,
         512, 256, 512, 512,
         128, 256, 384, 512, 512,
         300, 320,
     ]
-    var ns = [
+    var ns: List[Int] = [
         11008, 11008,
         512, 1024, 2048,
         4096, 11008, 11008, 2048,
         128, 256, 384, 128, 11007,
         300, 320,
     ]
-    var ks = [
+    var ks: List[Int] = [
         2048, 2048,
         512, 1024, 2048,
         4096, 2048, 2048, 11008,

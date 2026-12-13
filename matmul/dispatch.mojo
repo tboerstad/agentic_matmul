@@ -492,7 +492,7 @@ def _square_ish[
     """Square-ish (192 < N <= M): pack-B-only, TileK = min(K, 2048).
 
     On a square A is as large as B, so packing A is pure overhead and the
-    packed-A buffer competes with B/C in cache: pack ONLY B, read A unpacked
+    packed-A buffer competes with B/C in cache: pack ONLY B, imm A unpacked
     (strided column broadcasts), and sweep each C micro-tile over the whole K
     so it is stored once. TILE_N is the narrow 4*NELTS (one NR-panel per
     j-tile), the finest granularity the N-parallel kernel offers, which
@@ -1184,7 +1184,7 @@ def matmul_dispatch[
                 return
         # 2-4 rows with a B past the column-parallel no-pack bound (4 MB):
         # every route here streams B from memory, and splitting K gives each
-        # core a contiguous quarter of B's rows, read once, with only a
+        # core a contiguous quarter of B's rows, imm once, with only a
         # small M x N partial to add up. f32 2x1024x2048 2.3x, 2x4096x4096
         # 1.65x (torch level -> 1.6x ahead), 4x4096x4096 1.8x; f64 1.2-1.7x.
         # Up to a 128 MB B: past it f64 lost (4x4096x11008 0.69x) and f32

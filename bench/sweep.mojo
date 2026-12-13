@@ -61,10 +61,10 @@ def bench_shape(label: String, m: Int, n: Int, k: Int, n_runs: Int) raises:
 
     # Warmup both
     matmul_dispatch(c, a, b)
-    linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+    linalg_matmul(c_tile, a_tile, b_tile)
 
-    var t0: UInt
-    var t1: UInt
+    var t0: Int
+    var t1: Int
     var dt: Float64
 
     # Interleave per run so both kernels see the same turbo/thermal state.
@@ -75,7 +75,7 @@ def bench_shape(label: String, m: Int, n: Int, k: Int, n_runs: Int) raises:
         dt = Float64(t1 - t0)
         if dt < d_min: d_min = dt
         t0 = perf_counter_ns()
-        linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+        linalg_matmul(c_tile, a_tile, b_tile)
         t1 = perf_counter_ns()
         dt = Float64(t1 - t0)
         if dt < l_min: l_min = dt
@@ -111,7 +111,7 @@ def run_set(
 def run_iterate() raises:
     print("mode: --iterate (corners & edges, fast)")
     var n_runs = 5
-    var labels = [
+    var labels: List[String] = [
         # M dispatch thresholds on a neutral general shape (N==K==4096).
         String("M1-gemv "), "M6-batch", "M512-g ",
         # Square GEMMs (N==K -> wide-N branch boundary; currently the worst).
@@ -127,7 +127,7 @@ def run_iterate() raises:
         # tall box stresses the m >= n / B-fits-L2 gate. Permanent coverage.
         "sq128  ", "box512 ",
     ]
-    var ms = [
+    var ms: List[Int] = [
         1, 6, 512,
         256, 512, 1024, 2048,
         512, 512,
@@ -135,7 +135,7 @@ def run_iterate() raises:
         512,
         128, 512,
     ]
-    var ns = [
+    var ns: List[Int] = [
         4096, 4096, 4096,
         256, 512, 1024, 2048,
         4000, 3072,
@@ -143,7 +143,7 @@ def run_iterate() raises:
         2048,
         128, 128,
     ]
-    var ks = [
+    var ks: List[Int] = [
         4096, 4096, 4096,
         256, 512, 1024, 2048,
         2048, 2048,
@@ -161,7 +161,7 @@ def run_iterate() raises:
 def run_full() raises:
     print("mode: --full (complete sweep, slow)")
     var n_runs = 8
-    var ms = [1, 2, 4, 8, 16, 32, 64, 96, 128, 256, 512]
+    var ms: List[Int] = [1, 2, 4, 8, 16, 32, 64, 96, 128, 256, 512]
 
     # Per-M sweeps over four aspect ratios. Two are general (square, and a
     # 4x wide-N / tall-K pair); two are the Qwen MLP orientations, kept here as
@@ -197,22 +197,22 @@ def run_full() raises:
             [11008,11008,11008,11008,11008,11008,11008,11008,11008,11008,11008], n_runs)
 
     # Broad general (M,N,K) grid: corner/edge shapes plus a few larger GEMMs.
-    var g_l = [
+    var g_l: List[String] = [
         String("h4k-m128"), "h4k-m512", "ffn-up8k", "ffn-dn8k",
         "N4000   ", "N5504   ", "N-odd   ", "K-odd   ",
         "M-rem   ", "M-prime ", "K128    ", "K256w   ",
     ]
-    var g_m = [
+    var g_m: List[Int] = [
         128, 512, 512, 512,
         512, 512, 512, 512,
         100, 333, 512, 512,
     ]
-    var g_n = [
+    var g_n: List[Int] = [
         4096, 4096, 8192, 2048,
         4000, 5504, 11007, 2048,
         11008, 4096, 2048, 11008,
     ]
-    var g_k = [
+    var g_k: List[Int] = [
         4096, 4096, 2048, 8192,
         2048, 2048, 2048, 2047,
         2048, 4096, 128, 256,
@@ -223,19 +223,19 @@ def run_full() raises:
     # The prefill kernel only parallelizes over N, so before this kernel these
     # ran the worst ratios in the whole sweep (0.10-0.58 vs linalg). Kept here as
     # permanent regression coverage for the M-parallel route.
-    var tn_l = [
+    var tn_l: List[String] = [
         String("tn-N16  "), "tn-N32  ", "tn-N48  ", "tn-N64  ",
         "tn-tallK", "tn-bigM ", "tn-N8   ", "tn-mid  ",
     ]
-    var tn_m = [
+    var tn_m: List[Int] = [
         512, 512, 512, 512,
         2048, 8192, 512, 128,
     ]
-    var tn_n = [
+    var tn_n: List[Int] = [
         16, 32, 48, 64,
         16, 16, 8, 32,
     ]
-    var tn_k = [
+    var tn_k: List[Int] = [
         512, 512, 512, 512,
         2048, 512, 512, 2048,
     ]
@@ -253,22 +253,22 @@ def run_full() raises:
     # no-pack route and WIN (interleaved A/B vs the packed path: sq320 1.35x,
     # sq352 1.16x; vs linalg ~1.0-1.02). 128x256x256 (m < n) MUST always stay on
     # the packed path, since _thin_n needs m >= n and collapses here (0.75-0.82).
-    var sb_l = [
+    var sb_l: List[String] = [
         String("sb-sq96 "), "sb-sq128", "sb-sq192", "sb-sq256",
         "sb-512x128", "sb-256x128", "sb-512x256",
         "sb~sq320", "sb~sq352", "sb!128x256",
     ]
-    var sb_m = [
+    var sb_m: List[Int] = [
         96, 128, 192, 256,
         512, 256, 512,
         320, 352, 128,
     ]
-    var sb_n = [
+    var sb_n: List[Int] = [
         96, 128, 192, 256,
         128, 128, 256,
         320, 352, 256,
     ]
-    var sb_k = [
+    var sb_k: List[Int] = [
         96, 128, 192, 256,
         512, 512, 256,
         320, 352, 256,

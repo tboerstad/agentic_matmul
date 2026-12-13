@@ -30,7 +30,7 @@ from std.sys.intrinsics import PrefetchOptions, masked_load, prefetch
 
 @always_inline
 def _pf_row[
-    dtype: DType, NR_VECS: Int, NELTS: Int, org: ImmutOrigin
+    dtype: DType, NR_VECS: Int, NELTS: Int, org: ImmOrigin
 ](b: Tile[dtype, org], p: Int):
     """Prefetch the NR-wide piece of B row p into L1 (one hint per vector
     plus the last element, in case the piece straddles one more line)."""
@@ -40,14 +40,14 @@ def _pf_row[
             pf + l * NELTS
         )
     prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-        pf + NR_VECS * NELTS - 1
+        pf + (NR_VECS * NELTS - 1)
     )
 
 
 @no_inline
 def _kb_block[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -79,7 +79,7 @@ def _kb_block[
 @no_inline
 def _kb_tail[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -97,7 +97,7 @@ def _kb_tail[
 @always_inline
 def _kb_tail_tile[
     dtype: DType, R: Int, NV: Int, NELTS: Int, ACC: Bool,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
@@ -109,7 +109,7 @@ def _kb_tail_tile[
     var lane = SIMD[DType.int32, NELTS]()
     comptime for e in range(NELTS):
         lane[e] = Int32(e)
-    var masks = InlineArray[SIMD[DType.bool, NELTS], NV](uninitialized=True)
+    var masks = Array[SIMD[DType.bool, NELTS], NV](uninitialized=True)
     comptime for nr in range(NV):
         masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
     var tile = RegisterTile[dtype, R, NV, NELTS]()
@@ -117,7 +117,7 @@ def _kb_tail_tile[
         tile.load_masked(c.sub(i, 0), R, cols)
     for p in range(k):
         var bp = b.addr(p, 0)
-        var bv = InlineArray[SIMD[dtype, NELTS], NV](uninitialized=True)
+        var bv = Array[SIMD[dtype, NELTS], NV](uninitialized=True)
         comptime for nr in range(NV):
             bv[nr] = masked_load[NELTS](
                 bp + nr * NELTS, masks[nr], SIMD[BDT, NELTS](0)
@@ -129,7 +129,7 @@ def _kb_tail_tile[
 @always_inline
 def _kb_panel[
     dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool, PFD: Int,
-    PFD2: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    PFD2: Int, c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
     BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
@@ -185,7 +185,7 @@ def prefetch_ncols_gemm[
     var nw = max(1, min(num_physical_cores(), vecs))
     var rows_per = ceildiv(m, ceildiv(m, MRMAX))
 
-    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read rows_per}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm rows_per}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
@@ -233,9 +233,9 @@ def _prefetch_ncols_widened[
     var a_len = (m * k + 15) // 16 * 16
     var per = a_len + m * band
     var scratch = Scratch(max(1, nw * per) * 4)
-    var base = scratch.ptr.bitcast[Float32]()
+    var base = scratch.ptr.unsafe_bitcast[Float32]()
 
-    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read rows_per, read per, read a_len, read base}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm rows_per, imm per, imm a_len, imm base}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
@@ -248,7 +248,7 @@ def _prefetch_ncols_widened[
             var d = ap + r * k
             var j = 0
             while j + NELTS <= k:
-                (d + j).store((s + j).load[width=NELTS]().cast[CDT]())
+                (d + j).unsafe_store((s + j).unsafe_load[width=NELTS]().cast[CDT]())
                 j += NELTS
             while j < k:
                 d[j] = s[j].cast[CDT]()
@@ -256,7 +256,7 @@ def _prefetch_ncols_widened[
         var cw = Tile(cp, m, w, w)
         for pc in range(0, k, KC):
             var kc = min(KC, k - pc)
-            var ak = Tile((ap + pc).as_immutable(), m, kc, k)
+            var ak = Tile((ap + pc).as_imm(), m, kc, k)
             var bk = Tile(b_view.addr(pc, j0), kc, w, b_view.stride)
             comptime for t in range(1, MRMAX + 1):
                 if rows_per == t:
@@ -274,7 +274,7 @@ def _prefetch_ncols_widened[
             var d = c_view.row(r) + j0
             var j = 0
             while j + NELTS <= w:
-                (d + j).store((s + j).load[width=NELTS]().cast[dtype]())
+                (d + j).unsafe_store((s + j).unsafe_load[width=NELTS]().cast[dtype]())
                 j += NELTS
             while j < w:
                 d[j] = s[j].cast[dtype]()

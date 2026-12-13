@@ -3,7 +3,7 @@
 Every kernel in this package is the same idea: hold an MR x (NR_VECS*NELTS)
 block of C entirely in SIMD registers, sweep it over K with rank-1 updates,
 then write it back once. `RegisterTile` is that block. Its accumulator is an
-`InlineArray` the compiler flattens into registers, so each method is a
+`Array` the compiler flattens into registers, so each method is a
 zero-cost abstraction that emits exactly the FMA/load/store nest you would
 otherwise hand-write. Each kernel module then expresses only its own packing
 and loop scaffolding.
@@ -16,7 +16,7 @@ follows.
 """
 
 from matmul.tile import Tile
-from std.collections import InlineArray
+from std.collections import Array
 from std.sys import CompilationTarget
 from std.sys.intrinsics import masked_store, prefetch, PrefetchOptions
 
@@ -58,20 +58,20 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
     their masked variants are generic over that storage dtype and cast at the
     boundary, which folds to nothing when the two dtypes match."""
 
-    var acc: InlineArray[SIMD[Self.dtype, Self.NELTS], Self.MR * Self.NR_VECS]
+    var acc: Array[SIMD[Self.dtype, Self.NELTS], Self.MR * Self.NR_VECS]
 
     @always_inline
     def __init__(out self):
         """Start at zero: a fresh C block, or the first K-panel of a sweep."""
-        self.acc = InlineArray[
+        self.acc = Array[
             SIMD[Self.dtype, Self.NELTS], Self.MR * Self.NR_VECS
         ](fill=SIMD[Self.dtype, Self.NELTS](0))
 
     @always_inline
     def rank1_update(
         mut self,
-        a_col: InlineArray[Scalar[Self.dtype], Self.MR],
-        b_row: InlineArray[SIMD[Self.dtype, Self.NELTS], Self.NR_VECS],
+        a_col: Array[Scalar[Self.dtype], Self.MR],
+        b_row: Array[SIMD[Self.dtype, Self.NELTS], Self.NR_VECS],
     ):
         """C_tile += a_col (x) b_row, one K-step: broadcast each of the MR A
         scalars across the NR_VECS B vectors and FMA into the tile. Takes SIMD
@@ -91,7 +91,7 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
         comptime for mr in range(Self.MR):
             var row = c.row(mr)
             comptime for nr in range(Self.NR_VECS):
-                self.acc[mr * Self.NR_VECS + nr] = row.load[width = Self.NELTS](
+                self.acc[mr * Self.NR_VECS + nr] = row.unsafe_load[width = Self.NELTS](
                     offset=nr * Self.NELTS
                 ).cast[Self.dtype]()
 
@@ -101,7 +101,7 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
         comptime for mr in range(Self.MR):
             var row = c.row(mr)
             comptime for nr in range(Self.NR_VECS):
-                row.store(
+                row.unsafe_store(
                     offset=nr * Self.NELTS,
                     val=self.acc[mr * Self.NR_VECS + nr].cast[sdtype](),
                 )
@@ -118,7 +118,7 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
                 comptime for nr in range(Self.NR_VECS):
                     var col0 = nr * Self.NELTS
                     if col0 + Self.NELTS <= cols:
-                        self.acc[mr * Self.NR_VECS + nr] = row.load[
+                        self.acc[mr * Self.NR_VECS + nr] = row.unsafe_load[
                             width = Self.NELTS
                         ](offset=col0).cast[Self.dtype]()
                     elif col0 < cols:
@@ -138,7 +138,7 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
                 comptime for nr in range(Self.NR_VECS):
                     var col0 = nr * Self.NELTS
                     if col0 + Self.NELTS <= cols:
-                        row.store(
+                        row.unsafe_store(
                             offset=col0,
                             val=self.acc[mr * Self.NR_VECS + nr].cast[sdtype](),
                         )
@@ -165,7 +165,7 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
                 comptime for nr in range(Self.NR_VECS):
                     var col0 = nr * Self.NELTS
                     if col0 + Self.NELTS <= cols:
-                        row.store(
+                        row.unsafe_store(
                             offset=col0,
                             val=self.acc[mr * Self.NR_VECS + nr].cast[sdtype](),
                         )
@@ -188,31 +188,31 @@ struct RegisterTile[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](
 
 @always_inline
 def load_b_row[
-    dtype: DType, org: ImmutOrigin, //, NR_VECS: Int, NELTS: Int,
+    dtype: DType, org: ImmOrigin, //, NR_VECS: Int, NELTS: Int,
     cdtype: DType = dtype,
-](bp_k: UnsafePointer[Scalar[dtype], org]) -> InlineArray[
+](bp_k: Pointer[Scalar[dtype], org]) -> Array[
     SIMD[cdtype, NELTS], NR_VECS
 ]:
     """The B operand of one K-step: NR_VECS contiguous NELTS-wide vectors,
     widened to the compute dtype when the source is stored narrower (the
     no-pack kernels reading bf16 B; the cast folds away when equal)."""
-    var bv = InlineArray[SIMD[cdtype, NELTS], NR_VECS](uninitialized=True)
+    var bv = Array[SIMD[cdtype, NELTS], NR_VECS](uninitialized=True)
     comptime for nr in range(NR_VECS):
-        bv[nr] = bp_k.load[width=NELTS](offset=nr * NELTS).cast[cdtype]()
+        bv[nr] = bp_k.unsafe_load[width=NELTS](offset=nr * NELTS).cast[cdtype]()
     return bv^
 
 
 @always_inline
 def load_a_col[
-    dtype: DType, org: ImmutOrigin, //, MR: Int, cdtype: DType = dtype
-](a_base: UnsafePointer[Scalar[dtype], org], stride: Int) -> InlineArray[
+    dtype: DType, org: ImmOrigin, //, MR: Int, cdtype: DType = dtype
+](a_base: Pointer[Scalar[dtype], org], stride: Int) -> Array[
     Scalar[cdtype], MR
 ]:
     """The A operand of one K-step: MR scalars at `stride` apart, widened to
     the compute dtype like `load_b_row`. `stride == 1` reads a packed-A
     column; `stride == k` gathers a column straight from a row-major A (the
     no-pack kernels)."""
-    var a_col = InlineArray[Scalar[cdtype], MR](uninitialized=True)
+    var a_col = Array[Scalar[cdtype], MR](uninitialized=True)
     comptime for mr in range(MR):
         a_col[mr] = a_base[mr * stride].cast[cdtype]()
     return a_col^
@@ -221,12 +221,12 @@ def load_a_col[
 @always_inline
 def masked_microkernel[
     dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int, NR: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: MutOrigin, cdtype: DType,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: MutOrigin, cdtype: DType,
     adtype: DType,
 ](
     c_block: Tile[dtype, c_org],
     a_block: Tile[adtype, a_org],
-    bp_panel: UnsafePointer[Scalar[cdtype], b_org],
+    bp_panel: Pointer[Scalar[cdtype], b_org],
     kc: Int,
     rows: Int,
     cols: Int,
@@ -262,14 +262,14 @@ def masked_microkernel[
 @always_inline
 def partial_n_microkernel[
     dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int, NR: Int, KU: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: MutOrigin,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: MutOrigin,
     adtype: DType, cdtype: DType,
 ](
     c_block: Tile[dtype, c_org],
-    a_base: UnsafePointer[Scalar[adtype], a_org],
+    a_base: Pointer[Scalar[adtype], a_org],
     a_k_step: Int,
     a_stride: Int,
-    bp_panel: UnsafePointer[Scalar[cdtype], b_org],
+    bp_panel: Pointer[Scalar[cdtype], b_org],
     kc: Int,
     cols: Int,
     is_first_k: Bool,
@@ -322,14 +322,14 @@ def partial_n_microkernel[
 @always_inline
 def full_microkernel[
     dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int, NR: Int, KU: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: MutOrigin,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: MutOrigin,
     adtype: DType, cdtype: DType,
 ](
     c_block: Tile[dtype, c_org],
-    a_base: UnsafePointer[Scalar[adtype], a_org],
+    a_base: Pointer[Scalar[adtype], a_org],
     a_k_step: Int,
     a_stride: Int,
-    bp_panel: UnsafePointer[Scalar[cdtype], b_org],
+    bp_panel: Pointer[Scalar[cdtype], b_org],
     kc: Int,
     is_first_k: Bool,
 ):

@@ -5,8 +5,8 @@ from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
 from matmul.fork_join import fork_join
 from std.math import ceildiv
-from std.memory import memset_zero
-from std.memory.unsafe_pointer import alloc
+from std.memory import unsafe_memset_zero
+from std.memory.alloc import unsafe_alloc
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
 
@@ -14,11 +14,11 @@ from std.sys.intrinsics import prefetch, PrefetchOptions
 @always_inline
 def _decode_fma_chunk[
     dtype: DType, cdtype: DType, KU: Int, NELTS: Int,
-    c_origin: MutOrigin, a_origin: ImmutOrigin, b_origin: ImmutOrigin,
+    c_origin: MutOrigin, a_origin: ImmOrigin, b_origin: ImmOrigin,
 ](
-    ci: UnsafePointer[Scalar[cdtype], c_origin],
-    ai: UnsafePointer[Scalar[dtype], a_origin],
-    b_col: UnsafePointer[Scalar[dtype], b_origin],
+    ci: Pointer[Scalar[cdtype], c_origin],
+    ai: Pointer[Scalar[dtype], a_origin],
+    b_col: Pointer[Scalar[dtype], b_origin],
     p: Int,
     n: Int,
     chunk: Int,
@@ -39,8 +39,8 @@ def _decode_fma_chunk[
     comptime VEC_W = LINE_ELEMS if LINE_ELEMS > NELTS else NELTS
     comptime UNROLL = (4 * NELTS) // VEC_W if (4 * NELTS) // VEC_W > 1 else 1
 
-    def do_fma[width: Int](j: Int) {read ci, read ai, read b_col, read p, read n}:
-        var acc = ci.load[width=width](offset=j)
+    def do_fma[width: Int](j: Int) {imm ci, imm ai, imm b_col, imm p, imm n}:
+        var acc = ci.unsafe_load[width=width](offset=j)
         comptime for ku in range(KU):
             # Prefetch the same columns of the next KU-block of B rows: the KU
             # streams are n elements apart, too far for the HW prefetcher. May
@@ -50,9 +50,9 @@ def _decode_fma_chunk[
                 b_col + (p + ku + KU) * n + j
             )
             var a_broadcast = SIMD[cdtype, width](ai[p + ku].cast[cdtype]())
-            var b_vec = (b_col + (p + ku) * n).load[width=width, invariant=True](offset=j).cast[cdtype]()
+            var b_vec = (b_col + (p + ku) * n).unsafe_load[width=width, invariant=True](offset=j).cast[cdtype]()
             acc = a_broadcast.fma(b_vec, acc)
-        ci.store(offset=j, val=acc)
+        ci.unsafe_store(offset=j, val=acc)
     vectorize[VEC_W, unroll_factor=UNROLL](chunk, do_fma)
 
 
@@ -61,16 +61,16 @@ def _cast_chunk[
     sdtype: DType, cdtype: DType, NELTS: Int,
     d_org: MutOrigin, s_org: MutOrigin,
 ](
-    dst: UnsafePointer[Scalar[sdtype], d_org],
-    src: UnsafePointer[Scalar[cdtype], s_org],
+    dst: Pointer[Scalar[sdtype], d_org],
+    src: Pointer[Scalar[cdtype], s_org],
     count: Int,
 ):
     """Narrow `count` elements from the compute-dtype staging row into the
     storage-dtype C row: the bf16 GEMV's single downconvert per finished row.
     A top-level def for the same closure-capture reason as
     `_decode_fma_chunk`."""
-    def conv[width: Int](j: Int) {read dst, read src}:
-        dst.store(offset=j, val=src.load[width=width](offset=j).cast[sdtype]())
+    def conv[width: Int](j: Int) {imm dst, imm src}:
+        dst.unsafe_store(offset=j, val=src.unsafe_load[width=width](offset=j).cast[sdtype]())
     vectorize[NELTS](count, conv)
 
 
@@ -107,14 +107,14 @@ def decode_gemv[
     var stage_len = 1
     comptime if CDT != dtype:
         stage_len = m * n
-    var c_stage = alloc[Scalar[CDT]](stage_len)
+    var c_stage = unsafe_alloc[Scalar[CDT]](stage_len)
 
     comptime if CDT != dtype:
-        memset_zero(c_stage, m * n)
+        unsafe_memset_zero(c_stage, m * n)
     else:
-        memset_zero(c_view.ptr, m * n)
+        unsafe_memset_zero(c_view.ptr, m * n)
 
-    def worker(wid: Int) {read c_view, read a_view, read b_view, mut c_stage, read m, read n, read k, read nw}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, mut c_stage, imm m, imm n, imm k, imm nw}:
         # Whole 64-byte lines of B per worker: with N not a multiple of the
         # worker count (N = 700 on 4 cores is 175 columns each) every chunk
         # started mid-line and ended in a scalar tail run on each K step.
@@ -157,4 +157,4 @@ def decode_gemv[
                 jb += sub
 
     fork_join(worker, nw)
-    c_stage.free()
+    c_stage.unsafe_free()

@@ -35,7 +35,7 @@ def bench_one(label: String, m: Int, n: Int, k: Int) raises:
 
     # Warmup
     for _ in range(2):
-        linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+        linalg_matmul(c_tile, a_tile, b_tile)
 
     # Measure peak across N runs
     var n_runs = 5
@@ -43,7 +43,7 @@ def bench_one(label: String, m: Int, n: Int, k: Int) raises:
     var sum_ns = Float64(0)
     for _ in range(n_runs):
         var t0 = perf_counter_ns()
-        linalg_matmul[target="cpu"](c_tile, a_tile, b_tile, None)
+        linalg_matmul(c_tile, a_tile, b_tile)
         var t1 = perf_counter_ns()
         var dt = Float64(t1 - t0)
         sum_ns += dt

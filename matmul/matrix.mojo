@@ -62,7 +62,10 @@ struct Matrix[dtype: DType = DType.float64](Movable):
 
     def view(ref self) -> Tile[Self.dtype, origin_of(self.data)]:
         """The whole matrix as a `Tile` (row-major, stride = cols)."""
-        return Tile(self.data.unsafe_ptr(), self.rows, self.cols, self.cols)
+        return Tile(
+            self.data.unsafe_ptr().unsafe_origin_cast[origin_of(self.data)](),
+            self.rows, self.cols, self.cols,
+        )
 
     def noalias_view(ref self) -> Tile[Self.dtype, origin_of(self.data)]:
         """The whole matrix as a `Tile` over a *noalias* pointer, the handle the
@@ -70,7 +73,9 @@ struct Matrix[dtype: DType = DType.float64](Movable):
         the noalias contract (nothing else writes through an aliasing pointer)
         holds, and it widens LLVM's hoisting across the hot loops."""
         return Tile(
-            self.data.unsafe_ptr().as_noalias_ptr(), self.rows, self.cols, self.cols
+            self.data.unsafe_ptr()
+            .unsafe_origin_cast[origin_of(self.data)]()
+            .unsafe_as_noalias(), self.rows, self.cols, self.cols
         )
 
     # --- properties -------------------------------------------------------------

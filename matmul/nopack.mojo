@@ -27,7 +27,7 @@ from std.sys.intrinsics import masked_load, masked_store
 @no_inline
 def _nopack_block[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -78,7 +78,7 @@ def _nopack_block[
 @no_inline
 def _nopack_block_tail[
     dtype: DType, cdtype: DType, R: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -103,7 +103,7 @@ def _nopack_block_tail[
 @always_inline
 def _masked_tail_tile[
     dtype: DType, cdtype: DType, R: Int, NV: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -117,7 +117,7 @@ def _masked_tail_tile[
     var lane = SIMD[DType.int32, NELTS]()
     comptime for e in range(NELTS):
         lane[e] = Int32(e)
-    var masks = InlineArray[SIMD[DType.bool, NELTS], NV](uninitialized=True)
+    var masks = Array[SIMD[DType.bool, NELTS], NV](uninitialized=True)
     comptime for nr in range(NV):
         masks[nr] = lane.lt(SIMD[DType.int32, NELTS](Int32(cols - nr * NELTS)))
     var tile = RegisterTile[cdtype, R, NV, NELTS]()
@@ -125,7 +125,7 @@ def _masked_tail_tile[
         tile.load_masked(c.sub(i, j), R, cols)
     for p in range(k):
         var bp = b.addr(p, j)
-        var bv = InlineArray[SIMD[cdtype, NELTS], NV](uninitialized=True)
+        var bv = Array[SIMD[cdtype, NELTS], NV](uninitialized=True)
         comptime for nr in range(NV):
             bv[nr] = masked_load[NELTS](
                 bp + nr * NELTS, masks[nr], SIMD[BDT, NELTS](0)
@@ -137,7 +137,7 @@ def _masked_tail_tile[
 @always_inline
 def _nopack_rows[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -161,12 +161,12 @@ def _nopack_rows[
 
 @always_inline
 def _widen_a_into[
-    dtype: DType, a_org: ImmutOrigin
+    dtype: DType, a_org: ImmOrigin
 ](
     a: Tile[dtype, a_org],
     r0: Int,
     rows: Int,
-    dst: UnsafePointer[Float32, MutUntrackedOrigin],
+    dst: Pointer[Float32, MutUntrackedOrigin],
 ):
     """Rows [r0, r0+rows) of A widened to f32 into a dense buffer at dst.
     For f16/bf16 no-pack tiles: gathering an f16 scalar and broadcasting it
@@ -179,7 +179,7 @@ def _widen_a_into[
         var d = dst + r * cols
         var j = 0
         while j + W <= cols:
-            (d + j).store((s + j).load[width=W]().cast[DType.float32]())
+            (d + j).unsafe_store((s + j).unsafe_load[width=W]().cast[DType.float32]())
             j += W
         while j < cols:
             d[j] = s[j].cast[DType.float32]()
@@ -189,13 +189,13 @@ def _widen_a_into[
 @always_inline
 def _serial_widened[
     dtype: DType, CDT: DType, MR: Int, NR_VECS: Int, NELTS: Int,
-    WIDEN_B: Bool, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    WIDEN_B: Bool, c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
     p_org: MutOrigin,
 ](
     c: Tile[dtype, c_org],
     a: Tile[dtype, a_org],
     b: Tile[dtype, b_org],
-    buf: UnsafePointer[Float32, p_org],
+    buf: Pointer[Float32, p_org],
 ):
     """`serial_gemm`'s widened sweep over a buffer of m*k (+ k*n) floats."""
     var m = a.rows
@@ -203,11 +203,11 @@ def _serial_widened[
     var n = b.cols
     var ap = buf.unsafe_origin_cast[MutUntrackedOrigin]()
     _widen_a_into(a, 0, m, ap)
-    var at = Tile(ap.as_immutable(), m, k, k)
+    var at = Tile(ap.as_imm(), m, k, k)
     comptime if WIDEN_B:
         var bp = ap + m * k
         _widen_a_into(b, 0, k, bp)
-        var bt = Tile(bp.as_immutable(), k, n, n)
+        var bt = Tile(bp.as_imm(), k, n, n)
         for i in range(0, m, MR):
             _nopack_rows[
                 dtype, CDT, MR, NR_VECS, NELTS,
@@ -254,7 +254,7 @@ def serial_gemm[
         else:
             var scratch = Scratch(need * 4)
             _serial_widened[dtype, CDT, MR, NR_VECS, NELTS, WIDEN_B](
-                c_view, a_view, b_view, scratch.ptr.bitcast[Float32]()
+                c_view, a_view, b_view, scratch.ptr.unsafe_bitcast[Float32]()
             )
             scratch.release()
         return
@@ -303,20 +303,20 @@ def nopack_gemm[
         var n = b_view.cols
         var b_len = (k * n + 15) // 16 * 16 if WIDEN_B else 0
         var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
-        var aw = scratch.ptr.bitcast[Float32]()
+        var aw = scratch.ptr.unsafe_bitcast[Float32]()
         var bw0 = aw + m * k
 
-        def wworker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read rows_per, read aw, read bw0, read b_len}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len}:
             var i0 = worker_id * rows_per
             var i1 = min(m, i0 + rows_per)
             if i1 <= i0:
                 return
             _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
-            var at = Tile(aw.as_immutable(), m, k, k)
+            var at = Tile(aw.as_imm(), m, k, k)
             comptime if WIDEN_B:
                 var bp = bw0 + worker_id * b_len
                 _widen_a_into(b_view, 0, k, bp)
-                var bt = Tile(bp.as_immutable(), k, n, n)
+                var bt = Tile(bp.as_imm(), k, n, n)
                 for i in range(i0, i1, MR):
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS,
@@ -332,7 +332,7 @@ def nopack_gemm[
         scratch.release()
         return
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per}:
         var i0 = worker_id * rows_per
         var i1 = min(m, i0 + rows_per)
         comptime if KC == 0:
@@ -388,16 +388,16 @@ def nopack_ncols_gemm[
         var k = a_view.cols
         var per = (m * k + 15) // 16 * 16
         var scratch = Scratch(max(1, nw * per) * 4)
-        var aw0 = scratch.ptr.bitcast[Float32]()
+        var aw0 = scratch.ptr.unsafe_bitcast[Float32]()
 
-        def wworker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read vecs, read nw, read per, read aw0}:
+        def wworker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm per, imm aw0}:
             var j0 = min(n, ((wid * vecs) // nw) * NELTS)
             var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
             if j1 <= j0:
                 return
             var ap = aw0 + wid * per
             _widen_a_into(a_view, 0, m, ap)
-            var at = Tile(ap.as_immutable(), m, k, k)
+            var at = Tile(ap.as_imm(), m, k, k)
             var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
             var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
             for i in range(0, m, MR):
@@ -409,7 +409,7 @@ def nopack_ncols_gemm[
         scratch.release()
         return
 
-    def worker(wid: Int) {read c_view, read a_view, read b_view, read m, read n, read vecs, read nw}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm vecs, imm nw}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
@@ -426,7 +426,7 @@ def nopack_ncols_gemm[
 
 @no_inline
 def _zy_block[
-    dtype: DType, R: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    dtype: DType, R: Int, c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
     NZ: Int = 1, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
@@ -454,13 +454,13 @@ def _zy_block[
     comptime for e in range(Y):
         lane[e] = Int32(e)
     var mask = lane.lt(SIMD[DType.int32, Y](Int32(n - ZW)))
-    var z = InlineArray[SIMD[CDT, Z], R * NZ](fill=0)
-    var y = InlineArray[SIMD[CDT, Y], R](fill=0)
+    var z = Array[SIMD[CDT, Z], R * NZ](fill=0)
+    var y = Array[SIMD[CDT, Y], R](fill=0)
     for p in range(k):
         var bp = b.addr(p, 0)
-        var bz = InlineArray[SIMD[CDT, Z], NZ](fill=0)
+        var bz = Array[SIMD[CDT, Z], NZ](fill=0)
         comptime for v in range(NZ):
-            bz[v] = bp.load[width=Z](v * Z).cast[CDT]()
+            bz[v] = bp.unsafe_load[width=Z](v * Z).cast[CDT]()
         var by = masked_load[Y](bp + ZW, mask, SIMD[BDT, Y](0)).cast[CDT]()
         var ap = a.addr(i, p)
         comptime for r in range(R):
@@ -471,7 +471,7 @@ def _zy_block[
     comptime for r in range(R):
         var cp = c.addr(i + r, 0)
         comptime for v in range(NZ):
-            cp.store(offset=v * Z, val=z[r * NZ + v].cast[dtype]())
+            cp.unsafe_store(offset=v * Z, val=z[r * NZ + v].cast[dtype]())
         masked_store[Y](y[r].cast[dtype](), cp + ZW, mask)
 
 
@@ -497,19 +497,19 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
         var n = b_view.cols
         var b_len = (k * n + 15) // 16 * 16
         var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
-        var aw = scratch.ptr.bitcast[Float32]()
+        var aw = scratch.ptr.unsafe_bitcast[Float32]()
         var bw0 = aw + m * k
 
-        def wworker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read rows_per, read aw, read bw0, read b_len}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len}:
             var i0 = worker_id * rows_per
             var i1 = min(m, i0 + rows_per)
             if i1 <= i0:
                 return
             _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
-            var at = Tile(aw.as_immutable(), m, k, k)
+            var at = Tile(aw.as_imm(), m, k, k)
             var bp = bw0 + worker_id * b_len
             _widen_a_into(b_view, 0, k, bp)
-            var bt = Tile(bp.as_immutable(), k, n, n)
+            var bt = Tile(bp.as_imm(), k, n, n)
             for i in range(i0, i1, R):
                 var r = min(R, i1 - i)
                 if r == R:
@@ -528,7 +528,7 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
         scratch.release()
         return
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per}:
         var i0 = worker_id * rows_per
         var i1 = min(m, i0 + rows_per)
         for i in range(i0, i1, R):

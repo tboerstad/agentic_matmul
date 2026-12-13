@@ -13,13 +13,12 @@ if [ ! -f pyproject.toml ]; then
     uv init
 fi
 
-# Create venv and install the Mojo nightly the code targets (MAX 26.5 →
-# Mojo 1.0.0b3). Pinned: the 26.6 nightlies (Mojo 1.1.0rc0) removed the
-# `read` capture keyword, `ImmutOrigin`, and moved `parallelize`/`alloc`,
-# so they no longer compile this repo. Bump the pin together with a port.
+# Create venv and install the Mojo nightly the code targets (MAX 27.1 →
+# Mojo 1.4.0). Pinned so every host benchmarks the same compiler: bump the pin
+# together with a port and an old-vs-new benchmark of built binaries.
 uv venv
 source .venv/bin/activate
-uv pip install "modular==26.5.0.dev2026070806" --index https://whl.modular.com/nightly/simple/ --prerelease allow
+uv pip install "modular==27.1.0.dev2026121305" --index https://whl.modular.com/nightly/simple/ --prerelease allow
 
 # Install the Python benchmark deps (numpy/scipy/mkl) so `python bench/sota.py`
 # works out of the box, including the Intel MKL dgemm comparison.

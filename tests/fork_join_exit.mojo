@@ -10,7 +10,7 @@ def main():
     var hits = List[Int](length=8, fill=0)
     var p = hits.unsafe_ptr()
 
-    def w(i: Int) {read p}:
+    def w(i: Int) {imm p}:
         var t0 = perf_counter_ns()
         while perf_counter_ns() - t0 < 20000:
             pass

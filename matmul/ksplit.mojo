@@ -14,13 +14,13 @@ from std.sys import num_physical_cores, simd_width_of, size_of
 @always_inline
 def _ksplit_slice[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
 ](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
     """One worker's K slice: all of C over the slice's columns of A.
 
     Every MR-row block streams the slice of B. With more than one row block
     and a slice past the L2, the blocks would each fetch it again from L3
-    (f32 10x943x4156: a 3.9 MB slice per core, read twice), so the slice is
+    (f32 10x943x4156: a 3.9 MB slice per core, imm twice), so the slice is
     walked in column chunks of at most half the L2, all row blocks per chunk:
     10x943x4156 1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x. Chunking slices
     between half and all of the L2 lost on N = 256 (32x256x8000 0.94x)."""
@@ -69,9 +69,9 @@ def ksplit_gemm[
     var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
     var mn = m * n
     var scratch = Scratch(max(1, (nw - 1) * mn) * size_of[Scalar[dtype]]())
-    var parts = scratch.ptr.bitcast[Scalar[dtype]]()
+    var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
 
-    def worker(wid: Int) {read c_view, read a_view, read b_view, read parts, read m, read n, read k, read nw, read mn}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm parts, imm m, imm n, imm k, imm nw, imm mn}:
         # K slices on 64-element boundaries so each A row slice starts on a
         # cache line when A's rows do.
         var steps = ceildiv(k, 64)
@@ -93,8 +93,8 @@ def ksplit_gemm[
         var src = parts + (w - 1) * mn
         var e = 0
         while e + NELTS <= mn:
-            var v = (c_view.ptr + e).load[width=NELTS]()
-            (c_view.ptr + e).store(v + (src + e).load[width=NELTS]())
+            var v = (c_view.ptr + e).unsafe_load[width=NELTS]()
+            (c_view.ptr + e).unsafe_store(v + (src + e).unsafe_load[width=NELTS]())
             e += NELTS
         while e < mn:
             c_view.ptr[e] = c_view.ptr[e] + src[e]
@@ -104,12 +104,12 @@ def ksplit_gemm[
 
 @always_inline
 def _widen_rows[
-    src_dt: DType, s_org: ImmutOrigin
+    src_dt: DType, s_org: ImmOrigin
 ](
     src: Tile[src_dt, s_org],
     r0: Int,
     rows: Int,
-    dst: UnsafePointer[Float32, MutUntrackedOrigin],
+    dst: Pointer[Float32, MutUntrackedOrigin],
 ):
     """Rows [r0, r0+rows) of src, widened to f32 into a dense rows x cols
     buffer at dst."""
@@ -120,7 +120,7 @@ def _widen_rows[
         var d = dst + r * cols
         var j = 0
         while j + W <= cols:
-            (d + j).store((s + j).load[width=W]().cast[DType.float32]())
+            (d + j).unsafe_store((s + j).unsafe_load[width=W]().cast[DType.float32]())
             j += W
         while j < cols:
             d[j] = s[j].cast[DType.float32]()
@@ -159,9 +159,9 @@ def widen_ksplit_gemm[
     var a_len = (MR * kmax + 15) // 16 * 16
     var per = c_len + b_len + a_len
     var scratch = Scratch(nw * per * 4)
-    var base = scratch.ptr.bitcast[Float32]()
+    var base = scratch.ptr.unsafe_bitcast[Float32]()
 
-    def worker(wid: Int) {read a_view, read b_view, read base, read m, read n, read k, read nw, read steps, read per, read c_len, read b_len}:
+    def worker(wid: Int) {imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm steps, imm per, imm c_len, imm b_len}:
         var k0 = min(k, ((wid * steps) // nw) * 64)
         var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
         var kw = k1 - k0
@@ -173,11 +173,11 @@ def widen_ksplit_gemm[
         _widen_rows(bsrc, 0, kw, bp)
         var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
         var ct = Tile(cp, m, n, n)
-        var bt = Tile(bp.as_immutable(), kw, n, n)
+        var bt = Tile(bp.as_imm(), kw, n, n)
         for i in range(0, m, MR):
             var r = min(MR, m - i)
             _widen_rows(asrc, i, r, ap)
-            var at = Tile(ap.as_immutable() - i * kw, m, kw, kw)
+            var at = Tile(ap.as_imm().unsafe_offset(-i * kw), m, kw, kw)
             _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](ct, at, bt, i, r)
 
     fork_join(worker, nw)
@@ -186,10 +186,10 @@ def widen_ksplit_gemm[
     var e = 0
     comptime W = 16
     while e + W <= mn:
-        var v = (base + e).load[width=W]()
+        var v = (base + e).unsafe_load[width=W]()
         for w in range(1, nw):
-            v += (base + w * per + e).load[width=W]()
-        (c_view.ptr + e).store(v.cast[dtype]())
+            v += (base + w * per + e).unsafe_load[width=W]()
+        (c_view.ptr + e).unsafe_store(v.cast[dtype]())
         e += W
     while e < mn:
         var s = base[e]

@@ -19,20 +19,20 @@ from std.atomic import Atomic
 from std.collections import Optional
 from std.ffi import _Global
 from std.math import ceildiv
-from std.memory.unsafe_pointer import alloc
+from std.memory.alloc import unsafe_alloc
 from std.sys import num_physical_cores, simd_width_of
 
 
 struct _WidenCache(Movable):
-    var busy: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
+    var busy: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var a: Matrix[DType.float32]
     var b: Matrix[DType.float32]
     var c: Matrix[DType.float32]
 
     def __init__(out self):
-        var cell = alloc[Int64](1)
+        var cell = unsafe_alloc[Int64](1)
         cell[0] = 0
-        self.busy = cell.bitcast[Atomic[DType.int64]]()
+        self.busy = cell.unsafe_bitcast[Atomic[Int64]]()
         self.a = Matrix[DType.float32](0, 0)
         self.b = Matrix[DType.float32](0, 0)
         self.c = Matrix[DType.float32](0, 0)
@@ -68,12 +68,12 @@ def _convert[
     # About 256 KB of f32 per worker before another core joins.
     var nw = max(1, min(num_physical_cores(), total // 65536, chunks))
 
-    def worker(wid: Int) {read s0, read d0, read total, read chunks, read nw}:
+    def worker(wid: Int) {imm s0, imm d0, imm total, imm chunks, imm nw}:
         var lo = ((wid * chunks) // nw) * W * 64
         var hi = min(total, (((wid + 1) * chunks) // nw) * W * 64)
         var i = lo
         while i + W <= hi:
-            (d0 + i).store((s0 + i).load[width=W]().cast[dst_dt]())
+            (d0 + i).unsafe_store((s0 + i).unsafe_load[width=W]().cast[dst_dt]())
             i += W
         while i < hi:
             d0[i] = s0[i].cast[dst_dt]()
@@ -85,7 +85,7 @@ def _convert[
         fork_join(worker, nw)
 
 
-def widen_acquire() -> Optional[UnsafePointer[_WidenCache, MutUntrackedOrigin]]:
+def widen_acquire() -> Optional[Pointer[_WidenCache, MutUntrackedOrigin]]:
     """The kept f32 matrices, now owned by this call, or a null pointer
     (None) when another call holds them. Hand them back with `widen_release`."""
     try:
@@ -98,14 +98,14 @@ def widen_acquire() -> Optional[UnsafePointer[_WidenCache, MutUntrackedOrigin]]:
     return None
 
 
-def widen_release(cache: UnsafePointer[_WidenCache, MutUntrackedOrigin]):
+def widen_release(cache: Pointer[_WidenCache, MutUntrackedOrigin]):
     cache[].busy[].store(0)
 
 
 def widen_inputs[
     dt: DType
 ](
-    cache: UnsafePointer[_WidenCache, MutUntrackedOrigin],
+    cache: Pointer[_WidenCache, MutUntrackedOrigin],
     a: Matrix[dt],
     b: Matrix[dt],
 ):
@@ -123,6 +123,6 @@ def widen_inputs[
 
 def widen_output[
     dt: DType
-](cache: UnsafePointer[_WidenCache, MutUntrackedOrigin], mut c: Matrix[dt]):
+](cache: Pointer[_WidenCache, MutUntrackedOrigin], mut c: Matrix[dt]):
     """Narrow the kept f32 C into `c`."""
     _convert(cache[].c.noalias_view(), c.noalias_view())
