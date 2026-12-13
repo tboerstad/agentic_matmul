@@ -18,17 +18,21 @@ Inside a worker the loops are, outermost first:
             K run                    (the tile_mul loop)
 
 A and B are read in place with their matrix strides.
+
+Prefetch ahead (BPF > 0, the schedule's sw_prefetch_b): every full tile also
+requests each B row BPF cache lines past the tile, so a row stream is already
+on its next page when the loads cross the boundary.
 """
 
 from matmul.matrix import Matrix
-from scratch.tile import tile_edge, tile_mul
+from scratch.tile import tile_edge, tile_mul, tile_mul_ahead
 from scratch.workspace import Workspace
 from std.algorithm.functional import parallelize
 from std.sys import simd_width_of, size_of
 
 
 def ksplit_gemm[
-    dtype: DType, MR: Int, NV: Int, KU: Int
+    dtype: DType, MR: Int, NV: Int, KU: Int, BPF: Int
 ](
     mut c: Matrix[dtype],
     a: Matrix[dtype],
@@ -88,9 +92,14 @@ def ksplit_gemm[
                         if wid == 0:
                             var dst = c_ptr + (ir * n + jr)
                             if rows == MR and cols == NR:
-                                tile_mul[dtype, MR, NV, KU](
-                                    dst, n, ap, k, 1, bp, n, kcur, NR, acc
-                                )
+                                comptime if BPF > 0:
+                                    tile_mul_ahead[dtype, MR, NV, KU, BPF](
+                                        dst, n, ap, k, 1, bp, n, kcur, NR, acc
+                                    )
+                                else:
+                                    tile_mul[dtype, MR, NV, KU](
+                                        dst, n, ap, k, 1, bp, n, kcur, NR, acc
+                                    )
                             else:
                                 tile_edge[dtype, MR, NV, KU](
                                     rows, cols, dst, n, ap, k, bp, n, kcur, acc, jr
@@ -98,9 +107,14 @@ def ksplit_gemm[
                         else:
                             var dst = s_ptr + ((wid - 1) * mn + ir * n + jr)
                             if rows == MR and cols == NR:
-                                tile_mul[dtype, MR, NV, KU](
-                                    dst, n, ap, k, 1, bp, n, kcur, NR, acc
-                                )
+                                comptime if BPF > 0:
+                                    tile_mul_ahead[dtype, MR, NV, KU, BPF](
+                                        dst, n, ap, k, 1, bp, n, kcur, NR, acc
+                                    )
+                                else:
+                                    tile_mul[dtype, MR, NV, KU](
+                                        dst, n, ap, k, 1, bp, n, kcur, NR, acc
+                                    )
                             else:
                                 tile_edge[dtype, MR, NV, KU](
                                     rows, cols, dst, n, ap, k, bp, n, kcur, acc, jr

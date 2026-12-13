@@ -603,7 +603,16 @@ def evaluate(
 
         ws_a_l1 = m_w * eff_kc * float(a_elem) + b_panel_bytes
         ws_a_l2 = m_w * eff_kc * float(a_elem) + b_reuse_bytes
-        ws_c_l2 = m_w * n_w * float(c_elem) + m_w * eff_kc * float(a_elem)
+        # A C tile comes back one slab later. In between, the worker touches
+        # the C chunk, the A block, the slab and (when B is packed) the
+        # source rows the pack streams through L2.
+        b_src_stream = eff_kc * min(eff_nc, n_w) * float(se) if b_is_packed else 0.0
+        ws_c_l2 = (
+            m_w * min(eff_nc, n_w) * float(c_elem)
+            + m_w * eff_kc * float(a_elem)
+            + b_slab_bytes
+            + b_src_stream
+        )
         a_unique_bytes = m_w * k_w * float(a_elem)
         b_unique_bytes = k_w * n_w * float(b_elem)
 
@@ -658,6 +667,9 @@ def evaluate(
     miss_a_l2 = _miss_fraction(ws_a_l2, float(eff_l2_a), 0.55)
     miss_b_l2 = _miss_fraction(ws_b_l2, float(eff_l2_b), 0.55)
     miss_c_l2 = _miss_fraction(ws_c_l2, float(hw.l2.capacity_bytes), 0.55) if k_panels > 1.0 else 0.0
+    # A C tile is still in L1 when it comes back only if everything touched
+    # in between fits there.
+    miss_c_l1 = _miss_fraction(ws_c_l2, float(hw.l1.capacity_bytes), 0.5)
 
     # When unpacked A misses L1 due to stride aliasing, each scalar column gather
     # pulls one full 64B cache line per active row instead of sharing contiguous lines.
@@ -691,6 +703,28 @@ def evaluate(
     a_miss_l2_bytes = a_unique_bytes + miss_a_l2 * max(0.0, a_l1_raw - a_unique_bytes)
     if a_is_packed and ws_a_l2 <= float(eff_l2_a):
         a_miss_l2_bytes = 0.0 if sched.pack_a in ("per_worker", "widen_per_worker") else a_unique_bytes
+    # A across column chunks. Inside one slab an A block is reused by every
+    # column panel, a short distance apart. The next column chunk comes back
+    # to the same block only after a whole pass: all of the worker's A, the
+    # B rows of the chunk streaming through L2 and the C chunk. When that
+    # pass overflows L2, every chunk fetches A again from beyond L2.
+    if sched.loop_order == "nc_kc_mc" and sched.engine == "simd":
+        a_pass_bytes = float(m_w) * k_w * float(a_elem)
+        chunk_passes = max(1.0, n_w / max(1.0, eff_nc))
+        ws_a_pass = a_pass_bytes + k_w * eff_nc * float(se) + float(m_w) * eff_nc * float(c_elem)
+        miss_a_pass = _miss_fraction(ws_a_pass, float(eff_l2_a), 0.55)
+        # Inside a chunk the MR rows of one A panel meet the column panels
+        # back to back, so only the first panel fetches them from beyond L2
+        # as long as those rows and the slab fit in L2 together.
+        # (MR row pieces, each contiguous, cannot crowd one L2 set, so the
+        # whole L2 counts here even for an A read in place.)
+        ws_a_panel = float(sched.mr) * eff_kc * float(a_elem) + b_slab_bytes
+        miss_a_panel = _miss_fraction(ws_a_panel, float(hw.l2.capacity_bytes), 0.55)
+        a_first_bytes = a_pass_bytes * (1.0 + (chunk_passes - 1.0) * miss_a_pass)
+        a_miss_l2_bytes = min(
+            a_l1_raw,
+            a_first_bytes + miss_a_panel * max(0.0, a_l1_raw - a_pass_bytes * chunk_passes),
+        )
 
     b_miss_l2_bytes = b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - b_unique_bytes)
     if b_is_packed and ws_b_l2 <= float(eff_l2_b):
@@ -916,6 +950,42 @@ def evaluate(
         if not (warm_inputs and total_footprint <= 0.7 * c_agg_l2):
             pack_b_l3_bytes = pb_lines * LINE_BYTES
 
+    # Prefetch ahead of the pack. The tile sweep of one slab requests the
+    # source rows of the next slab, so their transfer from L3 or DRAM runs
+    # under the FMA work and the pack copies out of L2. This only works for
+    # the share of the next slab that L2 can hold next to what the sweep is
+    # using: the packed slab, the A block and the C chunk. The rest is
+    # fetched twice. Every requested line costs one load slot.
+    pf_b_xfer_bytes = 0.0
+    if (
+        sched.sw_prefetch_b
+        and sched.engine == "simd"
+        and sched.pack_b == "per_worker_panel"
+        and sched.loop_order == "nc_kc_mc"
+        and pack_b_l3_bytes > 0.0
+    ):
+        slab_bytes = eff_kc * eff_nc * float(b_elem)
+        a_rows = float(m_w) if a_is_packed else float(sched.mr)
+        sweep_l2_bytes = (
+            slab_bytes + a_rows * eff_kc * float(a_elem) + float(m_w) * eff_nc * float(c_elem)
+        )
+        held = 1.0 - _miss_fraction(sweep_l2_bytes + slab_bytes, float(hw.l2.capacity_bytes))
+        # A prefetched row piece is in L2, and it is still a stream of its
+        # own: its first line costs one L2 latency.
+        l2_copy_cycles = pb_lines * (
+            2.0 * LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b
+        ) + num_row_hops * hw.l2.latency_cycles
+        pack_b_cycles = (1.0 - held) * pack_b_cycles + held * l2_copy_cycles
+        pf_b_xfer_bytes = pb_lines * LINE_BYTES
+    if (
+        sched.sw_prefetch_b
+        and sched.engine == "simd"
+        and sched.pack_b == "per_worker_panel"
+        and sched.loop_order == "nc_kc_mc"
+    ):
+        # The requests cost their load slots whether or not they help.
+        compute_cycles += k_w * cols_packed * float(se) / LINE_BYTES / hw.load_ports
+
     # -----------------------------------------------------------------------
     # 4. TLB miss cycles during the inner compute sweeps
     # -----------------------------------------------------------------------
@@ -1033,6 +1103,21 @@ def evaluate(
             and 0.0 < strided < hw.amx.tile_load_l2_bpc
         ):
             memory_cycles += a_l1_raw * (1.0 / strided - 1.0 / hw.amx.tile_load_l2_bpc)
+        # Prefetch of the next row block's A rows. The hardware prefetcher
+        # follows a row piece once it has seen its first lines, so software
+        # prefetch only adds the start of each piece: the first HOP_FIT_LINES
+        # lines of the `kc` values a row contributes. Those lines are in L2
+        # when their tile loads run, so they load at the L2 tile rate and
+        # their transfer from L3 or DRAM runs under the tile work. Every
+        # requested line costs one load slot.
+        if sched.sw_prefetch_a and not a_is_packed:
+            piece_lines = max(1.0, eff_kc * float(a_elem) / LINE_BYTES)
+            lead = min(1.0, HOP_FIT_LINES / piece_lines)
+            a_far_dram = min(a_dram_bytes, q_dram_compute)
+            a_far_l3 = min(max(0.0, a_miss_l2_bytes - a_dram_bytes), src_l3)
+            far_cycles = a_far_l3 / bw_l3 + a_far_dram / bw_dram
+            memory_cycles += lead * ((a_far_l3 + a_far_dram) / bw_l2 - far_cycles)
+            memory_cycles += (a_far_l3 + a_far_dram) / LINE_BYTES / hw.load_ports
         compute_phase_cycles = compute_cycles + memory_cycles + tlb_cycles
     else:
         # SIMD: T = max(T_OL, T_nOL + T_data). T_nOL is the load uop time of
@@ -1048,20 +1133,87 @@ def evaluate(
         c_far_dram = min(c_dram_bytes, q_dram_compute)
         c_far_l3 = min(max(0.0, c_l3_bytes - c_dram_bytes), src_l3)
         c_edge_cycles = c_far_l3 / bw_l3 + c_far_dram / bw_dram
+        # The same holds for a C tile that comes back from L2. Each time the
+        # sweep moves to a new band of MR rows it starts MR row streams of C
+        # that the prefetcher did not see coming (one L2 latency each), and
+        # the lines of the band then move at the L2 rate. This is what makes
+        # a shallow K block expensive: it revisits C once per block.
+        c_near_share = miss_c_l1 * (1.0 - miss_c_l2)
+        chunks_per_pass = (
+            max(1.0, n_w / max(1.0, eff_nc))
+            if sched.loop_order in ("nc_kc_mc", "kc_mc_nc")
+            else 1.0
+        )
+        c_band_visits = k_panels * (float(m_w) / float(sched.mr)) * chunks_per_pass
+        c_edge_cycles += c_near_share * (
+            c_band_visits * float(sched.mr) * hw.l2.latency_cycles
+            + c_write_bytes / hw.l2.bw_per_core_bpc
+        )
         # Row hops of an in-place B stall the tile on the first pass over a
         # chunk, while the later passes run from cache. Those bytes leave the
         # overlapped chain too and their hop time is added on top.
         ovl_l3 = max(0.0, src_l3 - c_far_l3 - min(b_hop_l3_bytes, src_l3))
         ovl_dram = max(0.0, q_dram_compute - c_far_dram - min(b_hop_dram_bytes, q_dram_compute))
+        # Rows of A read in place are hops too. A tile call that fetches its
+        # A panel from beyond L2 starts MR row pieces of `kc` elements, and
+        # the prefetcher has no stream to follow at the start of a piece.
+        # The first HOP_FIT_LINES lines of each piece are charged the
+        # measured hop time on top of the FMA work. The rest of a longer
+        # piece rides the overlapped chain like any other stream.
+        a_hop_cycles = 0.0
+        a_exposed = 0.0
+        if (
+            hop_calibrated
+            and not a_is_packed
+            and sched.vec_axis == "n"
+            and src_stride_a >= int(LINE_BYTES)
+            and a_miss_l2_bytes > 0.0
+        ):
+            piece_bytes = max(float(a_elem), eff_kc * float(a_elem))
+            piece_lines = max(1.0, piece_bytes / LINE_BYTES)
+            near_lines = min(piece_lines, HOP_FIT_LINES)
+            a_exposed = near_lines / piece_lines
+            a_far_dram = min(a_dram_bytes, ovl_dram)
+            a_far_l3 = min(max(0.0, a_miss_l2_bytes - a_dram_bytes), ovl_l3)
+            a_hop_cycles = (a_far_l3 / piece_bytes) * _row_hop_cycles(
+                hw.l3, near_lines, hw.l3.effective_bw_bpc(active), active, hw.cores
+            ) + (a_far_dram / piece_bytes) * _row_hop_cycles(
+                hw.dram, near_lines, hw.dram.effective_bw_bpc(active), active, hw.cores
+            )
+            a_hop_l3 = a_exposed * a_far_l3
+            a_hop_dram = a_exposed * a_far_dram
+            ovl_l3 -= a_hop_l3
+            ovl_dram -= a_hop_dram
         inv_l1 = 1.0 / bw_l1
         xfer_l2 = src_l2 * max(0.0, 1.0 / bw_l2 - inv_l1)
         xfer_l3 = ovl_l3 * eff_penalty * max(0.0, 1.0 / bw_l3 - inv_l1)
         xfer_dram = ovl_dram * eff_penalty * max(0.0, 1.0 / bw_dram - inv_l1)
-        memory_cycles = nonoverlap_cycles + xfer_l2 + xfer_l3 + xfer_dram
-        compute_phase_cycles = (
-            max(compute_cycles, memory_cycles) + c_edge_cycles + b_hop_cycles + tlb_cycles
+        # A prefetched pack source rides the same chain at the far-level rates.
+        xfer_pf = pf_b_xfer_bytes * (p_l3_backing / bw_l3 + p_dram_backing / bw_dram)
+        memory_cycles = nonoverlap_cycles + xfer_l2 + xfer_l3 + xfer_dram + xfer_pf
+        # A's traffic from beyond L2 is concentrated in the tile calls that
+        # miss (the first column panel of a chunk, when the rest of the chunk
+        # reads the block back from L2). The overlap rule is applied to those
+        # calls and to the remaining calls separately, since FMA work in one
+        # call cannot hide a transfer that happens in another.
+        a_far_share = min(1.0, a_miss_l2_bytes / max(1.0, a_l1_raw))
+        a_share_left = 1.0 - a_exposed
+        a_ovl_dram = min(a_share_left * a_dram_bytes, ovl_dram)
+        a_ovl_l3 = min(a_share_left * max(0.0, a_miss_l2_bytes - a_dram_bytes), ovl_l3)
+        a_far_xfer = eff_penalty * (
+            a_ovl_l3 * max(0.0, 1.0 / bw_l3 - inv_l1)
+            + a_ovl_dram * max(0.0, 1.0 / bw_dram - inv_l1)
         )
-        memory_cycles += c_edge_cycles + b_hop_cycles
+        even_cycles = memory_cycles - a_far_xfer
+        overlapped_cycles = max(
+            a_far_share * compute_cycles, a_far_share * even_cycles + a_far_xfer
+        ) + max(
+            (1.0 - a_far_share) * compute_cycles, (1.0 - a_far_share) * even_cycles
+        )
+        compute_phase_cycles = (
+            overlapped_cycles + c_edge_cycles + b_hop_cycles + a_hop_cycles + tlb_cycles
+        )
+        memory_cycles += c_edge_cycles + b_hop_cycles + a_hop_cycles
 
     # Check compulsory lower-bound bandwidth time over the whole region.
     compulsory_cycles = max(

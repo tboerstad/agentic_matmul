@@ -28,6 +28,12 @@ A is read in place: a tile row is 32 consecutive bf16 of one matrix row, and
 the tile load strides by the matrix row. Short row blocks and the last K step
 of a K that is not a multiple of 32 go through a small zero-padded copy.
 
+Prefetch A ahead (`ahead_a`, the schedule's sw_prefetch_a): a tile load reads
+sixteen separate rows and waits for each, so rows that come from L3 or DRAM
+stall the K loop. With `ahead_a` the tiles of one row block also request the
+32 rows of the next row block, spread over the column panels of the group,
+so those rows are in L2 when their tile loads run.
+
 C is bf16, the accumulators are f32. With a single K block the tiles are
 rounded to bf16 once and written to C. With more K blocks the f32 partials
 wait in a padded f32 plane between blocks.
@@ -39,7 +45,7 @@ from std.algorithm.functional import parallelize
 from std.ffi import external_call
 from std.memory import stack_allocation
 from std.sys import CompilationTarget
-from std.sys.intrinsics import llvm_intrinsic
+from std.sys.intrinsics import PrefetchOptions, llvm_intrinsic, prefetch
 
 
 @always_inline
@@ -99,6 +105,7 @@ def amx_gemm(
     kc: Int,
     nc: Int,
     pn: Int,
+    ahead_a: Bool,
     mut ws: Workspace,
 ) raises:
     comptime if not CompilationTarget.has_intel_amx():
@@ -136,7 +143,7 @@ def amx_gemm(
     var a_ptr = a.data.unsafe_ptr()
     var b_ptr = b.data.unsafe_ptr().bitcast[UInt16]()
 
-    def worker(wid: Int) {mut c_ptr, mut stage, mut slabs, read a_ptr, read b_ptr, read m, read n, read k, read num_mp, read num_cp, read total, read nw, read grp, read kc_eff, read staged, read n_pad, read slab_bytes}:
+    def worker(wid: Int) {mut c_ptr, mut stage, mut slabs, read a_ptr, read b_ptr, read m, read n, read k, read num_mp, read num_cp, read total, read nw, read grp, read kc_eff, read staged, read n_pad, read slab_bytes, read ahead_a}:
         var t_lo = wid * total // nw
         var t_hi = (wid + 1) * total // nw
         if t_lo >= t_hi:
@@ -145,7 +152,7 @@ def amx_gemm(
         var cp_hi = (t_hi - 1) // num_mp + 1
         var slab = slabs + wid * slab_bytes
         var apad = stack_allocation[32 * 32, BFloat16, alignment=64]()
-        var ctmp = stack_allocation[16 * 16, Float32, alignment=64]()
+        var ctmp = stack_allocation[4 * 16 * 16, Float32, alignment=64]()
         _tconfig()
 
         var g0 = cp_lo
@@ -216,7 +223,19 @@ def amx_gemm(
                         var direct_steps = 0
                         if rows == 32:
                             direct_steps = kcur // 32
+                        # Rows of the next row block this tile requests
+                        # while it runs (see the module docstring).
+                        var pf_r0 = 0
+                        var pf_r1 = 0
+                        if ahead_a and ir + 64 <= m:
+                            var np = g1 - g0
+                            pf_r0 = (cp - g0) * 32 // np
+                            pf_r1 = (cp - g0 + 1) * 32 // np
                         for s in range(direct_steps):
+                            for r in range(pf_r0, pf_r1):
+                                prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](
+                                    arow + ((32 + r) * k + 32 * s)
+                                )
                             _tload[4](arow + 32 * s, k * 2)
                             _tload[5](arow + (16 * k + 32 * s), k * 2)
                             _tload[6](bpan + s * 2048, 64)
@@ -250,16 +269,21 @@ def amx_gemm(
                             _tstore[3](st + (16 * n_pad + 16), n_pad * 4)
                         else:
                             # Round the four f32 tiles to bf16 and write C.
+                            # All four tiles are stored before any of them is
+                            # read back: a vector load right behind the tile
+                            # store that wrote its bytes waits for that store
+                            # to reach the cache.
+                            comptime for t in range(4):
+                                _tstore[t](ctmp + t * 256, 64)
                             comptime for t in range(4):
                                 var r0 = 16 * (t // 2)
                                 var c0 = 16 * (t % 2)
                                 if rows > r0 and cols > c0:
-                                    _tstore[t](ctmp, 64)
                                     var rv = min(16, rows - r0)
                                     var cv = min(16, cols - c0)
                                     var dst = c_ptr + ((ir + r0) * n + jc + c0)
                                     for r in range(rv):
-                                        var x = (ctmp + r * 16).load[width=16]().cast[DType.bfloat16]()
+                                        var x = (ctmp + (t * 256 + r * 16)).load[width=16]().cast[DType.bfloat16]()
                                         if cv == 16:
                                             (dst + r * n).store(x)
                                         else:

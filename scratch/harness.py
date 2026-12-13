@@ -16,6 +16,10 @@ Point sets:
             twelve other shapes (held out). They are measured once. Every
             model iteration is scored against the same measurements, so a
             model change cannot move the data.
+  short     the model's shortlist (its 8 best implementable schedules) on
+            each headline shape, timed against matmul_dispatch.
+  pick:M:R  per shape, the shortlisted schedule that did best in a shortlist
+            run (sidecar M, output R; join several files with +).
   best      the solver's best implementable schedule on the headline shapes.
   heldbest  the same on the held-out shapes.
 
@@ -40,6 +44,16 @@ from solver.cost_model import evaluate  # noqa: E402
 from solver.hardware import DType, get_preset  # noqa: E402
 from solver.optimize import generate_candidates, solve  # noqa: E402
 from solver.schedule import Problem, Schedule, check_feasibility  # noqa: E402
+
+# Cache lines a row stream of B is requested ahead of the tile when a
+# schedule reads B in place with sw_prefetch_b. Sweeps override it per point.
+# Distance of the K-split kernel's stream prefetch: half a 4 KiB page, so a
+# row's next page is requested while the loads are still half a page away.
+PREFETCH_AHEAD_LINES = 32
+
+# Size of the shortlist the model hands to the measurement (see `short`).
+SHORTLIST = 8
+SHORTLIST_SLACK = 0.15
 
 MOJO_DTYPE = {DType.F64: "DType.float64", DType.F32: "DType.float32", DType.BF16: "DType.bfloat16"}
 
@@ -70,38 +84,49 @@ HELDOUT = [
 # ---------------------------------------------------------------------------
 # Schedules of the three scratch kernel families
 # ---------------------------------------------------------------------------
-def ks(dt, m, mr, nv, ku, kc, nc, pk) -> Schedule:
+def ks(dt, m, mr, nv, ku, kc, nc, pk, pf=False) -> Schedule:
     """K split, operands read in place (scratch/ksplit.mojo)."""
     return Schedule(
         engine="simd", compute_dtype=dt, vec_axis="n", mr=mr, nr_full_vecs=nv, nr_half_vecs=0,
         ku=ku, kc=kc, mc=m, nc=nc, loop_order="kc_mc_nc", pm=1, pn=1, pk=pk, grid_2d=False,
-        pack_a="none", pack_b="none", sw_prefetch_b=False, stage_c_f32=False,
+        pack_a="none", pack_b="none", sw_prefetch_b=pf, stage_c_f32=False,
     )
 
 
-def pk(dt, m, mr, nv, ku, kc, nc, pn, pack_a) -> Schedule:
+def pk(dt, m, mr, nv, ku, kc, nc, pn, pack_a, pf=False) -> Schedule:
     """N split with packed B panels (scratch/packed.mojo)."""
     return Schedule(
         engine="simd", compute_dtype=dt, vec_axis="n", mr=mr, nr_full_vecs=nv, nr_half_vecs=0,
         ku=ku, kc=kc, mc=m, nc=nc, loop_order="nc_kc_mc", pm=1, pn=pn, pk=1, grid_2d=False,
         pack_a="shared" if pack_a else "none", pack_b="per_worker_panel",
-        sw_prefetch_b=False, stage_c_f32=False,
+        sw_prefetch_b=pf, stage_c_f32=False,
     )
 
 
-def ax(kc, nc, pn) -> Schedule:
+def ax(kc, nc, pn, pfa=False) -> Schedule:
     """AMX bf16 tile grid with packed B groups (scratch/amx.mojo)."""
     return Schedule(
         engine="amx", compute_dtype=DType.BF16, vec_axis="n", mr=32, nr_full_vecs=2,
         nr_half_vecs=0, ku=1, kc=kc, mc=32, nc=nc, loop_order="grid2d_rowblock", pm=1, pn=pn,
         pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_group", sw_prefetch_b=False,
-        stage_c_f32=False,
+        stage_c_f32=False, sw_prefetch_a=pfa,
     )
 
 
 def family(prob: Problem, s: Schedule) -> str | None:
     """Name of the scratch kernel that implements `s`, or None."""
-    if s.nr_half_vecs != 0 or s.sw_prefetch_b or s.stage_c_f32 or s.vec_axis != "n":
+    if s.nr_half_vecs != 0 or s.stage_c_f32 or s.vec_axis != "n":
+        return None
+    packed_shape = (
+        s.engine == "simd" and s.loop_order == "nc_kc_mc" and s.pack_b == "per_worker_panel"
+    )
+    ksplit_shape = (
+        s.engine == "simd" and s.loop_order == "kc_mc_nc" and s.pack_a == "none"
+        and s.pack_b == "none" and s.pm == 1 and s.pn == 1 and not s.grid_2d
+    )
+    if s.sw_prefetch_b and not (packed_shape or ksplit_shape):
+        return None
+    if s.sw_prefetch_a and s.engine != "amx":
         return None
     if s.engine == "amx":
         ok = (
@@ -125,19 +150,39 @@ def family(prob: Problem, s: Schedule) -> str | None:
     return None
 
 
-def mojo_call(prob: Problem, s: Schedule) -> str:
+def prefetch_lines_per_step(prob: Problem, s: Schedule) -> int:
+    """Cache lines of the next B slab one unrolled K step requests in the
+    packed kernel, so that the tile calls of one slab sweep cover the slab:
+    a row piece of the slab is `nc` columns, the sweep has
+    (m // mr) * (nc / nr) tile calls of kc / ku steps each, and the slab has
+    kc rows."""
+    lanes = 64 // prob.storage_dtype.bytes
+    nr = s.nr_full_vecs * lanes
+    nc = min(s.nc, prob.n)
+    row_lines = -(-nc * prob.storage_dtype.bytes // 64)
+    calls = max(1, (prob.m // s.mr) * -(-nc // nr))
+    return max(1, -(-row_lines * s.ku // calls))
+
+
+def mojo_call(prob: Problem, s: Schedule, ahead_lines: int | None = None) -> str:
     fam = family(prob, s)
     dt = MOJO_DTYPE[prob.storage_dtype]
     if fam == "ksplit":
-        return f"ksplit_gemm[{dt}, {s.mr}, {s.nr_full_vecs}, {s.ku}](c, a, b, {s.kc}, {s.nc}, {s.pk}, ws)"
+        ahead = (ahead_lines or PREFETCH_AHEAD_LINES) if s.sw_prefetch_b else 0
+        return (
+            f"ksplit_gemm[{dt}, {s.mr}, {s.nr_full_vecs}, {s.ku}, {ahead}]"
+            f"(c, a, b, {s.kc}, {s.nc}, {s.pk}, ws)"
+        )
     if fam == "packed":
         pa = "True" if s.pack_a == "shared" else "False"
+        pf = prefetch_lines_per_step(prob, s) if s.sw_prefetch_b else 0
         return (
-            f"packed_gemm[{dt}, {s.mr}, {s.nr_full_vecs}, {s.ku}, {pa}]"
+            f"packed_gemm[{dt}, {s.mr}, {s.nr_full_vecs}, {s.ku}, {pa}, {pf}]"
             f"(c, a, b, {s.kc}, {s.nc}, {s.pn}, ws)"
         )
     if fam == "amx":
-        return f"amx_gemm(c, a, b, {s.kc}, {s.nc}, {s.pn}, ws)"
+        ahead_a = "True" if s.sw_prefetch_a else "False"
+        return f"amx_gemm(c, a, b, {s.kc}, {s.nc}, {s.pn}, {ahead_a}, ws)"
     raise ValueError(f"no scratch kernel implements {s}")
 
 
@@ -146,6 +191,8 @@ def describe(s: Schedule) -> str:
         f"engine={s.engine} tile={s.mr}x({s.nr_full_vecs}Z+{s.nr_half_vecs}Y) ku={s.ku} "
         f"kc={s.kc} mc={s.mc} nc={s.nc} order={s.loop_order} "
         f"par=({s.pm},{s.pn},{s.pk},2d={s.grid_2d}) packA={s.pack_a} packB={s.pack_b}"
+        + (" prefetchB" if s.sw_prefetch_b else "")
+        + (" prefetchA" if s.sw_prefetch_a else "")
     )
 
 
@@ -245,7 +292,165 @@ def best_points(hw, shapes, group: str) -> list[dict]:
     return out
 
 
+def top_points(hw, case: str, count: int) -> list[dict]:
+    """The model's `count` best implementable schedules for one case, each
+    timed against matmul_dispatch. This shows whether the model's ranking
+    near its optimum holds on the machine."""
+    shape = {h[0]: h for h in HEADLINE + HELDOUT}[case]
+    label, m, n, k, dt = shape
+    prob = Problem(m, n, k, dt)
+    cands = []
+    for _lb, s in generate_candidates(hw, prob, allow_amx=True, use_z3_tiles=False):
+        if family(prob, s) is None or check_feasibility(hw, prob, s):
+            continue
+        c = evaluate(hw, prob, s)
+        if c.feasible:
+            cands.append((c.total_ns, len(cands), s))
+    cands.sort(key=lambda t: t[:2])
+    # Candidates the model puts further behind its best than its own typical
+    # error are left out.
+    cands = [t for t in cands if t[0] <= cands[0][0] * (1.0 + SHORTLIST_SLACK)]
+    return [
+        {"group": "train", "name": f"{case}:top{i}", "shape": shape, "sched": s, "ab": True}
+        for i, (_ns, _i, s) in enumerate(cands[:count])
+    ]
+
+
+def short_points(hw, shapes, group: str) -> list[dict]:
+    """The model's SHORTLIST best implementable schedules for every shape.
+    The model's error is larger than the spread of its top candidates, so
+    the last step of the choice is a measurement: every shortlisted schedule
+    is timed against matmul_dispatch and `picked_points` keeps the best."""
+    out = []
+    for shape in shapes:
+        for p in top_points(hw, shape[0], SHORTLIST):
+            p["group"] = group
+            p["name"] = p["name"].replace(":top", ":s")
+            out.append(p)
+    return out
+
+
+def picked_points(meta_paths: list[str], result_paths: list[str]) -> list[dict]:
+    """Per shape, the shortlisted schedule with the highest lower bound
+    (mean - 2 sd) on its ratio against matmul_dispatch in a shortlist run."""
+    shape_of = {h[0]: h for h in HEADLINE + HELDOUT}
+    res = read_results(result_paths)
+    best: dict[str, tuple[float, dict]] = {}
+    for mp in meta_paths:
+        for entry in json.loads(Path(mp).read_text(encoding="utf-8")):
+            rec = res.get(entry["name"])
+            if rec is None:
+                continue
+            case = entry["name"].split(":")[0]
+            sm = max(rec["samples"], key=lambda x: x["ratio"] - 2 * x["ratio_sd"])
+            score = sm["ratio"] - 2 * sm["ratio_sd"]
+            if case not in best or score > best[case][0]:
+                best[case] = (score, entry)
+    return [
+        {
+            "group": entry["group"], "name": f"{case}:pick", "shape": shape_of[case],
+            "sched": sched_from_json(entry["sched"]), "ab": True, "from": entry["name"],
+        }
+        for case, (_score, entry) in best.items()
+    ]
+
+
+def sweep_points(name: str, cores: int) -> list[dict]:
+    """Explicit schedules around one headline case, each timed against
+    matmul_dispatch. These are diagnostics: they show what the kernels can
+    reach, so a mis-ranking by the model can be traced to a mechanism."""
+    p = cores
+    f64, f32 = DType.F64, DType.F32
+    shape = {h[0]: h for h in HEADLINE + HELDOUT}
+    pts: list[tuple[str, Schedule]] = []
+    aheads: dict[str, int] = {}
+    if name == "decode":
+        for nv, ku in ((15, 1), (10, 2), (6, 4)):
+            for kc in (4, 8, 16):
+                if kc % ku:
+                    continue
+                for ahead in (0, 4, 8, 16, 32):
+                    tag = f"ks1x{nv}-ku{ku}-kc{kc}" + (f"-pf{ahead}" if ahead else "")
+                    pts.append((tag, ks(f64, 1, 1, nv, ku, kc, 11008, p, ahead > 0)))
+                    aheads[tag] = ahead
+    elif name == "prefill":
+        for kc, nc in ((128, 128), (128, 256), (256, 128), (256, 256), (512, 128), (1024, 128)):
+            for pf in (False, True):
+                tag = f"pk6x4-kc{kc}-nc{nc}-A" + ("-pf" if pf else "")
+                pts.append((tag, pk(f64, 96, 6, 4, 4, kc, nc, p, True, pf)))
+        for kc, nc in ((128, 256), (256, 128)):
+            pts.append((f"pk6x4-kc{kc}-nc{nc}-pf", pk(f64, 96, 6, 4, 4, kc, nc, p, False, True)))
+            pts.append((f"pk6x4-ku2-kc{kc}-nc{nc}-A-pf", pk(f64, 96, 6, 4, 2, kc, nc, p, True, True)))
+    elif name == "prefill@2":
+        for kc, nc in ((128, 256), (128, 512), (64, 256), (256, 64), (512, 32), (512, 64)):
+            pts.append((f"pk6x4-kc{kc}-nc{nc}-A-pf", pk(f64, 96, 6, 4, 4, kc, nc, p, True, True)))
+        pts.append(("pk6x4-kc128-nc256-A", pk(f64, 96, 6, 4, 4, 128, 256, p, True, False)))
+        pts.append(("pk6x4-kc128-nc256-pf", pk(f64, 96, 6, 4, 4, 128, 256, p, False, True)))
+        pts.append(("pk6x4-kc512-nc32-A", pk(f64, 96, 6, 4, 4, 512, 32, p, True, False)))
+        pts.append(("pk10x2-ku1-kc1024-nc16-A-pf", pk(f64, 96, 10, 2, 1, 1024, 16, p, True, True)))
+        pts.append(("pk9x3-ku1-kc1024-nc24-A-pf", pk(f64, 96, 9, 3, 1, 1024, 24, p, True, True)))
+        pts.append(("pk8x3-ku2-kc128-nc240-A-pf", pk(f64, 96, 8, 3, 2, 128, 240, p, True, True)))
+    elif name == "sq512-f32@3":
+        pts.append(("pk6x4-ku4-kc512-nc128", pk(f32, 512, 6, 4, 4, 512, 128, p, False)))
+        for mr, nv, ku in ((16, 1, 1), (16, 1, 2), (12, 2, 1), (8, 2, 2), (8, 3, 1), (20, 1, 1)):
+            for nc in (128, 16 * nv * 2):
+                tag = f"pk{mr}x{nv}-ku{ku}-kc512-nc{nc}"
+                pts.append((tag, pk(f32, 512, mr, nv, ku, 512, nc, p, False)))
+    elif name == "decode@3":
+        for kc in (6, 8, 12):
+            for pf in (False, True):
+                tag = f"ks1x15-ku1-kc{kc}" + ("-pf" if pf else "")
+                pts.append((tag, ks(f64, 1, 1, 15, 1, kc, 11008, p, pf)))
+    elif name == "sq2048":
+        for kc, nc in ((2048, 64), (1024, 64), (1024, 128), (512, 128), (512, 256), (256, 256)):
+            for pa in (False, True):
+                for pf in (False, True):
+                    tag = f"pk6x4-ku2-kc{kc}-nc{nc}" + ("-A" if pa else "") + ("-pf" if pf else "")
+                    pts.append((tag, pk(f64, 2048, 6, 4, 2, kc, nc, p, pa, pf)))
+        pts.append(("pk6x4-ku4-kc1024-nc128-A", pk(f64, 2048, 6, 4, 4, 1024, 128, p, True)))
+        pts.append(("pk8x3-ku2-kc1024-nc96-A", pk(f64, 2048, 8, 3, 2, 1024, 96, p, True)))
+    elif name == "sq512-f32":
+        for kc, nc in ((512, 64), (512, 128), (256, 64), (256, 128), (128, 128)):
+            for pa in (False, True):
+                for pf in (False, True):
+                    tag = f"pk6x4-ku4-kc{kc}-nc{nc}" + ("-A" if pa else "") + ("-pf" if pf else "")
+                    pts.append((tag, pk(f32, 512, 6, 4, 4, kc, nc, p, pa, pf)))
+        pts.append(("pk6x4-ku2-kc512-nc64", pk(f32, 512, 6, 4, 2, 512, 64, p, False)))
+        pts.append(("pk8x3-ku2-kc512-nc48", pk(f32, 512, 8, 3, 2, 512, 48, p, False)))
+        pts.append(("ks6x4-ku4-kc128-nc512", ks(f32, 512, 6, 4, 4, 128, 512, p)))
+    elif name == "sq2048-bf16":
+        for kc, nc in ((2048, 128), (2048, 192), (2048, 256), (1024, 256)):
+            for pfa in (False, True):
+                tag = f"ax-kc{kc}-nc{nc}" + ("-pfa" if pfa else "")
+                pts.append((tag, ax(kc, nc, p, pfa)))
+    else:
+        raise ValueError(name)
+    case = name.split("@")[0]
+    return [
+        {
+            "group": "train", "name": f"{case}:{tag}", "shape": shape[case], "sched": sched,
+            "ab": True, "ahead": aheads.get(tag),
+        }
+        for tag, sched in pts
+    ]
+
+
 def points_of(set_name: str, hw) -> list[dict]:
+    if set_name.startswith("sweep:"):
+        return sweep_points(set_name.split(":", 1)[1], hw.cores)
+    if set_name.startswith("top:"):
+        _, case, count = set_name.split(":")
+        return top_points(hw, case, int(count))
+    if set_name == "short":
+        return short_points(hw, HEADLINE, "train")
+    if set_name.startswith("short:"):
+        names = set_name.split(":")[1].split("+")
+        return short_points(hw, [h for h in HEADLINE + HELDOUT if h[0] in names], "train")
+    if set_name == "heldshort":
+        return short_points(hw, HELDOUT, "heldout")
+    if set_name.startswith("pick:"):
+        _, metas, results = set_name.split(":")
+        return picked_points(metas.split("+"), results.split("+"))
     if set_name == "fixed":
         return fixed_points(hw.cores)
     if set_name == "best":
@@ -404,7 +609,7 @@ def cmd_gen(args) -> int:
         template = POINT_TEMPLATE_AB if p["ab"] else POINT_TEMPLATE
         body.append(template.format(
             idx=idx, name=p["name"], m=m, n=n, k=k, dtv=dt.value, dt=MOJO_DTYPE[dt],
-            desc=describe(s), call=mojo_call(prob, s),
+            desc=describe(s), call=mojo_call(prob, s, p.get("ahead")),
             amx_peak="amx_bf16_peak_gflops()" if is_amx else "0.0",
         ))
         guard = f'(only == "" or String("{p["name"]}").find(only) >= 0)'
@@ -613,8 +818,10 @@ def cmd_show(args) -> int:
 CASES_HEAD = '''"""The five cases: one kernel per solver schedule.
 
 Generated by `scratch/harness.py cases --machine {machine}`. Each function is
-one line of schedule: the solver's cheapest candidate, under the current cost
-model, among the families the scratch kernels implement. The drivers they
+one line of schedule. The solver's cost model ranks the candidates of the
+families the scratch kernels implement and keeps a shortlist. One timed run
+of the shortlist against matmul_dispatch picks the schedule (with no
+shortlist run given, the model's first choice is used). The drivers they
 call implement the schedule's loop order and packing.
 """
 
@@ -633,11 +840,19 @@ def cmd_cases(args) -> int:
     hw = get_preset(args.machine)
     out = [CASES_HEAD.format(machine=args.machine)]
     preds = []
+    picks = {}
+    if args.pick_meta:
+        for p in picked_points(args.pick_meta.split(","), args.pick_results.split(",")):
+            picks[p["name"].split(":")[0]] = p
     for func, shape in zip(CASE_FUNCS, HEADLINE):
         label, m, n, k, dt = shape
         prob = Problem(m, n, k, dt)
         best, overall = best_implementable(hw, prob)
         s, c = best
+        if label in picks:
+            s = picks[label]["sched"]
+            c = evaluate(hw, prob, s)
+            print(f"{label}: measured pick {picks[label]['from']}")
         preds.append(c.gflops)
         raises = " raises" if s.engine == "amx" else ""
         out.append(
@@ -684,6 +899,8 @@ def main() -> int:
     c = sub.add_parser("cases")
     c.add_argument("--machine", required=True)
     c.add_argument("--out", default="scratch/cases.mojo")
+    c.add_argument("--pick-meta", default="", help="sidecar(s) of a shortlist run")
+    c.add_argument("--pick-results", default="", help="output(s) of that run")
     c.set_defaults(fn=cmd_cases)
     args = ap.parse_args()
     return args.fn(args)

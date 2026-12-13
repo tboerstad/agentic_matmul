@@ -17,7 +17,8 @@ layouts the schedules ask for:
 """
 
 from std.collections import InlineArray
-from std.sys import simd_width_of
+from std.sys import simd_width_of, size_of
+from std.sys.intrinsics import PrefetchOptions, prefetch
 
 
 @always_inline
@@ -40,6 +41,88 @@ def tile_mul[
     `cols` may be less than NV * W only when B is a zero-padded packed panel.
     The loop always reads NV full vectors of B per step, so a caller with an
     unpacked B must pass a whole number of vectors (see `tile_edge`)."""
+    # The prefetch arguments are unused here. They get a pointer of their
+    # own because two arguments may not share one.
+    var none = InlineArray[Scalar[dtype], 1](fill=0)
+    tile_core[dtype, MR, NV, KU, 0, 0](
+        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
+    )
+
+
+@always_inline
+def tile_mul_pf[
+    dtype: DType, MR: Int, NV: Int, KU: Int, PFL: Int, co: MutOrigin, ao: Origin, bo: Origin, po: Origin
+](
+    c: UnsafePointer[Scalar[dtype], co],
+    c_rs: Int,
+    a: UnsafePointer[Scalar[dtype], ao],
+    a_rs: Int,
+    a_ks: Int,
+    b: UnsafePointer[Scalar[dtype], bo],
+    b_ks: Int,
+    kc: Int,
+    cols: Int,
+    accumulate: Bool,
+    pf: UnsafePointer[Scalar[dtype], po],
+    pf_stride: Int,
+):
+    """`tile_mul` that also asks the cache for memory a later step will read.
+
+    Every unrolled K step issues software prefetches for PFL consecutive
+    cache lines, starting at `pf` and moving `pf_stride` elements per step.
+    With the matrix row stride this walks a column of cache lines down the
+    rows of B. The requests are spread over the K steps, so the lines travel
+    from DRAM or L3 to L2 while the FMAs run. The prefetches are
+    straight-line code: a loop or branch around them makes the compiler keep
+    the accumulators in memory."""
+    tile_core[dtype, MR, NV, KU, PFL, 0](
+        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, pf, pf_stride
+    )
+
+
+@always_inline
+def tile_mul_ahead[
+    dtype: DType, MR: Int, NV: Int, KU: Int, BPF: Int, co: MutOrigin, ao: Origin, bo: Origin
+](
+    c: UnsafePointer[Scalar[dtype], co],
+    c_rs: Int,
+    a: UnsafePointer[Scalar[dtype], ao],
+    a_rs: Int,
+    a_ks: Int,
+    b: UnsafePointer[Scalar[dtype], bo],
+    b_ks: Int,
+    kc: Int,
+    cols: Int,
+    accumulate: Bool,
+):
+    """`tile_mul` over an unpacked B that also requests each B row `BPF`
+    cache lines ahead of where the tile reads it. A row of B is a long
+    stream here, and the request carries the stream across the next page
+    boundary before the loads get there."""
+    var none = InlineArray[Scalar[dtype], 1](fill=0)
+    tile_core[dtype, MR, NV, KU, 0, BPF](
+        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
+    )
+
+
+@always_inline
+def tile_core[
+    dtype: DType, MR: Int, NV: Int, KU: Int, PFL: Int, BPF: Int, co: MutOrigin, ao: Origin, bo: Origin, po: Origin
+](
+    c: UnsafePointer[Scalar[dtype], co],
+    c_rs: Int,
+    a: UnsafePointer[Scalar[dtype], ao],
+    a_rs: Int,
+    a_ks: Int,
+    b: UnsafePointer[Scalar[dtype], bo],
+    b_ks: Int,
+    kc: Int,
+    cols: Int,
+    accumulate: Bool,
+    pf: UnsafePointer[Scalar[dtype], po],
+    pf_stride: Int,
+):
+    """The shared body of `tile_mul`, `tile_mul_pf` and `tile_mul_ahead`."""
     comptime W = simd_width_of[dtype]()
     # A one-row tile has only NV FMAs per k step, so a single accumulator set
     # would wait on FMA latency. It keeps KU sets, one per unrolled step, and
@@ -52,11 +135,25 @@ def tile_mul[
 
     var bv = InlineArray[SIMD[dtype, W], NV](uninitialized=True)
     var p = 0
+    # The address the next step's prefetch requests.
+    comptime LPE = 64 // size_of[Scalar[dtype]]()
+    var pf_cur = pf
     # The K loop, unrolled KU times.
     while p + KU <= kc:
+        comptime if PFL > 0:
+            comptime for l in range(PFL):
+                prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](
+                    pf_cur + l * LPE
+                )
+            pf_cur += pf_stride
         comptime for u in range(KU):
             var bk = b + (p + u) * b_ks
             var ak = a + (p + u) * a_ks
+            comptime if BPF > 0:
+                comptime for v in range((NV * W + LPE - 1) // LPE):
+                    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                        bk + (v + BPF) * LPE
+                    )
             comptime for v in range(NV):
                 bv[v] = (bk + v * W).load[width=W]()
             comptime for r in range(MR):
@@ -68,6 +165,11 @@ def tile_mul[
     while p < kc:
         var bk = b + p * b_ks
         var ak = a + p * a_ks
+        comptime if BPF > 0:
+            comptime for v in range((NV * W + LPE - 1) // LPE):
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    bk + (v + BPF) * LPE
+                )
         comptime for v in range(NV):
             bv[v] = (bk + v * W).load[width=W]()
         comptime for r in range(MR):

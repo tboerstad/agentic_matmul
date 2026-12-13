@@ -105,6 +105,8 @@ class Schedule:
     pack_b: PackBKind = "per_worker_panel"
     sw_prefetch_b: bool = False
     stage_c_f32: bool = False
+    # Software prefetch of the A rows the next row block reads in place.
+    sw_prefetch_a: bool = False
 
     def active_workers(self) -> int:
         return self.pm * self.pn * self.pk

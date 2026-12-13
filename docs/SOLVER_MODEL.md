@@ -142,8 +142,11 @@ Run commands from the repository root with `.venv/bin/python`:
 
 Current state after the model revision (details and tables in
 docs/MODEL_ITERATIONS.md): 23 / 24 crossovers (number 6 is a known open
-disagreement), `compare-doc` median error 5.9% (Machine B f64), 18.6%
-(Machine B AMX bf16) and 5.8% (Haswell 2-core), 18 / 18 tests. The list
+disagreement), `compare-doc` median error 8.0% (Machine B f64), 19.9%
+(Machine B AMX bf16) and 6.5% (Haswell 2-core), 18 / 18 tests. Before the
+fifth iteration those were 5.9%, 18.6% and 5.8%: the solver's best schedule
+now includes software prefetch options the measured repo kernels may not
+use (docs/MODEL_ITERATIONS.md, "Guards against overfitting"). The list
 below is the record of the first version.
 
 

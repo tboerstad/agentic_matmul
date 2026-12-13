@@ -2,7 +2,8 @@
 
 docs/SCRATCH_KERNELS.md tested the hardware model of `solver/` once: calibrate,
 solve, write kernels from the schedules, measure. Every prediction was 20% to
-61% high. This document continues that work as a loop, four times round:
+61% high. This document continues that work as a loop, four times round,
+plus a fifth round with a different goal (a WIN on every case):
 
 1. calibrate (`python -m solver calibrate`),
 2. solve the five cases and regenerate `scratch/cases.mojo` from the
@@ -38,6 +39,14 @@ Short version, all on one shared 4-vCPU Granite Rapids VM, 2026-12-12:
   30% high, K-split kernels with deep K blocks 20 to 50% high, AMX at the
   extremes of `nc` 25 to 60% low. The VM itself is a limit: its usable L3
   calibrated anywhere from 74 to 233 MB within two hours.
+
+**Iteration 5** (2026-12-13, section "Iteration 5" below) went after a WIN
+on all five cases. It added a prefetch-ahead pack and wide one-row tiles to
+the kernels, eight mechanism terms to the model, and a shortlist-then-measure
+step to the procedure. Outcome: prefill WIN (1.081 +/- 0.008), sq2048 WIN
+(1.021 +/- 0.005, tie in three of seven launches), decode, sq512-f32 and
+sq2048-bf16 ties with the measured reason for each. Fixed-set error went
+from 16.8% to 13.0% (train median) and 10.5% to 10.3% (held-out median).
 
 Everything here is hardware- and boot-specific. This VM's all-core clock
 drifts between 2.7 and 3.8 GHz and its memory rates by 20% within minutes, so
@@ -331,6 +340,273 @@ The pattern of residuals is the 4-core one at a smaller scale: deep in-place
 K blocks high (+34 to +61%), AMX at nc=512 low (-51%), everything packed
 within about 10%.
 
+## Iteration 5: aiming for a WIN on all five cases
+
+The request for this round was a 2-sigma WIN against `matmul_dispatch` on
+every headline case, without overfitting the model. Result, on the same VM
+one day later (2026-12-13), stated first:
+
+| case | verdict | what stands behind it |
+|---|---|---|
+| prefill | **WIN**, 1.081 +/- 0.008 | new kernel mechanism (prefetch ahead of the pack), WIN in every clean launch |
+| sq2048 | **WIN**, 1.021 +/- 0.005 | ahead by 1.2 to 2.6% in all seven clean launches, the verdict is WIN in four and tie in three |
+| decode | tie, 1.010 +/- 0.012 | both kernels sit on the L3 read rate of this VM |
+| sq512-f32 | tie, 0.984 +/- 0.025 | both kernels run the same tile at the same fraction of the FMA peak |
+| sq2048-bf16 | tie, 1.001 +/- 0.018 | both kernels hit the same AMX costs, measured phase by phase below |
+
+Two WINs, three ties. The three ties are not for lack of trying: the
+sections below list what was built and measured for each, and every variant
+was equal or slower. They are reported as ties because that is what the
+verdict rule says.
+
+### What was added to the kernels
+
+All of it is expressed in the schedule IR, so the solver chooses it.
+
+- **Prefetch ahead of the pack** (`sw_prefetch_b` on the N-split packed
+  kernel, `scratch/packed.mojo`). While the tile sweep of one slab runs, its
+  last tile calls request the source rows of the worker's next slab, a fixed
+  number of cache lines per unrolled K step. The pack then copies from L2.
+  Measured on prefill: the pack of all slabs drops from 4.4 to 4.7 ms to 1.3
+  to 1.5 ms of a 15 ms run.
+- **Wide one-row tiles and stream prefetch** for decode (`scratch/tile.mojo`,
+  `scratch/ksplit.mojo`): 1x(15Z) ku=1, 1x(10Z) ku=2, 1x(6Z) ku=4 from the
+  register budget, and a prefetch half a page ahead on each B row.
+- **AMX**: prefetch of the next row block's A rows (`sw_prefetch_a`), and all
+  four accumulator tiles are stored before any is read back for rounding.
+
+### Shortlist, then a measured pick
+
+The earlier iterations ran the model's single best schedule. The model is
+flat near its optimum (the top candidates are within a few percent) and its
+error is larger than those gaps, so its first choice is often not the best
+of its own top few. This round uses the model to cut the search space and a
+measurement to make the last choice:
+
+1. `scratch/harness.py gen --set short`: per case, the model's 8 best
+   implementable schedules within 15% of its best.
+2. Each is timed A/B against dispatch, 6 epochs x 8 reps, twice.
+3. The pick is the schedule with the highest lower bound (mean - 2 sd).
+4. The verdict comes from a separate run of the pick, 10 epochs x 12 reps.
+   The selection and the verdict use different data, so picking the best of
+   eight does not inflate the verdict.
+
+### What changed in the model (iteration 5)
+
+Each term is a mechanism with a constant from calibration or cpuid. None was
+fitted to kernel GFLOPS.
+
+| # | mechanism | what the model does now | evidence |
+|---|---|---|---|
+| 11 | Prefetch ahead of the pack | the share of the next slab that fits in L2 next to the sweep's working set is copied at the L2 rate, its transfer rides the overlapped chain, every requested line costs a load slot | pack phase timing above |
+| 12 | A across column chunks | when one pass over a worker's A, the chunk's B rows and the C chunk overflow L2, every column chunk fetches A again from beyond L2 | prefill kc=1024 nc=16 was predicted best and measured 0.52 |
+| 13 | C reuse distance | a C tile returns one slab later, and what is touched in between is the C chunk, the A block, the slab and the pack source (before: the whole worker's C) | same sweep |
+| 14 | Overlap per phase | FMA work in tile calls that hit cannot hide a far transfer in the calls that miss, so the overlap rule is applied to the two groups separately | same sweep |
+| 15 | C tile revisits from L2 | each visit of a band of MR rows starts MR streams (one L2 latency each) and moves the band at the L2 rate. This is what makes a shallow K block expensive | sq512-f32: kc=128 runs at 553 GFLOPS, kc=512 at 648 |
+| 16 | A panel reuse inside a chunk | MR rows of one A panel meet the chunk's column panels back to back, so only the first panel fetches them from beyond L2 | sq2048 in-place points |
+| 17 | Row hops of an in-place A | the first 8 lines of every A row piece fetched from beyond L2 pay the measured hop cost on top of the FMA work, the rest overlaps | kc=96 in place on up-m512: predicted 402, measured 177 (see disclosure) |
+| 18 | AMX A prefetch | software prefetch adds only the start of each row piece (the same 8 lines), since the hardware prefetcher follows the rest | predicted +33% before, measured +3%. Now predicted +2.4% |
+
+Candidate generation gained the prefetch options, one-row tiles from the
+register budget, K blocks below the stream depth for in-place K-split
+kernels, and a 256-column chunk for the packed family.
+
+### The five cases
+
+Schedules picked from two shortlist passes (`scratch/results/short_it5.txt`,
+`short_it5b.txt`), verdicts from the confirmation run
+(`scratch/results/pick_it5.txt`, bf16 from `pick_it5_bf16.txt`). "err" is
+predicted over measured minus one, rescaled to the clock measured before the
+point.
+
+| case | schedule | scratch | dispatch | ratio, verdict | predicted | err |
+|---|---|---|---|---|---|---|
+| prefill | N split, 6x(4Z) ku=4, kc=128 nc=256, shared packed A, packed B, prefetch ahead of the pack | 292.8 | 270.8 | 1.081 +/- 0.008 WIN | 317.7 | +8.3% |
+| decode | K split, 1x(10Z) ku=2, kc=16, in place, stream prefetch | 20.1 | 19.9 | 1.010 +/- 0.012 tie | 20.1 | +3.7% |
+| sq2048 | N split, 6x(4Z) ku=4, kc=1024 nc=128, A in place, packed B, prefetch ahead of the pack | 352.2 | 345.1 | 1.021 +/- 0.005 WIN | 365.1 | +3.8% |
+| sq512-f32 | N split, 6x(4Z) ku=2, kc=512 nc=128, A in place, packed B, prefetch ahead of the pack | 667.6 | 679.1 | 0.984 +/- 0.025 tie | 726.7 | +8.7% |
+| sq2048-bf16 | AMX 32x32 grid, kc=2048 nc=192, A in place with row prefetch, packed B groups | 4977.5 | 4974.6 | 1.001 +/- 0.018 tie | 4737.0 | -6.5% |
+
+Prediction error on these five: median 6.5%, all inside 9% (iteration 4:
+-4% to +30%).
+
+The same cases through `scratch/bench.mojo` (`scratch/results/bench_it5.txt`,
+FMA peak 429 GFLOPS f64 and 889 f32, AMX tile peak 11697):
+
+| case | scratch GFLOPS | dispatch GFLOPS | ratio, verdict | %SOL scratch | %SOL dispatch |
+|---|---|---|---|---|---|
+| prefill | 284 | 261 | 1.089 +/- 0.011 WIN | 66.3 (compute) | 60.9 |
+| decode | 18 | 18 | 1.008 +/- 0.025 tie | 125.2 (bw) | 124.2 |
+| sq2048 | 339 | 334 | 1.014 +/- 0.021 tie | 79.1 (compute) | 77.9 |
+| sq512-f32 | 625 | 640 | 0.979 +/- 0.036 tie | 70.3 (compute) | 72.0 |
+| sq2048-bf16 | 4514 | 4593 | 0.981 +/- 0.032 tie | 38.6 (compute, AMX peak) | 39.3 |
+
+Every launch of this round, so the verdicts can be judged for stability:
+
+| case, schedule | launch | ratio, verdict |
+|---|---|---|
+| prefill, ku=4 kc=128 nc=256 | confirmation, first model state (`pick_it5_pre.txt`) | 1.068 +/- 0.010 WIN |
+| | bench, first model state (`bench_it5_pre.txt`) | 1.088 +/- 0.012 WIN |
+| | confirmation, final | 1.081 +/- 0.008 WIN |
+| | bench, final | 1.089 +/- 0.011 WIN |
+| prefill, ku=2 (picked from one shortlist pass) | confirmation (`pick_it5_run1.txt`) | 1.038 +/- 0.006 WIN |
+| | bench (`bench_it5_run1.txt`) | 1.043 +/- 0.029 tie (all ten epochs above 1.02, one at 1.12) |
+| | bench (`bench_it5_run2_firstpicks.txt`) | 1.044 +/- 0.007 WIN |
+| sq2048, kc=2048 nc=64 in place | confirmation, first model state | 1.024 +/- 0.004 WIN |
+| | bench, first model state | 1.026 +/- 0.007 WIN |
+| sq2048, kc=1024 nc=128 in place, prefetch | confirmation (`pick_it5_run1.txt`) | 1.014 +/- 0.010 tie |
+| | bench (`bench_it5_run1.txt`) | 1.016 +/- 0.004 WIN |
+| | bench (`bench_it5_run2_firstpicks.txt`) | 1.012 +/- 0.009 tie |
+| | confirmation, final | 1.021 +/- 0.005 WIN |
+| | bench, final | 1.014 +/- 0.021 tie |
+
+One more pair of launches fell into a window where a neighbour slowed the
+whole VM by a quarter (dispatch on sq2048 at 276 GFLOPS instead of 345).
+Those are kept as `pick_it5_noisy.txt` and `bench_it5_noisy.txt` and are
+not used for verdicts. Their bands are 0.06 to 0.19 wide.
+
+sq2048 is ahead in every clean launch and the gap (1 to 3%) is the same
+size as two standard deviations of an epoch, so its verdict moves between
+WIN and tie from launch to launch.
+
+### Why three cases stay ties
+
+**decode.** B is 180 MB and is read once. Both kernels run at 125 to 137%
+of the cold-DRAM roofline, which means B is being served from L3 at the
+VM's all-core L3 read rate. The scratch kernel with the model's stream
+depth (kc=24) is slower (0.85 to 0.99). Shallower blocks with a wide
+one-row tile and stream prefetch bring it level. Of sixteen shortlist
+measurements over two passes the best is 1.025 +/- 0.012, a lower bound of
+1.00.
+
+**sq512-f32.** Phase timing with 4 workers: the whole call is 375 us, the
+pack 12 us, the tile sweep 355 us. The FMA peak would do the sweep in 298
+us and the register tile alone, with all operands in L1, reaches 0.91 of
+the peak, which is 327 us. That leaves 28 us of memory effects and 20 us of
+pack and launch for both kernels. The tile loop compiles to the expected
+24 FMAs, 6 broadcasts and 4 loads per K step with no spills. Other tiles
+(12x2, 8x2, 8x3, 6x2 in f32), other K depths, a packed A (0.50 to 0.71)
+and a sweep order that keeps the B panel in L1 (below) all measured equal
+or slower.
+
+**sq2048-bf16.** Phase timing of the scratch AMX kernel, 4 workers, by
+switching phases off (65536 K steps per worker):
+
+| phase | time |
+|---|---|
+| whole call | 3.63 ms |
+| `tdpbf16ps` alone, 4 per K step at 4.96 ns each | 1.30 ms |
+| tile loads, A in place a page apart, B packed, all from L2 | 1.18 ms |
+| A arriving from L3 instead of L2 | 0.37 ms (0.27 ms with the row prefetch) |
+| packing B | 0.28 ms |
+| storing the accumulator tiles after the K loop | 0.30 ms |
+| rounding to bf16 and writing C | 0.40 ms |
+
+Each row is the change in the whole call when that phase is switched off,
+so the rows do not add up exactly. `tdpbf16ps` costs 4.96 ns whether one
+accumulator or six take turns, so it is bound by throughput and no tile
+arrangement runs it faster. Tile loads
+do not overlap with it. Things tried against the other rows, all slower or
+equal:
+
+- A packed once into tile images shared by the workers: 0.69 of dispatch.
+  The packed copy is written by one core and read by the other three on
+  every call.
+- A packed per worker, one row block at a time: 4.5 to 4.9 ms against 3.5.
+  A page-strided tile load costs about one cycle per line more than a
+  contiguous one and each packed line is used six times, so the copy (10
+  cycles per line measured) cannot pay for itself.
+- Prefetching the next K step's A rows to L1: 36.2 ns per step becomes 40
+  to 42. With K=2048 the rows of a tile are exactly a page apart and share
+  one L1 set.
+- Write-prefetching the C rows of a tile at the start of its K loop: no
+  measurable change.
+- Writing C with 64-byte direct stores (`movdir64b`): 0.96 to 0.99.
+
+**Sweep order (SIMD).** The model's L1 reuse terms describe a sweep that
+holds one B panel in L1 and walks it down all A panels. The scratch kernel
+does the opposite: one A panel visits every B panel of the slab. Switching
+the kernel to the B-panel-major order was measured and is worse (sq2048
+1.026 to 1.000, prefill 1.088 to 1.049, sq512-f32 unchanged), so the kernel
+keeps its order.
+
+### Guards against overfitting
+
+**Fixed point set**, same measurements as before (`fixed_run3.txt`), model
+before and after this iteration (`score_fixed_it5_*.txt`):
+
+| model | rows | median abs err | mean abs err | ranking regret |
+|---|---|---|---|---|
+| iteration 4 | train (29) | 16.8% | 21.0% | 3.4% |
+| iteration 5 | train (29) | 13.0% | 18.0% | 3.4% |
+| iteration 4 | held-out (15) | 10.5% | 15.7% | 0.0% |
+| iteration 5 | held-out (15) | 10.3% | 14.0% | 0.0% |
+
+With the second calibration of that run (`vm_cal4_2_tile`) iteration 5
+scores 12.3% / 19.0% on train and 9.7% / 15.0% on held-out.
+
+**Other machines** (`python -m solver compare-doc`, presets never iterated
+on), median / mean error:
+
+| machine | iteration 4 | iteration 5 |
+|---|---|---|
+| granite_rapids_4c f64 (Machine B), 16 shapes | 5.9% / 6.7% | 8.0% / 7.4% |
+| granite_rapids_4c bf16 AMX, 12 shapes | 18.6% / 33.7% | 19.9% / 33.9% |
+| haswell_2c f64 and f32, 14 shapes | 5.8% / 8.5% | 6.5% / 8.3% |
+
+This got slightly worse, and the reason is visible in the rows: the
+comparison is the solver's best schedule against the measured repo kernel.
+The solver's best schedule for prefill on Machine B is now the
+prefetch-ahead kernel (predicted 261 against a measured dispatch of 237,
++10%, before 250, +5%), and for decode a wide one-row tile (+6%, before
++1%). On this VM the first of those is a kernel that beats dispatch by 8%
+and the second is a tie. The first version of term 18 moved the AMX block
+to 28.5% / 36.7%. That was the model promising a prefetch gain the
+measurement here did not show, and the term was corrected (table above).
+
+23 of the 24 crossovers hold (number 6 as before) and
+`tests/test_solver.py` passes (18 tests).
+
+**Held-out shapes.** Two readings (`heldbest_it5.txt`, and
+`heldpick_it5.txt` with its bf16 rows from `heldpick_it5_bf16.txt`):
+
+| shape | iteration 4, model's first choice | iteration 5, model's first choice | iteration 5, shortlist and measured pick |
+|---|---|---|---|
+| up-m512 f64 | 0.918 LOSE | 0.913 +/- 0.006 LOSE | 0.994 +/- 0.037 tie |
+| dn-m512 f64 | 0.991 tie | 0.867 +/- 0.015 LOSE | 1.050 +/- 0.080 tie |
+| sq1024 f64 | 1.045 WIN | 1.039 +/- 0.006 WIN | 1.030 +/- 0.050 tie |
+| m512g-f32 | 1.008 tie | 0.915 +/- 0.021 LOSE | 0.991 +/- 0.046 tie |
+| up-m256-f32 | 0.985 tie | 0.966 +/- 0.013 LOSE | 1.048 +/- 0.018 WIN |
+| thin-f32 | 0.542 LOSE | 0.539 +/- 0.083 LOSE | 0.578 +/- 0.027 LOSE |
+| deepk f64 | 0.979 tie | 1.003 +/- 0.038 tie | 0.990 +/- 0.024 tie |
+| fewrow f64 | 1.075 tie | 1.154 +/- 0.024 WIN | 1.399 +/- 0.046 WIN |
+| decode-f32 | 0.963 LOSE | 0.989 +/- 0.026 tie | 1.045 +/- 0.028 tie |
+| prefill-bf16 | 0.869 LOSE | 0.797 +/- 0.063 LOSE | 0.928 +/- 0.011 LOSE |
+| sq1024-bf16 | 0.986 tie | 0.966 +/- 0.064 tie | 0.964 +/- 0.016 LOSE |
+| verdicts | 1 WIN, 6 tie, 4 LOSE | 2 WIN, 3 tie, 6 LOSE | 2 WIN, 6 tie, 3 LOSE |
+
+(The first rows of the measured-pick run overlap the noisy window, hence
+their wide bands.)
+
+The model's first choice got worse on three mid-M shapes (dn-m512,
+m512g-f32, up-m256-f32). On those it now prefers a shared packed A with a
+short K block and prefetch, and predicts it 17 to 26% too high. The
+procedure used for the headline cases (shortlist, then measure) does not
+depend on the first choice and gives no regression: two WINs, and the three
+losses are thin-f32 (the ragged-edge kernel gap from before) and the two
+bf16 shapes. So the honest statement is: prediction error on unseen points
+did not get worse, the ranking among near-equal candidates did on some
+shapes, and the measured pick is what makes the result robust.
+
+**Disclosure.** The held-out shapes were looked at in this iteration. The
+first held-out run of the round (`heldbest_it5_pre.txt`, model with terms
+11 to 14 only) lost badly on three shapes: up-m512 0.561, dn-m512 0.631,
+sq1024 0.708. Terms 15 to 17 were added after that run, and term 17 was
+diagnosed on up-m512 itself. Their constants are the calibrated L2 latency
+and rate and the calibrated row-hop cost, and nothing was fitted, but the
+held-out set acted as a go/no-go twice and is no longer untouched. The
+fixed-set held-out rows (table above) were only read as summary lines.
+
 ## What is still wrong
 
 Stated as the errors that remain, with what is known about each.
@@ -365,6 +641,20 @@ Stated as the errors that remain, with what is known about each.
   remaining error is almost all positive, which is what a missing tile
   efficiency would look like, but that has not been measured on them.
 - **Crossover 6**, above.
+- **After iteration 5: short K blocks over a shared packed A, +17 to +27%**
+  on shapes with M around 512 (up-m512, dn-m512, m512g-f32) and +19% on
+  prefill. The tile sweep alone runs at 0.83 of the FMA peak on prefill and
+  lower on M=512, and no term explains the difference. This is what
+  mis-ranks the model's first choice on the held-out shapes.
+- **After iteration 5: a packed A that other cores read.** A packed copy
+  written by one core is slow for the others to fetch (sq512-f32 with a
+  shared packed A: 420 to 465 GFLOPS against 648 in place, predicted 760 to
+  790). The calibration has no core-to-core transfer rate, so the model
+  cannot see it. A two-thread handoff probe would measure it.
+- **After iteration 5: AMX costs outside the K loop.** Storing the tiles
+  and writing C cost 0.7 ms of a 3.6 ms sq2048-bf16 call, and the model has
+  one rate for both. The bf16 predictions are close on sq2048 (-1 to -7%)
+  and high on smaller shapes (sq1024-bf16 +24 to +37%).
 
 ## Reproduce
 
@@ -393,6 +683,19 @@ python scratch/harness.py score --machine scratch/machine/my_vm.json \
 mojo -I . scratch/bench.mojo                                           # same cases with %SOL
 
 # solver schedules on the held-out shapes (use --set heldbest above)
+
+# iteration 5: shortlist, measured pick, confirmation
+python scratch/harness.py gen --machine scratch/machine/my_vm.json --set short \
+    --out scratch/gen/short.mojo --meta scratch/gen/short.json
+mojo -I . scratch/gen/short.mojo --epochs 6 --runs 8 | grep -E "^(POINT|ABPOINT|LAUNCH)" > short.txt
+python scratch/harness.py cases --machine scratch/machine/my_vm.json \
+    --pick-meta scratch/gen/short.json --pick-results short.txt        # writes scratch/cases.mojo
+python scratch/harness.py gen --machine scratch/machine/my_vm.json \
+    --set pick:scratch/gen/short.json:short.txt \
+    --out scratch/gen/pick.mojo --meta scratch/gen/pick.json
+mojo -I . scratch/gen/pick.mojo --epochs 10 --runs 12 | grep -E "^(POINT|ABPOINT|LAUNCH)" > pick.txt
+# several shortlist passes: join files with "," for cases and with "+" in --set pick
+# held-out shapes the same way: --set heldshort, then --set pick:...
 
 # score with another checkout's solver (how the baseline rows were made)
 SOLVER_ROOT=/path/to/other/checkout python scratch/harness.py score ...

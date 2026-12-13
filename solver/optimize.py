@@ -86,6 +86,14 @@ def _simd_tiles(
 
     if m == 1:
         tiles.append(("n", 1, 1, 0, 8))
+        # One-row tiles from the register budget: each unroll depth with the
+        # widest tile whose accumulators (ku * nv), B vectors (nv) and A
+        # broadcast still fit, less one register when an operand is widened.
+        spare = 2 if prob.storage_dtype != cdt else 1
+        for ku in (1, 2, 4, 8):
+            nv = (hw.vec_regs - spare) // (ku + 1)
+            if nv >= 1:
+                tiles.append(("n", 1, nv, 0, ku))
     if 2 <= m <= 5 and hw.vec_regs >= 16:
         max_nv = 4 if hw.vec_regs >= 32 else 2
         tiles.append(("n", m, max_nv, 0, 2 if hw.vec_regs >= 32 else 4))
@@ -275,6 +283,7 @@ def generate_candidates(
                             ):
                                 # Row-major group reuse modeled via grid2d_rowblock when grp > nr and pm == 1.
                                 if pb == "per_worker_group" and grp_nc > nr and pm == 1:
+                                  for pf_a in ((False, True) if pa == "none" else (False,)):
                                     s_grp = Schedule(
                                         engine="amx",
                                         compute_dtype=cdt,
@@ -295,6 +304,7 @@ def generate_candidates(
                                         pack_b="per_worker_group",
                                         sw_prefetch_b=False,
                                         stage_c_f32=kc < k,
+                                        sw_prefetch_a=pf_a,
                                     )
                                     if s_grp not in seen:
                                         seen.add(s_grp)
@@ -376,13 +386,18 @@ def generate_candidates(
                 # 1) N-parallel / Serial Goto packed BLIS family (nc_kc_mc).
                 if not grid_2d and pm == 1 and pk == 1:
                     kcs = _kc_candidates(hw, k, nr_cols * cdt.bytes)
-                    tn_opts = sorted({nr_cols, min(n, 2 * nr_cols), min(n, 4 * nr_cols)})
+                    tn_opts = sorted(
+                        {nr_cols, min(n, 2 * nr_cols), min(n, 4 * nr_cols), min(n, 8 * nr_cols)}
+                    )
                     pa_opts = ("none", "per_worker", "shared")
+                    # Prefetching the next slab's source only applies when B
+                    # is stored at the compute precision (no widening pack).
+                    pf_opts = (False,) if widen_needed else (False, True)
                     for kc in kcs:
                         for tn in tn_opts:
                             if tn < nr_cols:
                                 continue
-                            for pa in pa_opts:
+                            for pa, pf_b in ((pa, pf_b) for pa in pa_opts for pf_b in pf_opts):
                                 s = Schedule(
                                     engine="simd",
                                     compute_dtype=cdt,
@@ -401,7 +416,7 @@ def generate_candidates(
                                     grid_2d=False,
                                     pack_a=pa,  # type: ignore[arg-type]
                                     pack_b="per_worker_panel",
-                                    sw_prefetch_b=False,
+                                    sw_prefetch_b=pf_b,
                                     stage_c_f32=(widen_needed and kc < k),
                                 )
                                 if s not in seen:
@@ -531,12 +546,28 @@ def generate_candidates(
                     stream_kc = _stream_kc(hw, k_slice, n * prob.storage_dtype.bytes, ku)
                     if stream_kc is not None and stream_kc not in inplace_kcs:
                         inplace_kcs.append(stream_kc)
+                    if stream_kc is not None:
+                        # Shallower blocks leave prefetcher streams for the
+                        # other operands. The cost model ranks the depths.
+                        depth = 4
+                        while depth < stream_kc:
+                            if depth % max(1, ku) == 0 and depth not in inplace_kcs:
+                                inplace_kcs.append(depth)
+                            depth *= 2
                     for nc_val in nc_opts:
-                        for pb, pa, lo, kc_val in (
-                            *[("none", "none", "kc_mc_nc", kc_ip) for kc_ip in inplace_kcs],
-                            ("per_worker_panel", "per_worker", "nc_kc_mc", min(k_slice, 512)),
+                        for pb, pa, lo, kc_val, pf_b in (
+                            *[("none", "none", "kc_mc_nc", kc_ip, False) for kc_ip in inplace_kcs],
+                            # The same walk with each B row requested ahead of
+                            # the loads, for the full-width chunk whose rows
+                            # are long streams.
+                            *[
+                                ("none", "none", "kc_mc_nc", kc_ip, True)
+                                for kc_ip in inplace_kcs
+                                if nc_val == n and not widen_needed
+                            ],
+                            ("per_worker_panel", "per_worker", "nc_kc_mc", min(k_slice, 512), False),
                             *(
-                                [("none", "widen_per_worker", "kc_mc_nc", kc_ip) for kc_ip in inplace_kcs]
+                                [("none", "widen_per_worker", "kc_mc_nc", kc_ip, False) for kc_ip in inplace_kcs]
                                 if widen_needed
                                 else []
                             ),
@@ -559,7 +590,7 @@ def generate_candidates(
                                 grid_2d=False,
                                 pack_a=pa,  # type: ignore[arg-type]
                                 pack_b=pb,  # type: ignore[arg-type]
-                                sw_prefetch_b=False,
+                                sw_prefetch_b=pf_b,
                                 stage_c_f32=widen_needed,
                             )
                             if s not in seen:
