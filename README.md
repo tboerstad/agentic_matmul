@@ -149,7 +149,7 @@ Every kernel is built on two shared, zero-cost abstractions:
 
 - **`RegisterTile`** (`matmul/microkernel.mojo`) — an MR×(NR_VECS·NELTS) block of C held in
   SIMD registers and swept over K with `rank1_update`. The compiler flattens its
-  `InlineArray` accumulator into registers, so the FMA/load/store it emits is
+  `Array` accumulator into registers, so the FMA/load/store it emits is
   byte-for-byte identical to a hand-numbered register nest.
 - **`Tile`** (`matmul/tile.mojo`) — a rows×cols window into a row-major buffer (rows
   `stride` apart), generic over origin so one type names both read-only operands

@@ -15,15 +15,15 @@ from std.time import perf_counter_ns, sleep
 
 def busy(ns: Int):
     var t0 = perf_counter_ns()
-    while perf_counter_ns() - t0 < UInt(ns):
+    while perf_counter_ns() - t0 < ns:
         pass
 
 
 def check_once(n: Int, work_ns: Int, spaced: Bool) raises:
     var hits = List[Int64](length=n, fill=0)
-    var p = hits.unsafe_ptr().bitcast[Atomic[DType.int64]]()
+    var p = hits.unsafe_ptr().unsafe_bitcast[Atomic[Int64]]()
 
-    def w(i: Int) {read p, read work_ns}:
+    def w(i: Int) {imm p, imm work_ns}:
         _ = p[i].fetch_add(1)
         if work_ns > 0:
             busy(work_ns)
@@ -40,16 +40,16 @@ def check_two_types(n: Int, work_ns: Int) raises:
     """Two closure types back to back: the helpers of the first must hand
     their threads to the second."""
     var hits = List[Int64](length=n, fill=0)
-    var p = hits.unsafe_ptr().bitcast[Atomic[DType.int64]]()
+    var p = hits.unsafe_ptr().unsafe_bitcast[Atomic[Int64]]()
     var sum = List[Int64](length=n, fill=0)
-    var q = sum.unsafe_ptr().bitcast[Atomic[DType.int64]]()
+    var q = sum.unsafe_ptr().unsafe_bitcast[Atomic[Int64]]()
 
-    def w1(i: Int) {read p, read work_ns}:
+    def w1(i: Int) {imm p, imm work_ns}:
         _ = p[i].fetch_add(1)
         if work_ns > 0:
             busy(work_ns)
 
-    def w2(i: Int) {read q, read p}:
+    def w2(i: Int) {imm q, imm p}:
         _ = q[i].fetch_add(p[i].load() * 10)
 
     fork_join(w1, n)

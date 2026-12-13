@@ -101,7 +101,7 @@ from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
 from std.math import ceildiv
-from std.memory import memcpy, memset_zero, stack_allocation
+from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation
 from std.sys import CompilationTarget, num_physical_cores, size_of
 from std.sys.intrinsics import (
     llvm_intrinsic,
@@ -296,7 +296,7 @@ def _tile_zero[t: Int]():
 @always_inline
 def _tile_load[
     t: Int, dtype: DType, org: Origin
-](p: UnsafePointer[Scalar[dtype], org], stride_bytes: Int):
+](p: Pointer[Scalar[dtype], org], stride_bytes: Int):
     """tileloadd tmm{t} <- 16 rows of 64 bytes at `p`, rows `stride_bytes`
     apart."""
     llvm_intrinsic["llvm.x86.tileloadd64", NoneType](
@@ -339,7 +339,7 @@ def _tile_dp[dtype: DType, dst: Int, src_a: Int, src_b: Int]():
 @always_inline
 def _tile_store[
     t: Int, org: MutOrigin
-](p: UnsafePointer[Float32, org], stride_bytes: Int):
+](p: Pointer[Float32, org], stride_bytes: Int):
     llvm_intrinsic["llvm.x86.tilestored64", NoneType](
         Int8(t), p, Int64(stride_bytes)
     )
@@ -545,11 +545,11 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
 
 @always_inline
 def _pack_vnni_pair[
-    dtype: DType, tdt: DType, b_org: ImmutOrigin, bp_org: MutOrigin, ROWS: Int
+    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin, ROWS: Int
 ](
-    r0: UnsafePointer[Scalar[dtype], b_org],
-    r1: UnsafePointer[Scalar[dtype], b_org],
-    row: UnsafePointer[Scalar[tdt], bp_org],
+    r0: Pointer[Scalar[dtype], b_org],
+    r1: Pointer[Scalar[dtype], b_org],
+    row: Pointer[Scalar[tdt], bp_org],
     tile_elems: Int,
     cols: Int,
 ):
@@ -567,11 +567,11 @@ def _pack_vnni_pair[
         var v0 = SIMD[dtype, 16](0)
         var v1 = SIMD[dtype, 16](0)
         comptime if ROWS >= 1:
-            v0 = (r0 + 16 * p).load[width=16]()
+            v0 = (r0 + 16 * p).unsafe_load[width=16]()
         comptime if ROWS == 2:
-            v1 = (r1 + 16 * p).load[width=16]()
+            v1 = (r1 + 16 * p).unsafe_load[width=16]()
         var dst = row + (p // 2) * tile_elems + (p % 2) * half
-        dst.store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
+        dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
     if tail > 0:
         # The partial panel through masked loads: the scalar copy it used to
         # take ran once per row pair, and with N = 31 at K = 3000 packing B
@@ -588,15 +588,15 @@ def _pack_vnni_pair[
             v0 = masked_load[16](r0 + 16 * p, mask, SIMD[dtype, 16](0))
         comptime if ROWS == 2:
             v1 = masked_load[16](r1 + 16 * p, mask, SIMD[dtype, 16](0))
-        dst.store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
+        dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
 
 
 @always_inline
 def _pack_vnni_group[
-    dtype: DType, tdt: DType, b_org: ImmutOrigin, bp_org: MutOrigin
+    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin
 ](
     b: Tile[dtype, b_org],
-    bp: UnsafePointer[Scalar[tdt], bp_org],
+    bp: Pointer[Scalar[tdt], bp_org],
     j_base: Int,
     n: Int,
     k0: Int,
@@ -658,7 +658,7 @@ def _amx_store_c_tile[
     dtype: DType, c_org: MutOrigin, s_org: MutOrigin
 ](
     c: Tile[dtype, c_org],
-    scratch: UnsafePointer[Float32, s_org],
+    scratch: Pointer[Float32, s_org],
     i0: Int,
     j0: Int,
     rows: Int,
@@ -674,9 +674,9 @@ def _amx_store_c_tile[
     var step = c.stride
     if cols == 16:
         for r in range(rows):
-            var v = (scratch + r * 16).load[width=16]()
-            row.store(offset=0, val=v.cast[dtype]())
-            row += step
+            var v = (scratch + r * 16).unsafe_load[width=16]()
+            row.unsafe_store(offset=0, val=v.cast[dtype]())
+            row = row.unsafe_offset(step)
     elif cols >= 4:
         # A partial panel of 4 to 15 columns: round the whole 16-lane row at
         # once and write the live columns as two overlapping short stores,
@@ -688,17 +688,17 @@ def _amx_store_c_tile[
         comptime for W in [8, 4]:
             if cols >= W and cols < 2 * W:
                 for r in range(rows):
-                    var v = (scratch + r * 16).load[width=16]().cast[dtype]()
-                    tmp.store(offset=0, val=v)
-                    var t = (tmp + cols - W).load[width=W]()
-                    row.store(offset=0, val=v.slice[W, offset=0]())
-                    (row + cols - W).store(offset=0, val=t)
-                    row += step
+                    var v = (scratch + r * 16).unsafe_load[width=16]().cast[dtype]()
+                    tmp.unsafe_store(offset=0, val=v)
+                    var t = (tmp + (cols - W)).unsafe_load[width=W]()
+                    row.unsafe_store(offset=0, val=v.slice[W, offset=0]())
+                    (row + (cols - W)).unsafe_store(offset=0, val=t)
+                    row = row.unsafe_offset(step)
     else:
         for r in range(rows):
             for j in range(cols):
                 row[j] = scratch[r * 16 + j].cast[dtype]()
-            row += step
+            row = row.unsafe_offset(step)
 
 
 @always_inline
@@ -706,7 +706,7 @@ def _amx_store_c_pair[
     dtype: DType, c_org: MutOrigin, s_org: MutOrigin
 ](
     c: Tile[dtype, c_org],
-    scratch: UnsafePointer[Float32, s_org],
+    scratch: Pointer[Float32, s_org],
     i0: Int,
     j0: Int,
     rows: Int,
@@ -725,23 +725,23 @@ def _amx_store_c_pair[
     var step = c.stride
     comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
         for r in range(rows):
-            var lo = (scratch + r * 16).load[width=16]()
-            var hi = (scratch + 256 + r * 16).load[width=16]()
+            var lo = (scratch + r * 16).unsafe_load[width=16]()
+            var hi = (scratch + 256 + r * 16).unsafe_load[width=16]()
             # The first operand lands in the upper 16 lanes.
-            row.store(
+            row.unsafe_store(
                 offset=0,
                 val=llvm_intrinsic[
                     "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
                     SIMD[DType.bfloat16, 32],
                 ](hi, lo).cast[dtype](),
             )
-            row += step
+            row = row.unsafe_offset(step)
     else:
         for r in range(rows):
-            var lo = (scratch + r * 16).load[width=16]()
-            var hi = (scratch + 256 + r * 16).load[width=16]()
-            row.store(offset=0, val=lo.join(hi).cast[dtype]())
-            row += step
+            var lo = (scratch + r * 16).unsafe_load[width=16]()
+            var hi = (scratch + 256 + r * 16).unsafe_load[width=16]()
+            row.unsafe_store(offset=0, val=lo.join(hi).cast[dtype]())
+            row = row.unsafe_offset(step)
 
 
 @always_inline
@@ -757,7 +757,7 @@ def _amx_pf_c[
             c.addr(i0 + r, j0)
         )
         prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
-            c.addr(i0 + r, j0 + cols - 1).bitcast[UInt8]() + (ESZ - 1)
+            c.addr(i0 + r, j0 + cols - 1).unsafe_bitcast[UInt8]() + (ESZ - 1)
         )
 
 
@@ -782,10 +782,10 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin
 ](
-    a0: UnsafePointer[Scalar[dtype], a_org],
+    a0: Pointer[Scalar[dtype], a_org],
     a_half: Int,
     a_stride: Int,
-    b0: UnsafePointer[Scalar[dtype], b_org],
+    b0: Pointer[Scalar[dtype], b_org],
     b_half: Int,
     two_tall: Bool,
     two_wide: Bool,
@@ -794,12 +794,19 @@ def _amx_k_step[
     (rows `a_stride` bytes apart, the lower tile `a_half` elements on) and
     the two packed B panels (`b_half` elements apart), and accumulate the
     2x2 grid of products into tmm0-3. A block with at most 16 live rows or
-    columns skips its dead half."""
+    columns skips its dead half.
+
+    Both A tiles load before the first B panel. In the A-B-product order
+    the Mojo nightlies from mid-October 2026 on (tighter address code in
+    the K loop) lost 5-9% on a core whenever the A rows straddle cache
+    lines (K % 32 != 0: 845x459x1159, 2163x524x1433 bf16, 1-core GNR); with
+    the A loads first that is level or better again, aligned K unchanged."""
     _tile_load[4](a0, a_stride)
+    if two_tall:
+        _tile_load[5](a0 + a_half, a_stride)
     _tile_load[6](b0, 64)
     _tile_dp[dtype, 0, 4, 6]()
     if two_tall:
-        _tile_load[5](a0 + a_half, a_stride)
         _tile_dp[dtype, 2, 5, 6]()
     if two_wide:
         _tile_load[7](b0 + b_half, 64)
@@ -809,10 +816,10 @@ def _amx_k_step[
 
 
 def _amx_pad_a_tail[
-    dtype: DType, a_org: ImmutOrigin, d_org: MutOrigin
+    dtype: DType, a_org: ImmOrigin, d_org: MutOrigin
 ](
     a: Tile[dtype, a_org],
-    dst: UnsafePointer[Scalar[dtype], d_org],
+    dst: Pointer[Scalar[dtype], d_org],
     kp: Int,
 ):
     """Copy the partial trailing A block (the last m % 32 rows) into a
@@ -827,20 +834,20 @@ def _amx_pad_a_tail[
     # than the job on deep-K thin-N shapes (bf16 300x31x4096 copied and
     # zeroed 256 KB one element at a time: 524 GFLOPS, 320x31x4096 1203).
     for r in range(live):
-        memcpy(dest=dst + r * kp, src=a.addr(i0 + r, 0), count=k)
+        unsafe_memcpy(dest=dst + r * kp, src=a.addr(i0 + r, 0), count=k)
         if kp > k:
-            memset_zero(dst + r * kp + k, kp - k)
+            unsafe_memset_zero(dst + r * kp + k, kp - k)
     # A block of at most 16 live rows never loads its lower tile.
     var rows = 16 if live <= 16 else 32
-    memset_zero(dst + live * kp, (rows - live) * kp)
+    unsafe_memset_zero(dst + live * kp, (rows - live) * kp)
 
 
 @always_inline
 def _amx_pad_k_tail[
-    dtype: DType, a_org: ImmutOrigin, d_org: MutOrigin
+    dtype: DType, a_org: ImmOrigin, d_org: MutOrigin
 ](
     a: Tile[dtype, a_org],
-    dst: UnsafePointer[Scalar[dtype], d_org],
+    dst: Pointer[Scalar[dtype], d_org],
     i0: Int,
 ):
     """Copy the partial trailing K step (the last k % 32 columns) of the 32
@@ -864,8 +871,8 @@ def _amx_pad_k_tail[
         # Elements of A from `src` to the end of its last row.
         var left = (a.rows - 1 - (i0 + r)) * a.stride + k_rem
         if left >= 32:
-            var v = src.load[width=32]()
-            (dst + r * 32).store(
+            var v = src.unsafe_load[width=32]()
+            (dst + r * 32).unsafe_store(
                 offset=0, val=live.select(v, SIMD[dtype, 32](0))
             )
         else:
@@ -877,10 +884,10 @@ def _amx_pad_k_tail[
 
 @always_inline
 def _amx_convert_block[
-    dtype: DType, tdt: DType, a_org: ImmutOrigin, d_org: MutOrigin
+    dtype: DType, tdt: DType, a_org: ImmOrigin, d_org: MutOrigin
 ](
     a: Tile[dtype, a_org],
-    dst: UnsafePointer[Scalar[tdt], d_org],
+    dst: Pointer[Scalar[tdt], d_org],
     i0: Int,
     k0: Int,
     kc: Int,
@@ -898,24 +905,24 @@ def _amx_convert_block[
     for r in range(32):
         var d = dst + r * kc
         if i0 + r >= m:
-            memset_zero(d, kc)
+            unsafe_memset_zero(d, kc)
             continue
         var src = a.addr(i0 + r, k0)
         var left = k - k0  # live columns from k0 on
         var full = min(kc, left - left % 32) if left > 0 else 0
         for j in range(0, full, 32):
-            var lo = (src + j).load[width=16]()
-            var hi = (src + j + 16).load[width=16]()
-            (d + j).store(offset=0, val=lo.join(hi).cast[tdt]())
+            var lo = (src + j).unsafe_load[width=16]()
+            var hi = (src + j + 16).unsafe_load[width=16]()
+            (d + j).unsafe_store(offset=0, val=lo.join(hi).cast[tdt]())
         if full < kc:
             var rem = left - full  # 0 .. 31 live columns in this step
             var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(rem)))
             var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(rem - 16)))
             var lo = masked_load[16](src + full, m_lo, SIMD[dtype, 16](0))
             var hi = masked_load[16](src + full + 16, m_hi, SIMD[dtype, 16](0))
-            (d + full).store(offset=0, val=lo.join(hi).cast[tdt]())
+            (d + full).unsafe_store(offset=0, val=lo.join(hi).cast[tdt]())
             if full + 32 < kc:
-                memset_zero(d + full + 32, kc - full - 32)
+                unsafe_memset_zero(d + full + 32, kc - full - 32)
 
 
 comptime _AMX_PACK_A_MIN_TILES = 8
@@ -1093,31 +1100,31 @@ def amx_bf16_gemm_geo[
         + 2 * num_workers * ac_per_worker
     )
     var scratch = Scratch(body_bytes + ctr_bytes)
-    var bp_buf = scratch.ptr.bitcast[Scalar[TDT]]()
+    var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
-    var sc_buf = (mt_buf + mt_elems).bitcast[Float32]()
-    var ac_buf = (sc_buf + num_workers * sc_per_worker).bitcast[Scalar[TDT]]()
+    var sc_buf = (mt_buf + mt_elems).unsafe_bitcast[Float32]()
+    var ac_buf = (sc_buf + num_workers * sc_per_worker).unsafe_bitcast[Scalar[TDT]]()
     # Split by rows, only the worker that owns the last block reads the
     # padded copy, so it pads it itself while the others start; otherwise
     # every worker needs it before its first row block.
     # With claimed chunks any worker may reach the last block first, so the
     # caller pads it.
     var pad_in_worker = split_m and chunk == 0
-    var ctr = (scratch.ptr + ((body_bytes + 63) & ~63)).bitcast[Int64]()
+    var ctr = (scratch.ptr + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
     for w in range(num_workers if chunk > 0 else 0):
         for gi in range(ngroups):
             var tiles_gi = min(group, num_j_tiles - gi * group)
             var lo = ((w * mblocks) // num_workers) * tiles_gi
             var hi = (((w + 1) * mblocks) // num_workers) * tiles_gi
             ctr[(w * ngroups + gi) * 8] = Int64((hi << 32) | lo)
-    var ctr_a = ctr.bitcast[Atomic[DType.int64]]()
+    var ctr_a = ctr.unsafe_bitcast[Atomic[Int64]]()
     comptime if CONVERT_A:
         # a_view is never read for tiles here (the blocks come from ac_buf);
         # the bitcast view only gives the sweep its tile-dtype type.
         _amx_sweep[CONVERT_A=True](
             c_view,
-            Tile(ac_buf.as_immutable(), 0, kc_len, kc_len),
+            Tile(ac_buf.as_imm(), 0, kc_len, kc_len),
             b_view, a_view, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf,
             pad_in_worker, m, n, k,
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
@@ -1126,14 +1133,14 @@ def amx_bf16_gemm_geo[
         )
     else:
         # TDT is dtype here; the bitcasts only restate that for the parser.
-        var bp_d = bp_buf.bitcast[Scalar[dtype]]()
-        var kt_d = kt_buf.bitcast[Scalar[dtype]]()
-        var mt_d = mt_buf.bitcast[Scalar[dtype]]()
+        var bp_d = bp_buf.unsafe_bitcast[Scalar[dtype]]()
+        var kt_d = kt_buf.unsafe_bitcast[Scalar[dtype]]()
+        var mt_d = mt_buf.unsafe_bitcast[Scalar[dtype]]()
         if m_rem > 0 and not pad_in_worker:
             _amx_pad_a_tail(a_view, mt_d, kp)
         _amx_sweep(
             c_view, a_view, b_view, b_view,
-            ac_buf.bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+            ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
             pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
             split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
             tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
@@ -1147,9 +1154,9 @@ def _amx_sweep[
     dtype: DType,
     tdt: DType,
     c_org: MutOrigin,
-    a_org: ImmutOrigin,
-    b_org: ImmutOrigin,
-    s_org: ImmutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
     //,
     CONVERT_A: Bool = False,
 ](
@@ -1157,11 +1164,11 @@ def _amx_sweep[
     a_view: Tile[tdt, a_org],
     b_view: Tile[dtype, b_org],
     a_src: Tile[dtype, s_org],
-    ac_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
-    bp_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
-    kt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
-    mt_buf: UnsafePointer[Scalar[tdt], MutUntrackedOrigin],
-    sc_buf: UnsafePointer[Float32, MutUntrackedOrigin],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
     pad_in_worker: Bool,
     m: Int,
     n: Int,
@@ -1184,7 +1191,7 @@ def _amx_sweep[
     pf_c: Bool,
     pack_sub: Int,
     pack_a: Bool,
-    ctr: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
 ):
@@ -1210,7 +1217,7 @@ def _amx_sweep[
     slow or starts late. Every worker packs the whole group anyway under the
     row split, so any worker can run any unit."""
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, read bp_buf, read kt_buf, read mt_buf, read sc_buf, read pad_in_worker, read m, read n, read k, read kp, read k_rem, read m_rem, read num_j_tiles, read per, read split_m, read num_workers, read group, read mbb, read mblocks, read kc_len, read num_kblocks, read tile_elems, read bp_per_worker, read sc_per_worker, read a_src, read ac_buf, read pf_c, read pack_sub, read pack_a, read ctr, read ngroups, read chunk}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk}:
         # Balanced column ranges: no worker more than one j-tile ahead
         # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
         var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers

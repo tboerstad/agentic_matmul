@@ -18,7 +18,7 @@ pack buffers for the rest of the process.
 
 from std.atomic import Atomic
 from std.ffi import _Global
-from std.memory.unsafe_pointer import alloc
+from std.memory.alloc import unsafe_alloc
 
 
 # The largest request the kept buffer serves, and so the most scratch the
@@ -31,17 +31,17 @@ comptime _MAX_KEPT_BYTES = 64 << 20
 
 
 struct _Workspace(Movable):
-    var busy: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-    var ptr: UnsafePointer[UInt8, MutUntrackedOrigin]
+    var busy: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var ptr: Pointer[UInt8, MutUntrackedOrigin]
     var cap: Int
 
     def __init__(out self):
         # Atomic is not movable, so the flag lives in its own heap cell (an
         # Atomic is layout-identical to its integer, and zero means free).
-        var cell = alloc[Int64](1)
+        var cell = unsafe_alloc[Int64](1)
         cell[0] = 0
-        self.busy = cell.bitcast[Atomic[DType.int64]]()
-        self.ptr = alloc[UInt8](64, alignment=64)
+        self.busy = cell.unsafe_bitcast[Atomic[Int64]]()
+        self.ptr = unsafe_alloc[UInt8](64, alignment=64)
         self.cap = 64
 
 
@@ -57,7 +57,7 @@ struct Scratch:
     `release()` hands it back (or frees it when it was a private allocation:
     the workspace was busy, or the request was above `_MAX_KEPT_BYTES`)."""
 
-    var ptr: UnsafePointer[UInt8, MutUntrackedOrigin]
+    var ptr: Pointer[UInt8, MutUntrackedOrigin]
     var shared: Bool
 
     def __init__(out self, bytes: Int):
@@ -68,17 +68,17 @@ struct Scratch:
                 var expected = Int64(0)
                 if ws[].busy[].compare_exchange(expected, 1):
                     if ws[].cap < bytes:
-                        ws[].ptr.free()
+                        ws[].ptr.unsafe_free()
                         # Round up so near-equal sizes share one buffer.
                         var cap = (bytes + (1 << 20)) & ~((1 << 20) - 1)
-                        ws[].ptr = alloc[UInt8](cap, alignment=64)
+                        ws[].ptr = unsafe_alloc[UInt8](cap, alignment=64)
                         ws[].cap = cap
                     self.ptr = ws[].ptr
                     self.shared = True
                     return
             except:
                 pass
-        self.ptr = alloc[UInt8](bytes, alignment=64)
+        self.ptr = unsafe_alloc[UInt8](bytes, alignment=64)
 
     def release(self):
         if self.shared:
@@ -87,4 +87,4 @@ struct Scratch:
             except:
                 pass
         else:
-            self.ptr.free()
+            self.ptr.unsafe_free()

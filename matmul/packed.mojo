@@ -25,11 +25,11 @@ from std.sys.intrinsics import prefetch, PrefetchOptions
 
 @always_inline
 def _pack_a_panel[
-    dtype: DType, MR: Int, a_org: ImmutOrigin, ap_org: MutOrigin,
+    dtype: DType, MR: Int, a_org: ImmOrigin, ap_org: MutOrigin,
     pdtype: DType,
 ](
     a: Tile[dtype, a_org],
-    dst: UnsafePointer[Scalar[pdtype], ap_org],
+    dst: Pointer[Scalar[pdtype], ap_org],
     i0: Int,
     pc: Int,
     kc: Int,
@@ -43,7 +43,7 @@ def _pack_a_panel[
         var pk = 0
         while pk + 8 <= kc:
             comptime for mr in range(MR):
-                var v = a.row(i0 + mr).load[width=8](offset=pc + pk).cast[pdtype]()
+                var v = a.row(i0 + mr).unsafe_load[width=8](offset=pc + pk).cast[pdtype]()
                 comptime for e in range(8):
                     dst[(pk + e) * MR + mr] = v[e]
             pk += 8
@@ -60,10 +60,10 @@ def _pack_a_panel[
 @always_inline
 def _pack_b_slab[
     dtype: DType, NR: Int, NR_VECS: Int, NELTS: Int,
-    b_org: ImmutOrigin, bp_org: MutOrigin, pdtype: DType,
+    b_org: ImmOrigin, bp_org: MutOrigin, pdtype: DType,
 ](
     b: Tile[dtype, b_org],
-    bp: UnsafePointer[Scalar[pdtype], bp_org],
+    bp: Pointer[Scalar[pdtype], bp_org],
     pc: Int,
     j0: Int,
     kc: Int,
@@ -86,9 +86,9 @@ def _pack_b_slab[
             var src = row + jp * NR
             var dst = bp + jp * kc * NR + pk * NR
             comptime for nv in range(NR_VECS):
-                dst.store[width=NELTS](
+                dst.unsafe_store[width=NELTS](
                     offset=nv * NELTS,
-                    val=src.load[width=NELTS](offset=nv * NELTS).cast[pdtype](),
+                    val=src.unsafe_load[width=NELTS](offset=nv * NELTS).cast[pdtype](),
                 )
         if rem > 0:
             var src = row + full_panels * NR
@@ -103,13 +103,13 @@ def _pack_b_slab[
 def _packed_jtile[
     MR: Int, NR_VECS: Int, NELTS: Int, NR: Int, KU: Int, SHARED_A: Bool,
     PACK_A: Bool, ct: DType, c_org: MutOrigin, dtype: DType,
-    a_org: ImmutOrigin, cdtype: DType,
+    a_org: ImmOrigin, cdtype: DType,
 ](
     c_view: Tile[ct, c_org],
     a_view: Tile[dtype, a_org],
-    ap_buf: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
-    ap_worker: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
-    bp_worker: UnsafePointer[Scalar[cdtype], MutUntrackedOrigin],
+    ap_buf: Pointer[Scalar[cdtype], MutUntrackedOrigin],
+    ap_worker: Pointer[Scalar[cdtype], MutUntrackedOrigin],
+    bp_worker: Pointer[Scalar[cdtype], MutUntrackedOrigin],
     m: Int,
     k: Int,
     pc: Int,
@@ -234,10 +234,10 @@ def packed_gemm[
     var ap_bytes = (ap_elems * size_of[Scalar[CDT]]() + 63) & ~63
     var stage_bytes = m * n * size_of[Scalar[CDT]]() if staged else 0
     var scratch = Scratch(bp_bytes + ap_bytes + stage_bytes)
-    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
-    var ap_buf = (scratch.ptr + bp_bytes).bitcast[Scalar[CDT]]()
+    var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
+    var ap_buf = (scratch.ptr + bp_bytes).unsafe_bitcast[Scalar[CDT]]()
     var stage_view = Tile[CDT, MutUntrackedOrigin](
-        (scratch.ptr + bp_bytes + ap_bytes).bitcast[Scalar[CDT]](), m, n, n
+        (scratch.ptr + bp_bytes + ap_bytes).unsafe_bitcast[Scalar[CDT]](), m, n, n
     )
 
     comptime if PACK_A:
@@ -246,7 +246,7 @@ def packed_gemm[
             # (the m % MR remainder rows are read unpacked by the masked tail).
             # Each worker packs one contiguous run of panels.
             var panels_per = ceildiv(num_full_panels, num_workers)
-            def pack_shared(worker_id: Int) {mut ap_buf, read a_view, read k, read num_full_panels, read panels_per}:
+            def pack_shared(worker_id: Int) {mut ap_buf, imm a_view, imm k, imm num_full_panels, imm panels_per}:
                 var ip0 = worker_id * panels_per
                 for ip in range(ip0, min(ip0 + panels_per, num_full_panels)):
                     _pack_a_panel[dtype, MR](
@@ -254,7 +254,7 @@ def packed_gemm[
                     )
             fork_join(pack_shared, num_workers)
 
-    def worker(worker_id: Int) {read c_view, read a_view, read b_view, mut bp_buf, mut ap_buf, read m, read n, read k, read num_j_tiles, read num_full_panels, read num_workers, read bp_per_worker, read ap_per_worker, read staged, read stage_view}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, mut bp_buf, mut ap_buf, imm m, imm n, imm k, imm num_j_tiles, imm num_full_panels, imm num_workers, imm bp_per_worker, imm ap_per_worker, imm staged, imm stage_view}:
         var per = ceildiv(num_j_tiles, num_workers)
         var jt0 = worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
@@ -308,9 +308,9 @@ def packed_gemm[
                     var dst = c_view.addr(i, j_lo)
                     var j = 0
                     while j + NELTS <= j_hi - j_lo:
-                        dst.store(
+                        dst.unsafe_store(
                             offset=j,
-                            val=src.load[width=NELTS](offset=j).cast[dtype](),
+                            val=src.unsafe_load[width=NELTS](offset=j).cast[dtype](),
                         )
                         j += NELTS
                     while j < j_hi - j_lo:
@@ -369,7 +369,7 @@ def pack_b_only_2d[
     var total_cost = full_cost + num_i_panels * last_vecs
 
     @always_inline
-    def tile_at(cost: Int) {read full_tiles, read last_vecs, read full_cost} -> Int:
+    def tile_at(cost: Int) {imm full_tiles, imm last_vecs, imm full_cost} -> Int:
         # The first tile (column-major) whose work starts at or after `cost`.
         if cost <= full_cost:
             return ceildiv(cost, NR_VECS)
@@ -402,10 +402,10 @@ def pack_b_only_2d[
     # worker crosses into each column it owns), or buf_cols of them when
     # row blocking.
     var scratch = Scratch(num_workers * buf_cols * k * NR * size_of[Scalar[CDT]]())
-    var bp_buf = scratch.ptr.bitcast[Scalar[CDT]]()
+    var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
 
     @always_inline
-    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: UnsafePointer[Scalar[CDT], MutAnyOrigin]) {read c_view, read a_view, read m, read k}:
+    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin]) {imm c_view, imm a_view, imm m, imm k}:
         var i0 = ip * MR
         var rows = min(MR, m - i0)
         if rows == MR and cols == NR:
@@ -429,7 +429,7 @@ def pack_b_only_2d[
                 rows, cols, True,
             )
 
-    def worker(worker_id: Int) {read b_view, mut bp_buf, read n, read k, read num_i_panels, read num_workers, read total_cost, read tile_at, read run_tile, read blocked, read buf_cols}:
+    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols}:
         var start = tile_at(total_cost * worker_id // num_workers)
         var end = tile_at(total_cost * (worker_id + 1) // num_workers)
         if start >= end:
@@ -503,9 +503,9 @@ def pack_b_all_msplit[
     var num_workers = num_physical_cores()
 
     var scratch = Scratch(num_cols * k * NR * size_of[Scalar[CDT]]())
-    var bp_all = scratch.ptr.bitcast[Scalar[CDT]]()
+    var bp_all = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
 
-    def packer(worker_id: Int) {read b_view, mut bp_all, read n, read k, read num_cols, read num_workers}:
+    def packer(worker_id: Int) {imm b_view, mut bp_all, imm n, imm k, imm num_cols, imm num_workers}:
         var c0 = num_cols * worker_id // num_workers
         var c1 = num_cols * (worker_id + 1) // num_workers
         for col in range(c0, c1):
@@ -516,7 +516,7 @@ def pack_b_all_msplit[
 
     fork_join(packer, num_workers)
 
-    def worker(worker_id: Int) {read c_view, read a_view, mut bp_all, read m, read n, read k, read num_cols, read num_i_panels, read num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, mut bp_all, imm m, imm n, imm k, imm num_cols, imm num_i_panels, imm num_workers}:
         var p0 = num_i_panels * worker_id // num_workers
         var p1 = num_i_panels * (worker_id + 1) // num_workers
         for ip in range(p0, p1):
@@ -549,13 +549,13 @@ def pack_b_all_msplit[
 @always_inline
 def _packed_kslice[
     MR: Int, NR: Int, KC: Int, KU: Int, TILE_N: Int, dtype: DType,
-    c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
 ](
     cw: Tile[dtype, c_org],
     a_view: Tile[dtype, a_org],
     b_view: Tile[dtype, b_org],
-    ap: UnsafePointer[Scalar[dtype], MutUntrackedOrigin],
-    bp: UnsafePointer[Scalar[dtype], MutUntrackedOrigin],
+    ap: Pointer[Scalar[dtype], MutUntrackedOrigin],
+    bp: Pointer[Scalar[dtype], MutUntrackedOrigin],
     k0: Int,
     k1: Int,
     num_full_panels: Int,
@@ -621,16 +621,16 @@ def packed_ksplit_gemm[
     var scratch = Scratch(
         (parts_off + max(1, (nw - 1) * mn)) * size_of[Scalar[dtype]]() + 64
     )
-    var buf = scratch.ptr.bitcast[Scalar[dtype]]()
+    var buf = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
     var parts = buf + parts_off
     # The pass flag sits past the partials. Both passes run through one
     # closure type, so the helpers that ran the K slices stay spinning for
     # the reduction (a second closure type would send them away and spawn
     # new ones).
-    var phase = (parts + max(1, (nw - 1) * mn)).bitcast[Int]()
+    var phase = (parts + max(1, (nw - 1) * mn)).unsafe_bitcast[Int]()
     phase[0] = 0
 
-    def job(wid: Int) {read c_view, read a_view, read b_view, read buf, read parts, read phase, read m, read n, read k, read nw, read mn, read per, read bp_per, read num_full_panels}:
+    def job(wid: Int) {imm c_view, imm a_view, imm b_view, imm buf, imm parts, imm phase, imm m, imm n, imm k, imm nw, imm mn, imm per, imm bp_per, imm num_full_panels}:
         if phase[0] == 0:
             # K slices on 64-element boundaries, so each A row slice starts on a
             # cache line when A's rows do.
@@ -656,9 +656,9 @@ def packed_ksplit_gemm[
                     var src = parts + (w - 1) * mn + r * n
                     var e = 0
                     while e + NELTS <= n:
-                        (crow + e).store(
-                            (crow + e).load[width=NELTS]()
-                            + (src + e).load[width=NELTS]()
+                        (crow + e).unsafe_store(
+                            (crow + e).unsafe_load[width=NELTS]()
+                            + (src + e).unsafe_load[width=NELTS]()
                         )
                         e += NELTS
                     while e < n:

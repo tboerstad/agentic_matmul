@@ -64,9 +64,9 @@ two apart with `dladdr`, which finds no loaded object for JIT memory.
 
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
-from std.memory.unsafe_pointer import alloc
+from std.memory.alloc import unsafe_alloc
 from std.reflection import get_linkage_name
-from std.runtime.asyncrt import TaskGroup
+from std.runtime._asyncrt import TaskGroup
 from std.sys import CompilationTarget, num_physical_cores
 from std.sys.intrinsics import llvm_intrinsic
 from std.time import perf_counter_ns
@@ -90,7 +90,7 @@ comptime _STICKY_MAX = 40
 
 
 async def _run_task[FuncType: def(Int) -> None](
-    func: UnsafePointer[FuncType, ImmutAnyOrigin], i: Int
+    func: Pointer[FuncType, ImmAnyOrigin], i: Int
 ):
     """One spawned worker. It reaches the closure through a pointer into the
     caller's frame, which stays alive until the caller has waited on every
@@ -105,7 +105,7 @@ def _fork_join_plain[FuncType: def(Int) -> None](
     then wait for all of them."""
     # Free the runtime threads idle helpers hold, for the tasks below.
     release_spin_pools()
-    var func_ptr = UnsafePointer(to=func).as_unsafe_any_origin().as_immutable()
+    var func_ptr = Pointer(to=func).as_unsafe_any_origin().as_imm()
     var tg = TaskGroup()
     for i in range(1, num_workers):
         tg.create_task(_run_task(func_ptr, i))
@@ -129,20 +129,20 @@ struct _Shared(Movable):
     for the next job; it is 0 under the JIT, where the pool is not used (see
     the module docstring)."""
 
-    var cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
+    var cells: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var gen: Int64
-    var spin_ns: UInt
+    var spin_ns: Int
     # When the last pooled call returned (caller side only; helpers never
     # read it). See `pool_is_warm`.
-    var last_end: UInt
+    var last_end: Int
 
     def __init__(out self):
-        self.spin_ns = UInt(_SPIN_NS) if _in_mapped_object() else 0
+        self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
         self.last_end = 0
-        var c = alloc[Int64](16, alignment=64)
+        var c = unsafe_alloc[Int64](16, alignment=64)
         for i in range(16):
             c[i] = 0
-        self.cells = c.bitcast[Atomic[DType.int64]]()
+        self.cells = c.unsafe_bitcast[Atomic[Int64]]()
         self.gen = 0
 
 
@@ -150,9 +150,9 @@ def _in_mapped_object() -> Bool:
     """Whether this module's static data lies in a loaded executable or
     shared library (compiled code) rather than in JIT memory."""
     var probe = "agentic_matmul_fork_join_probe"
-    var info = alloc[Int](4)  # Dl_info: four pointer-sized fields
+    var info = unsafe_alloc[Int](4)  # Dl_info: four pointer-sized fields
     var found = external_call["dladdr", Int32](probe.unsafe_ptr(), info)
-    info.free()
+    info.unsafe_free()
     return found != 0
 
 
@@ -195,20 +195,24 @@ def release_spin_pools():
         pass
 
 
+def _new_task_group() -> TaskGroup:
+    return TaskGroup()
+
+
 struct _TypePool(Movable):
     """Per closure type: the count of its live helpers and the TaskGroup they
     were spawned in (built in place, since a TaskGroup cannot move; it is only
     waited on once every helper has left, to reap them)."""
 
-    var live: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin]
-    var tg: UnsafePointer[TaskGroup, MutUntrackedOrigin]
+    var live: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var tg: Pointer[TaskGroup, MutUntrackedOrigin]
 
     def __init__(out self):
-        var c = alloc[Int64](1)
+        var c = unsafe_alloc[Int64](1)
         c[0] = 0
-        self.live = c.bitcast[Atomic[DType.int64]]()
-        var t = alloc[TaskGroup](1)
-        __get_address_as_uninit_lvalue(t._mlir_value) = TaskGroup()
+        self.live = c.unsafe_bitcast[Atomic[Int64]]()
+        var t = unsafe_alloc[TaskGroup](1)
+        t.unsafe_write(init_with=_new_task_group)
         self.tg = t
 
 
@@ -235,7 +239,7 @@ def _pause():
 
 @always_inline
 def _try_claim(
-    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin], gen: Int64
+    cells: Pointer[Atomic[Int64], MutUntrackedOrigin], gen: Int64
 ) -> Int:
     """Claim the next item of job `gen` (of whatever job is live when `gen`
     is negative). Returns the item index, or -1 when none is left."""
@@ -252,11 +256,11 @@ def _try_claim(
 
 
 async def _helper[FuncType: def(Int) -> None](
-    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
-    live: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    cells: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    live: Pointer[Atomic[Int64], MutUntrackedOrigin],
     tag: Int64,
     spawn_epoch: Int64,
-    spin_ns: UInt,
+    spin_ns: Int,
     slot: Int,
 ):
     """One spinning helper. It touches only heap memory passed in (never a
@@ -294,7 +298,7 @@ async def _helper[FuncType: def(Int) -> None](
                     item = i
             if item >= 0:
                 var arg = Int(cells[_ARG].load())
-                UnsafePointer[FuncType, MutUntrackedOrigin](
+                Pointer[FuncType, MutUntrackedOrigin](
                     unsafe_from_address=arg
                 )[](item)
                 _ = cells[1].fetch_add(1)
@@ -313,7 +317,7 @@ async def _helper[FuncType: def(Int) -> None](
 
 @always_inline
 def _claim_bit(
-    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    cells: Pointer[Atomic[Int64], MutUntrackedOrigin],
     gen: Int64,
     i: Int,
 ) -> Bool:
@@ -335,10 +339,10 @@ def _claim_bit(
 
 @always_inline
 def _spawn_helpers[FuncType: def(Int) -> None](
-    tp: UnsafePointer[_TypePool, MutUntrackedOrigin],
-    cells: UnsafePointer[Atomic[DType.int64], MutUntrackedOrigin],
+    tp: Pointer[_TypePool, MutUntrackedOrigin],
+    cells: Pointer[Atomic[Int64], MutUntrackedOrigin],
     tag: Int64,
-    spin_ns: UInt,
+    spin_ns: Int,
     max_helpers: Int,
 ):
     """Spawn helpers of this closure type until `max_helpers` are live."""
@@ -366,8 +370,8 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     if num_workers > _IDX_MASK:
         _fork_join_plain(func, num_workers)
         return
-    var sh: UnsafePointer[_Shared, MutUntrackedOrigin]
-    var tp: UnsafePointer[_TypePool, MutUntrackedOrigin]
+    var sh: Pointer[_Shared, MutUntrackedOrigin]
+    var tp: Pointer[_TypePool, MutUntrackedOrigin]
     try:
         sh = _SHARED.get_or_create_ptr()
         tp = _TYPE_POOL[FuncType].get_or_create_ptr()
@@ -390,11 +394,11 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
         tp[].tg[].wait()
         # A TaskGroup keeps a record of every finished task until it is
         # destroyed (~250 B per respawning call), so start a fresh one.
-        tp[].tg.destroy_pointee()
-        __get_address_as_uninit_lvalue(tp[].tg._mlir_value) = TaskGroup()
+        tp[].tg.unsafe_deinit_pointee()
+        tp[].tg.unsafe_write(init_with=_new_task_group)
     sh[].gen += 1
     var gen = sh[].gen & ((1 << 23) - 1)
-    cells[_ARG].store(Int64(Int(UnsafePointer(to=func))))
+    cells[_ARG].store(Int64(Int(Pointer(to=func))))
     cells[1].store(0)
     cells[3].store(tag)
     cells[_MASK].store(gen << 40)

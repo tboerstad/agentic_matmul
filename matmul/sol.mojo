@@ -32,9 +32,9 @@ from matmul.amx import (
     _tile_store,
 )
 from matmul.cpu_cache import l3_cache_size
-from std.algorithm.functional import parallelize
-from std.collections import InlineArray
-from std.memory.unsafe_pointer import alloc
+from max.algorithm import parallelize
+from std.collections import Array
+from std.memory.alloc import unsafe_alloc
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of
 from std.time import perf_counter_ns
 
@@ -63,18 +63,18 @@ def fma_peak_gflops[dtype: DType](iters: Int = 20_000_000) -> Float64:
     element-wise emulation instead, which nothing in the repo runs anymore."""
     comptime W = simd_width_of[dtype]()
     var nw = num_physical_cores()
-    var gfs = alloc[Float64](nw)
-    var sinks = alloc[Scalar[dtype]](nw)
+    var gfs = unsafe_alloc[Float64](nw)
+    var sinks = unsafe_alloc[Scalar[dtype]](nw)
 
     # Runtime-sourced multipliers just above and below 1 so the recurrence stays
     # bounded across 20M steps (matches sol_fma.c's 1.0000001 / 0.9999999).
     var a0 = Scalar[dtype](1.0) + Scalar[dtype](0.0000001)
     var b0 = Scalar[dtype](1.0) - Scalar[dtype](0.0000001)
 
-    def chain(wid: Int) {read iters, read a0, read b0, mut gfs, mut sinks}:
+    def chain(wid: Int) {imm iters, imm a0, imm b0, mut gfs, mut sinks}:
         var a = SIMD[dtype, W](a0)
         var b = SIMD[dtype, W](b0)
-        var acc = InlineArray[SIMD[dtype, W], _CHAINS](uninitialized=True)
+        var acc = Array[SIMD[dtype, W], _CHAINS](uninitialized=True)
         comptime for i in range(_CHAINS):
             acc[i] = SIMD[dtype, W](b0) * Scalar[dtype](i + 1)
         var t0 = perf_counter_ns()
@@ -94,15 +94,15 @@ def fma_peak_gflops[dtype: DType](iters: Int = 20_000_000) -> Float64:
     parallelize(chain, nw, nw)
 
     var total = Float64(0)
-    var guard = Scalar[dtype](0)
+    var sink_sum = Scalar[dtype](0)
     for i in range(nw):
         total += gfs[i]
-        guard += sinks[i]
-    gfs.free()
-    sinks.free()
-    # NaN never happens here; the compare just keeps `guard` (and the chains
+        sink_sum += sinks[i]
+    gfs.unsafe_free()
+    sinks.unsafe_free()
+    # NaN never happens here; the compare just keeps `sink_sum` (and the chains
     # feeding it) live so the timed loop is not optimized away.
-    if guard != guard:
+    if sink_sum != sink_sum:
         return -1.0
     return total
 
@@ -122,14 +122,14 @@ def amx_bf16_peak_gflops(iters: Int = 250_000) -> Float64:
         return 0.0
 
     var nw = num_physical_cores()
-    var gfs = alloc[Float64](nw)
-    var sinks = alloc[Float64](nw)
-    var src = alloc[BFloat16](16 * 32)
+    var gfs = unsafe_alloc[Float64](nw)
+    var sinks = unsafe_alloc[Float64](nw)
+    var src = unsafe_alloc[BFloat16](16 * 32)
     for i in range(16 * 32):
         src[i] = BFloat16(0.001)
-    var scratch = alloc[Float32](nw * 256)
+    var scratch = unsafe_alloc[Float32](nw * 256)
 
-    def worker(wid: Int) {read iters, mut gfs, mut sinks, read src, mut scratch}:
+    def worker(wid: Int) {imm iters, mut gfs, mut sinks, imm src, mut scratch}:
         _amx_configure()
         _tile_zero[0]()
         _tile_zero[1]()
@@ -160,20 +160,20 @@ def amx_bf16_peak_gflops(iters: Int = 250_000) -> Float64:
     parallelize(worker, nw, nw)
 
     var total = Float64(0)
-    var guard = Float64(0)
+    var sink_sum = Float64(0)
     for i in range(nw):
         total += gfs[i]
-        guard += sinks[i]
-    gfs.free()
-    sinks.free()
-    src.free()
-    scratch.free()
-    if guard != guard:
+        sink_sum += sinks[i]
+    gfs.unsafe_free()
+    sinks.unsafe_free()
+    src.unsafe_free()
+    scratch.unsafe_free()
+    if sink_sum != sink_sum:
         return -1.0
     return total
 
 
-def _read_sweep(buf: UnsafePointer[Float64, _], n: Int, reps: Int) -> Float64:
+def _read_sweep(buf: Pointer[Float64, _], n: Int, reps: Int) -> Float64:
     """Four AVX-512 accumulator chains reading `n` doubles `reps` times; returns
     the reduced sum so the loads escape. Matches sol_bw.c's read loop."""
     var a0 = SIMD[DType.float64, 8](0)
@@ -183,10 +183,10 @@ def _read_sweep(buf: UnsafePointer[Float64, _], n: Int, reps: Int) -> Float64:
     for _ in range(reps):
         var i = 0
         while i + 32 <= n:
-            a0 += buf.load[width=8](i)
-            a1 += buf.load[width=8](i + 8)
-            a2 += buf.load[width=8](i + 16)
-            a3 += buf.load[width=8](i + 24)
+            a0 += buf.unsafe_load[width=8](i)
+            a1 += buf.unsafe_load[width=8](i + 8)
+            a2 += buf.unsafe_load[width=8](i + 16)
+            a3 += buf.unsafe_load[width=8](i + 24)
             i += 32
     return ((a0 + a1) + (a2 + a3)).reduce_add()
 
@@ -199,13 +199,13 @@ def read_bw_gbs(bytes_per_thread: Int, reps: Int) -> Float64:
     var n = bytes_per_thread // 8
     if n < 32:
         n = 32
-    var bufs = alloc[Float64](nw * n)
+    var bufs = unsafe_alloc[Float64](nw * n)
     for i in range(nw * n):
         bufs[i] = Float64(i & 1023)
-    var gfs = alloc[Float64](nw)
-    var sinks = alloc[Float64](nw)
+    var gfs = unsafe_alloc[Float64](nw)
+    var sinks = unsafe_alloc[Float64](nw)
 
-    def worker(wid: Int) {read n, read reps, mut bufs, mut gfs, mut sinks}:
+    def worker(wid: Int) {imm n, imm reps, mut bufs, mut gfs, mut sinks}:
         var buf = bufs + wid * n
         sinks[wid] = _read_sweep(buf, n, 2)  # warm
         var t0 = perf_counter_ns()
@@ -219,14 +219,14 @@ def read_bw_gbs(bytes_per_thread: Int, reps: Int) -> Float64:
     parallelize(worker, nw, nw)
 
     var total = Float64(0)
-    var guard = Float64(0)
+    var sink_sum = Float64(0)
     for i in range(nw):
         total += gfs[i]
-        guard += sinks[i]
-    bufs.free()
-    gfs.free()
-    sinks.free()
-    if guard != guard:
+        sink_sum += sinks[i]
+    bufs.unsafe_free()
+    gfs.unsafe_free()
+    sinks.unsafe_free()
+    if sink_sum != sink_sum:
         return -1.0
     return total
 
