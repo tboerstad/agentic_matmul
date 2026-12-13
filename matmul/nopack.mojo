@@ -18,6 +18,7 @@ from matmul.microkernel import (
 )
 from matmul.tile import Tile
 from matmul.workspace import Scratch
+from std.memory import stack_allocation
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
 from std.sys.intrinsics import masked_load, masked_store
@@ -185,6 +186,40 @@ def _widen_a_into[
             j += 1
 
 
+@always_inline
+def _serial_widened[
+    dtype: DType, CDT: DType, MR: Int, NR_VECS: Int, NELTS: Int,
+    WIDEN_B: Bool, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
+    p_org: MutOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[dtype, b_org],
+    buf: UnsafePointer[Float32, p_org],
+):
+    """`serial_gemm`'s widened sweep over a buffer of m*k (+ k*n) floats."""
+    var m = a.rows
+    var k = a.cols
+    var n = b.cols
+    var ap = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+    _widen_a_into(a, 0, m, ap)
+    var at = Tile(ap.as_immutable(), m, k, k)
+    comptime if WIDEN_B:
+        var bp = ap + m * k
+        _widen_a_into(b, 0, k, bp)
+        var bt = Tile(bp.as_immutable(), k, n, n)
+        for i in range(0, m, MR):
+            _nopack_rows[
+                dtype, CDT, MR, NR_VECS, NELTS,
+                ADT=DType.float32, BDT=DType.float32,
+            ](c, at, bt, i, min(MR, m - i))
+    else:
+        for i in range(0, m, MR):
+            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
+                c, at, b, i, min(MR, m - i)
+            )
+
+
 def serial_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
@@ -203,29 +238,25 @@ def serial_gemm[
     var m = a_view.rows
     comptime if WIDEN:
         # f16 / bf16: widen A (and B) to f32 first, as `nopack_gemm` does,
-        # so the tile broadcasts and loads f32.
+        # so the tile broadcasts and loads f32. Copies up to 48 KB live on
+        # the stack: taking the shared workspace right after another call
+        # (its busy flag's line on another core) cost a few tenths of a
+        # microsecond, as long as the smallest of these jobs take.
         var k = a_view.cols
         var n = b_view.cols
-        var b_len = k * n if WIDEN_B else 0
-        var scratch = Scratch(max(1, m * k + b_len) * 4)
-        var ap = scratch.ptr.bitcast[Float32]()
-        _widen_a_into(a_view, 0, m, ap)
-        var at = Tile(ap.as_immutable(), m, k, k)
-        comptime if WIDEN_B:
-            var bp = ap + m * k
-            _widen_a_into(b_view, 0, k, bp)
-            var bt = Tile(bp.as_immutable(), k, n, n)
-            for i in range(0, m, MR):
-                _nopack_rows[
-                    dtype, CDT, MR, NR_VECS, NELTS,
-                    ADT=DType.float32, BDT=DType.float32,
-                ](c_view, at, bt, i, min(MR, m - i))
+        var need = m * k + (k * n if WIDEN_B else 0)
+        comptime STACK = 12288
+        if need <= STACK:
+            var stack = stack_allocation[STACK, Float32, alignment=64]()
+            _serial_widened[dtype, CDT, MR, NR_VECS, NELTS, WIDEN_B](
+                c_view, a_view, b_view, stack
+            )
         else:
-            for i in range(0, m, MR):
-                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
-                    c_view, at, b_view, i, min(MR, m - i)
-                )
-        scratch.release()
+            var scratch = Scratch(need * 4)
+            _serial_widened[dtype, CDT, MR, NR_VECS, NELTS, WIDEN_B](
+                c_view, a_view, b_view, scratch.ptr.bitcast[Float32]()
+            )
+            scratch.release()
         return
     for i in range(0, m, MR):
         _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](

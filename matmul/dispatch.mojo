@@ -1217,11 +1217,13 @@ def matmul_dispatch[
         # ALU ops per row and K step): 64x64x64 1.67x, 80x80x50 1.61x,
         # 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x; under 32 rows B
         # stays f16 (16x100x100 1.35x, 10x500x50 1.3x, 8x64x200 1.23x,
-        # 12x12x300 1.38x). Under 8K multiply-adds the copy weighs more
-        # (8x8x8 0.56x, 16x16x16 0.93x, 2x50x50 0.88x, 3x200x10 0.91x),
-        # and so it does under 16 columns (2x2x5000 0.80x).
+        # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
+        # most of all right after a bigger call left the caches cold
+        # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
+        # and so it does at 16 columns or fewer (2x2x5000 0.80x,
+        # 2x16x5000 0.96x).
         comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-            if m * n * k < 8192 or n < 16:
+            if m * n * k < 32768 or n <= 16:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
             elif m >= 32:
                 serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
