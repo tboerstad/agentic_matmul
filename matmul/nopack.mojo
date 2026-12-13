@@ -186,7 +186,8 @@ def _widen_a_into[
 
 
 def serial_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False
+    dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
+    WIDEN: Bool = False, WIDEN_B: Bool = True,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """Serial register-tiled GEMM for tiny shapes (no threads, no packing).
 
@@ -200,6 +201,32 @@ def serial_gemm[
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
     var m = a_view.rows
+    comptime if WIDEN:
+        # f16 / bf16: widen A (and B) to f32 first, as `nopack_gemm` does,
+        # so the tile broadcasts and loads f32.
+        var k = a_view.cols
+        var n = b_view.cols
+        var b_len = k * n if WIDEN_B else 0
+        var scratch = Scratch(max(1, m * k + b_len) * 4)
+        var ap = scratch.ptr.bitcast[Float32]()
+        _widen_a_into(a_view, 0, m, ap)
+        var at = Tile(ap.as_immutable(), m, k, k)
+        comptime if WIDEN_B:
+            var bp = ap + m * k
+            _widen_a_into(b_view, 0, k, bp)
+            var bt = Tile(bp.as_immutable(), k, n, n)
+            for i in range(0, m, MR):
+                _nopack_rows[
+                    dtype, CDT, MR, NR_VECS, NELTS,
+                    ADT=DType.float32, BDT=DType.float32,
+                ](c_view, at, bt, i, min(MR, m - i))
+        else:
+            for i in range(0, m, MR):
+                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
+                    c_view, at, b_view, i, min(MR, m - i)
+                )
+        scratch.release()
+        return
     for i in range(0, m, MR):
         _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
             c_view, a_view, b_view, i, min(MR, m - i)
