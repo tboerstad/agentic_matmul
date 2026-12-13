@@ -358,6 +358,8 @@ def main() raises:
     check[DType.float16](200, 300, 50, f16_amx_tol(50))    # same, shallow K
     check[DType.float16](133, 71, 30, f16_amx_tol(30))     # tiny band, serial tile on widened A and B, ragged tails
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
+    check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N 17-24: zy tile on widened A and B, ragged row band
+    check[DType.float16](301, 37, 300, f16_amx_tol(300))   # thin N 33-40: zy tile NZ=2, masked half vector
     check[DType.float16](5, 1001, 900, f16_amx_tol(900))   # off AMX-FP16: prefetching column split, f16 B in place, ragged N
     check[DType.float16](9, 2001, 900, f16_amx_tol(900))   # same, B past the widening split's 3 MB, two K panels
     check[DType.float16](47, 1300, 900, f16_amx_tol(900))  # same, 8-row blocks with a 7-row tail
