@@ -1212,7 +1212,27 @@ def matmul_dispatch[
     if m * n * k < (1 << 19) and not (
         m == 1 and m * n * k >= (1 << 18) and pool_is_warm()
     ):
-        serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+        # f16 (ACCURATE) widens A, and B from 32 rows, before the serial
+        # tile, like the threaded no-pack routes (an f16 A broadcast costs two
+        # ALU ops per row and K step): 64x64x64 1.67x, 80x80x50 1.61x,
+        # 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x; under 32 rows B
+        # stays f16 (16x100x100 1.35x, 10x500x50 1.3x, 8x64x200 1.23x,
+        # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
+        # most of all right after a bigger call left the caches cold
+        # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
+        # and so it does at 16 columns or fewer (2x2x5000 0.80x,
+        # 2x16x5000 0.96x).
+        comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+            if m * n * k < 32768 or n <= 16:
+                serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            elif m >= 32:
+                serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+            elif m >= 2:
+                serial_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+            else:
+                serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+        else:
+            serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
     elif m == 1:
         decode_gemv[FAST=FAST](c, a, b)
     elif (
