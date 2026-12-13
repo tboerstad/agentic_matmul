@@ -794,12 +794,19 @@ def _amx_k_step[
     (rows `a_stride` bytes apart, the lower tile `a_half` elements on) and
     the two packed B panels (`b_half` elements apart), and accumulate the
     2x2 grid of products into tmm0-3. A block with at most 16 live rows or
-    columns skips its dead half."""
+    columns skips its dead half.
+
+    Both A tiles load before the first B panel. In the A-B-product order
+    the Mojo nightlies from mid-October 2026 on (tighter address code in
+    the K loop) lost 5-9% on a core whenever the A rows straddle cache
+    lines (K % 32 != 0: 845x459x1159, 2163x524x1433 bf16, 1-core GNR); with
+    the A loads first that is level or better again, aligned K unchanged."""
     _tile_load[4](a0, a_stride)
+    if two_tall:
+        _tile_load[5](a0 + a_half, a_stride)
     _tile_load[6](b0, 64)
     _tile_dp[dtype, 0, 4, 6]()
     if two_tall:
-        _tile_load[5](a0 + a_half, a_stride)
         _tile_dp[dtype, 2, 5, 6]()
     if two_wide:
         _tile_load[7](b0 + b_half, 64)
