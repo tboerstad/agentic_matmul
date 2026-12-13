@@ -1016,11 +1016,13 @@ def matmul_dispatch[
             # 1.43x, 256x18x256 1.31x, 229x24x167 1.25x,
             # 4000x40x300 1.23x, 1000x33x1000 1.22x. Under 64 rows the band
             # per worker is too thin (32x24x700 0.87x, 40x40x500 0.81x,
-            # 16x24x1000 0.71x), and from K = 1024
+            # 16x24x1000 0.71x), and so it is for 17-24 columns under 96
+            # rows (64x24x342 0.87x, 80x24x342 0.92x), and from K = 1024
             # the K split routes win (128x24x1100 0.86x, 3000x24x5000 0.85x).
             if (
                 simd_width_of[DType.float32]() == 16
-                and m >= 64 and k < 1024 and (16 < n <= 24 or 32 < n <= 40)
+                and k < 1024
+                and ((16 < n <= 24 and m >= 96) or (32 < n <= 40 and m >= 64))
             ):
                 if n <= 24:
                     nopack_zy_gemm[dtype, 12, WIDEN=True](c, a, b)
