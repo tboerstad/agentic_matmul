@@ -597,25 +597,39 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
     for (int i = 0; i < pool.nhelpers; i++) {
         pthread_create(&th[i], NULL, spin_helper, &pool);
     }
-    // Warmup
-    for (int r = 1; r <= 20; r++) {
-        atomic_store_explicit(&pool.done, 0, memory_order_release);
-        atomic_store_explicit(&pool.gen, r, memory_order_release);
-        while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
-    }
-    double wsamples[41];
-    for (int r = 0; r < 41; r++) {
-        double t0 = now_ns();
-        atomic_store_explicit(&pool.done, 0, memory_order_release);
-        atomic_store_explicit(&pool.gen, 21 + r, memory_order_release);
-        while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
-        double t1 = now_ns();
-        wsamples[r] = t1 - t0;
+    // Measure 5 short bursts separated by brief sleeps so one hypervisor
+    // preemption event does not poison every warm barrier sample.
+    int gen_seq = 0;
+    double best_warm = 1e18;
+    for (int b = 0; b < 5; b++) {
+        if (b > 0) {
+            struct timespec ts = {0, 200000};
+            nanosleep(&ts, NULL);
+        }
+        for (int r = 0; r < 8; r++) {
+            gen_seq++;
+            atomic_store_explicit(&pool.done, 0, memory_order_release);
+            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+        }
+        double wsamples[25];
+        for (int r = 0; r < 25; r++) {
+            double t0 = now_ns();
+            gen_seq++;
+            atomic_store_explicit(&pool.done, 0, memory_order_release);
+            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+            double t1 = now_ns();
+            wsamples[r] = t1 - t0;
+        }
+        qsort(wsamples, 25, sizeof(double), cmp_double);
+        if (wsamples[6] < best_warm) {
+            best_warm = wsamples[6];
+        }
     }
     atomic_store_explicit(&pool.stop, 1, memory_order_release);
     for (int i = 0; i < pool.nhelpers; i++) pthread_join(th[i], NULL);
-    qsort(wsamples, 41, sizeof(double), cmp_double);
-    *warm_ns = wsamples[10];  // lower quartile
+    *warm_ns = best_warm;
 
     // Cold pthread create + join.
     double csamples[15];
@@ -1186,6 +1200,20 @@ int main(void) {
     detect_caches(&l1, &l2, &l3);
 
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    char cpu_vendor[13];
+    __cpuid(0, eax, ebx, ecx, edx);
+    memcpy(cpu_vendor, &ebx, 4);
+    memcpy(cpu_vendor + 4, &edx, 4);
+    memcpy(cpu_vendor + 8, &ecx, 4);
+    cpu_vendor[12] = '\0';
+    for (int i = 0; i < 12; i++) {
+        if (cpu_vendor[i] == '"' || cpu_vendor[i] == '\\' || (unsigned char)cpu_vendor[i] < 0x20)
+            cpu_vendor[i] = '_';
+    }
+    __cpuid(1, eax, ebx, ecx, edx);
+    unsigned int cpu_signature = eax;
+    int is_virtualized = (int)((ecx >> 31) & 1u);
+
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     int has_avx512f = (int)((ebx >> 16) & 1u);
     int has_avx512fp16 = (int)((edx >> 23) & 1u);
@@ -1287,9 +1315,14 @@ int main(void) {
 
     // The all-core clock of a shared VM drifts within seconds. Report the
     // median of three readings: before, between and after the memory probes.
+    double ghz_start = ghz;
     double ghz_end = measure_allcore_ghz(nthreads);
-    double ghz_vals[3] = {ghz, ghz_mid, ghz_end};
+    double ghz_vals[3] = {ghz_start, ghz_mid, ghz_end};
     ghz = median_of(ghz_vals, 3);
+    double ghz_min = fmin(ghz_start, fmin(ghz_mid, ghz_end));
+    double ghz_max = fmax(ghz_start, fmax(ghz_mid, ghz_end));
+    double ghz_spread_pct = (ghz > 0.0) ? (100.0 * (ghz_max - ghz_min) / ghz) : 0.0;
+    double l3_retention = (l3.size_bytes > 0) ? (l3_usable / (double)l3.size_bytes) : 1.0;
 
 #if HAVE_AMX_PROBE
     amx_probe_t amx = {0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -1299,6 +1332,11 @@ int main(void) {
     printf("{\n");
     printf("  \"cores\": %d,\n", nthreads);
     printf("  \"ghz\": %.6f,\n", ghz);
+    printf("  \"is_virtualized\": %s,\n", is_virtualized ? "true" : "false");
+    printf("  \"cpu_vendor\": \"%s\",\n", cpu_vendor);
+    printf("  \"cpu_signature\": %u,\n", cpu_signature);
+    printf("  \"stability\": {\"ghz_min\": %.6f, \"ghz_max\": %.6f, \"ghz_spread_pct\": %.2f, \"l3_retention\": %.4f},\n",
+           ghz_min, ghz_max, ghz_spread_pct, l3_retention);
     printf("  \"vec_regs\": %d,\n", VEC_REGS);
     printf("  \"vec_bytes\": %d,\n", VEC_BYTES);
     printf("  \"fma_units\": 2.0,\n");

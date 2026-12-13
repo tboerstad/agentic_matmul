@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -10,10 +11,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from solver.codegen import BenchSpec, can_emit, emit_bench_file
+from solver.codegen import BenchSpec, can_emit, emit_bench_file, emit_tournament_file
 from solver.cost_model import CostBreakdown, evaluate
 from solver.hardware import DType, HardwareSpec
-from solver.optimize import CandidateResult, select_diverse_shortlist, solve
+from solver.optimize import CandidateResult, resolve_policy, select_diverse_shortlist, solve
 from solver.schedule import Problem, Schedule, map_to_repo_kernel
 
 _BENCH_RE = re.compile(
@@ -21,6 +22,7 @@ _BENCH_RE = re.compile(
     r"ratio=(?P<ratio>\S+)\s+sd=(?P<sd>\S+)\s+(?P<verdict>\S+)\s+"
     r"rSOL=(?P<rsol>\S+)\s+achSOL=(?P<achsol>\S+)\s+"
     r"pred=(?P<pred>\S+)\s+err=(?P<err>\S+)"
+    r"(?:\s+rel=(?P<rel>\S+)\s+rel_sd=(?P<rel_sd>\S+))?"
 )
 
 
@@ -57,6 +59,8 @@ class MeasuredCandidate:
     pct_achievable_sol: float
     pred_gflops: float
     model_err_pct: float
+    rel_score: float = 0.0
+    rel_sd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -71,10 +75,14 @@ class AutotuneResult:
     regret_pct: float
     surprise_pct: float | None
     surprise_detail: str | None
+    policy_used: str = "bare_metal"
+    confident: bool = True
+    cached_written: bool = False
+    worst_case_regret_pct: float = 0.0
 
 
 class WisdomCache:
-    """JSON cache mapping `(hardware, shape, dtype, allow_fast)` to winning schedules."""
+    """JSON cache mapping `(hardware_fingerprint, shape, dtype, allow_fast, policy)` to winning schedules."""
 
     def __init__(self, path: Path | str | None = None):
         self.path = Path(path) if path is not None else None
@@ -85,23 +93,40 @@ class WisdomCache:
                 self._entries = raw
 
     @staticmethod
-    def key(hw_name: str, prob: Problem) -> str:
-        return f"{hw_name}|{prob.m}x{prob.n}x{prob.k}|{prob.storage_dtype.value}|fast={int(prob.allow_fast)}"
+    def _hw_id(hw_or_name: HardwareSpec | str) -> str:
+        if isinstance(hw_or_name, HardwareSpec):
+            return hw_or_name.fingerprint()
+        return str(hw_or_name)
 
-    def get(self, hw_name: str, prob: Problem) -> Schedule | None:
-        rec = self._entries.get(self.key(hw_name, prob))
+    @staticmethod
+    def key(
+        hw_or_name: HardwareSpec | str,
+        prob: Problem,
+        policy: str = "bare_metal",
+    ) -> str:
+        hw_id = WisdomCache._hw_id(hw_or_name)
+        return f"{hw_id}|{prob.m}x{prob.n}x{prob.k}|{prob.storage_dtype.value}|fast={int(prob.allow_fast)}|pol={policy}"
+
+    def get(
+        self,
+        hw_or_name: HardwareSpec | str,
+        prob: Problem,
+        policy: str = "bare_metal",
+    ) -> Schedule | None:
+        rec = self._entries.get(self.key(hw_or_name, prob, policy=policy))
         if rec is None:
             return None
         return _sched_from_dict(rec["schedule"])
 
     def put(
         self,
-        hw_name: str,
+        hw_or_name: HardwareSpec | str,
         prob: Problem,
         sched: Schedule,
         stats: dict[str, Any] | None = None,
+        policy: str = "bare_metal",
     ) -> None:
-        self._entries[self.key(hw_name, prob)] = {
+        self._entries[self.key(hw_or_name, prob, policy=policy)] = {
             "schedule": _sched_to_dict(sched),
             "stats": stats or {},
         }
@@ -142,15 +167,19 @@ def measure_candidates(
     epochs: int = 5,
     runs: int = 8,
     mojo_bin: str | Path | None = None,
+    tournament: bool = True,
 ) -> list[MeasuredCandidate]:
-    """Compile and run an interleaved A/B benchmark over `candidates`."""
+    """Compile and run an interleaved round-robin tournament or sequential benchmark."""
     repo_root = Path(__file__).resolve().parent.parent
     mojo = str(mojo_bin) if mojo_bin is not None else _default_mojo_bin()
     specs = [
         BenchSpec(name=f"s{i}", hw=hw, prob=prob, sched=cand.schedule)
         for i, cand in enumerate(candidates)
     ]
-    src = emit_bench_file(specs, epochs=epochs, runs=runs)
+    if tournament:
+        src = emit_tournament_file(hw, prob, specs, epochs=epochs, runs=runs)
+    else:
+        src = emit_bench_file(specs, epochs=epochs, runs=runs)
 
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "autotune_bench.mojo"
@@ -179,6 +208,8 @@ def measure_candidates(
             continue
         nm = m.group("name")
         cand = cand_map[nm]
+        rel_str = m.group("rel")
+        rel_sd_str = m.group("rel_sd")
         by_name[nm] = MeasuredCandidate(
             name=nm,
             candidate=cand,
@@ -191,9 +222,40 @@ def measure_candidates(
             pct_achievable_sol=float(m.group("achsol")),
             pred_gflops=float(m.group("pred")),
             model_err_pct=float(m.group("err")),
+            rel_score=float(rel_str) if rel_str is not None else 0.0,
+            rel_sd=float(rel_sd_str) if rel_sd_str is not None else 0.0,
         )
 
     return [by_name[f"s{i}"] for i in range(len(candidates)) if f"s{i}" in by_name]
+
+
+def _pick_tournament_winner(
+    measured: list[MeasuredCandidate],
+    epochs: int,
+    max_noise_sd: float,
+) -> tuple[MeasuredCandidate, bool]:
+    """Select the empirically best candidate with variance tie-breaking toward rank-1."""
+    use_rel = all(m.rel_score > 0.0 for m in measured)
+
+    def _score(m: MeasuredCandidate) -> float:
+        return m.rel_score if use_rel else m.ratio
+
+    def _sd(m: MeasuredCandidate) -> float:
+        return m.rel_sd if use_rel else m.ratio_sd
+
+    best_m = max(measured, key=lambda m: (_score(m), m.ratio, m.gen_gflops))
+    rank1_m = measured[0]
+    winner_m = best_m
+    if best_m is not rank1_m:
+        se = math.sqrt(_sd(best_m) ** 2 + _sd(rank1_m) ** 2) / math.sqrt(max(1, epochs))
+        score_gap = _score(best_m) - _score(rank1_m)
+        if score_gap <= max(0.015, 1.5 * se) and rank1_m.ratio >= best_m.ratio - 0.015:
+            winner_m = rank1_m
+
+    confident = (winner_m.ratio_sd <= max_noise_sd) and (
+        (not use_rel) or (winner_m.rel_sd <= max_noise_sd)
+    )
+    return winner_m, confident
 
 
 def select_kernel(
@@ -207,10 +269,14 @@ def select_kernel(
     runs: int = 8,
     allow_amx: bool = True,
     mojo_bin: str | Path | None = None,
+    policy: str = "auto",
+    tournament: bool = True,
+    max_noise_sd: float = 0.08,
 ) -> AutotuneResult:
-    """Choose the best schedule zero-shot or by measuring a diverse shortlist."""
+    """Choose the best schedule zero-shot or by variance-gated shortlist autotuning."""
     if mode not in ("zero-shot", "autotune"):
         raise ValueError(f"unsupported mode: {mode!r}")
+    eff_policy = resolve_policy(hw, policy)
 
     if mode == "zero-shot":
         res = solve(
@@ -219,6 +285,7 @@ def select_kernel(
             allow_amx=allow_amx,
             verify_with_z3=True,
             filter_fn=can_emit,
+            policy=eff_policy,
         )
         return AutotuneResult(
             problem=prob,
@@ -231,10 +298,14 @@ def select_kernel(
             regret_pct=0.0,
             surprise_pct=None,
             surprise_detail=None,
+            policy_used=eff_policy,
+            confident=True,
+            cached_written=False,
+            worst_case_regret_pct=res.worst_case_regret_pct,
         )
 
     if cache is not None:
-        cached_sched = cache.get(hw.name, prob)
+        cached_sched = cache.get(hw, prob, policy=eff_policy)
         if cached_sched is not None and can_emit(hw, prob, cached_sched):
             c_cost = evaluate(hw, prob, cached_sched)
             if c_cost.feasible:
@@ -254,6 +325,9 @@ def select_kernel(
                     regret_pct=0.0,
                     surprise_pct=None,
                     surprise_detail=None,
+                    policy_used=eff_policy,
+                    confident=True,
+                    cached_written=False,
                 )
 
     shortlist = select_diverse_shortlist(
@@ -263,9 +337,16 @@ def select_kernel(
         slack=slack,
         allow_amx=allow_amx,
         filter_fn=can_emit,
+        policy=eff_policy,
     )
     measured = measure_candidates(
-        hw, prob, shortlist, epochs=epochs, runs=runs, mojo_bin=mojo_bin
+        hw,
+        prob,
+        shortlist,
+        epochs=epochs,
+        runs=runs,
+        mojo_bin=mojo_bin,
+        tournament=tournament,
     )
     if not measured:
         return AutotuneResult(
@@ -279,30 +360,48 @@ def select_kernel(
             regret_pct=0.0,
             surprise_pct=None,
             surprise_detail=None,
+            policy_used=eff_policy,
+            confident=False,
+            cached_written=False,
         )
 
-    winner_m = max(measured, key=lambda m: (m.ratio, m.gen_gflops))
-    rank1_m = measured[0]
-    regret_pct = max(
-        0.0, 100.0 * (1.0 - rank1_m.ratio / max(1e-9, winner_m.ratio))
+    winner_m, confident = _pick_tournament_winner(
+        measured, epochs=epochs, max_noise_sd=max_noise_sd
     )
+    rank1_m = measured[0]
+    if winner_m.rel_score > 0.0 and rank1_m.rel_score > 0.0:
+        w_metric, r1_metric = winner_m.rel_score, rank1_m.rel_score
+    else:
+        w_metric, r1_metric = winner_m.ratio, rank1_m.ratio
+    regret_pct = max(0.0, 100.0 * (1.0 - r1_metric / max(1e-9, w_metric)))
     surprise_pct, surprise_detail = _format_surprise(
         hw, prob, rank1_m, winner_m, regret_pct
     )
 
-    if cache is not None:
+    cached_written = False
+    if cache is not None and confident:
         cache.put(
-            hw.name,
+            hw,
             prob,
             winner_m.candidate.schedule,
+            policy=eff_policy,
             stats={
+                "fingerprint": hw.fingerprint(),
+                "policy": eff_policy,
+                "is_virtualized": hw.host.is_virtualized,
                 "gen_gflops": winner_m.gen_gflops,
                 "disp_gflops": winner_m.disp_gflops,
                 "ratio": winner_m.ratio,
                 "ratio_sd": winner_m.ratio_sd,
+                "rel_score": winner_m.rel_score,
+                "rel_sd": winner_m.rel_sd,
+                "ach_sol_pct": winner_m.pct_achievable_sol,
                 "regret_pct": regret_pct,
+                "epochs": epochs,
+                "runs": runs,
             },
         )
+        cached_written = True
 
     return AutotuneResult(
         problem=prob,
@@ -315,4 +414,7 @@ def select_kernel(
         regret_pct=regret_pct,
         surprise_pct=surprise_pct,
         surprise_detail=surprise_detail,
+        policy_used=eff_policy,
+        confident=confident,
+        cached_written=cached_written,
     )
