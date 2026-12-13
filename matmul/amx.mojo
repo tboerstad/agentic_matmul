@@ -151,6 +151,10 @@ comptime _AMX_FP16_OK = _Global["agentic_matmul_amx_fp16", _detect_amx_fp16]
 # tdpfp16ps can only be instruction-selected when the compile target carries
 # the amx-fp16 feature (Granite Rapids and later). Without it the f16 tile
 # path compiles to nothing and the gate folds to False.
+# vcvtne2ps2bf16 (two f32 vectors to one bf16 vector) needs avx512bf16 on
+# the compile target; every AMX-BF16 part has it.
+comptime _HAS_AVX512_BF16 = CompilationTarget._has_feature["avx512bf16"]()
+
 comptime _HAS_AMX_FP16_TARGET = CompilationTarget.has_intel_amx() and CompilationTarget._has_feature["amx-fp16"]()
 
 
@@ -664,15 +668,37 @@ def _amx_store_c_tile[
     keeping only its first `rows` rows and `cols` columns (the rest is the
     zero padding of a partial trailing A block or panel): the single
     f32-to-bf16 rounding of the result."""
+    # The C row pointer and stride live in locals: read through `c` inside
+    # the loop they were reloaded from memory after every store to C.
+    var row = c.addr(i0, j0)
+    var step = c.stride
     if cols == 16:
         for r in range(rows):
             var v = (scratch + r * 16).load[width=16]()
-            c.addr(i0 + r, j0).store(offset=0, val=v.cast[dtype]())
+            row.store(offset=0, val=v.cast[dtype]())
+            row += step
+    elif cols >= 4:
+        # A partial panel of 4 to 15 columns: round the whole 16-lane row at
+        # once and write the live columns as two overlapping short stores,
+        # the first 8 (or 4) lanes and the 8 (or 4) lanes that end at the
+        # last live column. The second store's lanes come back from a stack
+        # copy of the rounded row. The element loop this replaces rounded
+        # one value per instruction.
+        var tmp = stack_allocation[16, Scalar[dtype]]()
+        comptime for W in [8, 4]:
+            if cols >= W and cols < 2 * W:
+                for r in range(rows):
+                    var v = (scratch + r * 16).load[width=16]().cast[dtype]()
+                    tmp.store(offset=0, val=v)
+                    var t = (tmp + cols - W).load[width=W]()
+                    row.store(offset=0, val=v.slice[W, offset=0]())
+                    (row + cols - W).store(offset=0, val=t)
+                    row += step
     else:
         for r in range(rows):
-            var row = c.addr(i0 + r, j0)
             for j in range(cols):
                 row[j] = scratch[r * 16 + j].cast[dtype]()
+            row += step
 
 
 @always_inline
@@ -686,11 +712,36 @@ def _amx_store_c_pair[
     rows: Int,
 ):
     """Narrow two side-by-side 16x16 f32 scratch tiles (the second 256
-    floats on) into 32 columns of C: one 64-byte store per row."""
-    for r in range(rows):
-        var lo = (scratch + r * 16).load[width=16]()
-        var hi = (scratch + 256 + r * 16).load[width=16]()
-        c.addr(i0 + r, j0).store(offset=0, val=lo.join(hi).cast[dtype]())
+    floats on) into 32 columns of C: one 64-byte store per row.
+
+    The narrowing is a visible part of a shallow-K call: the tile stores and
+    this loop are about as many instructions as two to three K steps, and
+    they do not overlap the tile products. So the loop is kept short: the C
+    row pointer steps in a local (through `c` it was reloaded and
+    re-multiplied after every store), and bf16 rounds both tiles' rows with
+    one `vcvtne2ps2bf16` instead of two `vcvtneps2bf16` and an insert
+    (1.0 against 1.6 ns per row on an Emerald Rapids core)."""
+    var row = c.addr(i0, j0)
+    var step = c.stride
+    comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
+        for r in range(rows):
+            var lo = (scratch + r * 16).load[width=16]()
+            var hi = (scratch + 256 + r * 16).load[width=16]()
+            # The first operand lands in the upper 16 lanes.
+            row.store(
+                offset=0,
+                val=llvm_intrinsic[
+                    "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
+                    SIMD[DType.bfloat16, 32],
+                ](hi, lo).cast[dtype](),
+            )
+            row += step
+    else:
+        for r in range(rows):
+            var lo = (scratch + r * 16).load[width=16]()
+            var hi = (scratch + 256 + r * 16).load[width=16]()
+            row.store(offset=0, val=lo.join(hi).cast[dtype]())
+            row += step
 
 
 @always_inline
@@ -1012,7 +1063,16 @@ def amx_bf16_gemm_geo[
     # 32x32 block for the padded K tail. Shared: the padded last A block.
     # The scratch comes from the reusable workspace: a fresh allocation this
     # size page-faults on every call.
-    var tile_elems = kc_len * 32
+    # A j-tile's two packed panels, each with one spare 64-byte row behind
+    # it. Without the spare row a panel is kc x 32 bytes, a whole number of
+    # 4 KB pages whenever kc is a multiple of 128, and then every panel of
+    # the group starts at the same offset within a page: the pack writes one
+    # row of each panel in turn, 16 or more store streams into one L1 set
+    # (12 ways), and a K step's two B tiles share their sets too. The spare
+    # row puts panel p at p x (kc / 2 + 1) lines, an odd count, so the
+    # panels' rows land in different sets (1-core Emerald Rapids: sq256
+    # +8-10%, 69x368x1133 +12%, 332x8180x58 +11%).
+    var tile_elems = kc_len * 32 + 64
     var bp_per_worker = group * tile_elems
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
