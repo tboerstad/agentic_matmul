@@ -40,6 +40,8 @@ PackBKind = Literal[
     "widen_shared",
     "widen_per_worker",
 ]
+SweepOrder = Literal["a_panel_major", "b_panel_major"]
+LauncherKind = Literal["serial", "spin_pool", "parallelize"]
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,8 @@ class Schedule:
     stage_c_f32: bool = False
     # Software prefetch of the A rows the next row block reads in place.
     sw_prefetch_a: bool = False
+    sweep_order: SweepOrder = "a_panel_major"
+    launcher: LauncherKind = "spin_pool"
 
     def active_workers(self) -> int:
         return self.pm * self.pn * self.pk
@@ -168,6 +172,8 @@ def check_feasibility(
     workers = sched.active_workers()
     if workers > hw.cores:
         errors.append(f"active workers {workers} exceeds hardware cores {hw.cores}")
+    if sched.launcher == "serial" and workers > 1:
+        errors.append("serial launcher requires active_workers == 1")
 
     if sched.grid_2d:
         if sched.pk != 1:
@@ -219,9 +225,19 @@ def check_feasibility(
         else:
             if sched.nr_full_vecs + sched.nr_half_vecs < 1:
                 errors.append("SIMD vec_axis='n' requires at least one output vector")
+            lanes = hw.lanes(sched.compute_dtype)
             if sched.nr_half_vecs == 1:
-                if hw.half_vec_fma_cost >= 1.0 or hw.lanes(sched.compute_dtype) < 8:
+                if hw.half_vec_fma_cost >= 1.0 or lanes < 8:
                     errors.append("half-vector mixed tile requires AVX-512 width and fused port split")
+            n_vecs_cap = max(1, (prob.n + lanes - 1) // lanes) * lanes
+            if sched.nr_full_vecs > 1 and sched.nr_full_vecs * lanes > n_vecs_cap:
+                errors.append(
+                    f"SIMD tile width {sched.nr_full_vecs * lanes} wastes empty vectors for N={prob.n}"
+                )
+            if sched.nr_half_vecs == 1 and sched.nr_full_vecs * lanes >= prob.n:
+                errors.append(
+                    f"SIMD half-vector adds dead lanes when full vectors ({sched.nr_full_vecs * lanes}) already cover N={prob.n}"
+                )
         if sched.mr + 4 > 16:
             errors.append(f"SIMD mr={sched.mr} exceeds 16 scalar GPR pointer limit (mr <= 12)")
         regs = sched.required_vec_regs(prob)

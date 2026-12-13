@@ -333,8 +333,15 @@ def run_crossovers() -> list[CrossoverResult]:
     return results
 
 
-def compare_documented_tables() -> str:
+def compare_documented_tables(mode: str = "optimal") -> str:
     """Compare zero-fit solver predictions against documented Machine B and Haswell tables."""
+    if mode == "both":
+        return compare_documented_tables("repo") + "\n\n" + compare_documented_tables("optimal")
+    if mode not in ("repo", "optimal"):
+        raise ValueError(f"unsupported mode: {mode!r}")
+    repo_only = mode == "repo"
+    mode_tag = "repo kernels" if repo_only else "optimal unconstrained"
+
     gnr = granite_rapids_4c()
     hsw = haswell_2c()
     lines: list[str] = []
@@ -357,11 +364,11 @@ def compare_documented_tables() -> str:
         ("sq300", 300, 300, 300, 258),
         ("sq320", 320, 320, 320, 278),
     ]
-    lines.append("=== granite_rapids_4c (f64, zero fit vs docs/SOL.md) ===")
+    lines.append(f"=== granite_rapids_4c (f64, {mode_tag} vs docs/SOL.md) ===")
     lines.append("shape     M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
     errs: list[float] = []
     for name, m, n, k, doc_gf in gnr_f64_rows:
-        res = solve(gnr, Problem(m, n, k, DType.F64), verify_with_z3=False)
+        res = solve(gnr, Problem(m, n, k, DType.F64), verify_with_z3=False, repo_only=repo_only)
         gf = res.best.cost.gflops
         err = 100.0 * (gf - doc_gf) / doc_gf
         errs.append(abs(err))
@@ -385,11 +392,11 @@ def compare_documented_tables() -> str:
         ("box512", 512, 128, 512, 1655),
         ("sq320", 320, 320, 320, 1614),
     ]
-    lines.append("=== granite_rapids_4c (bf16 AMX, zero fit vs docs/SOL.md) ===")
+    lines.append(f"=== granite_rapids_4c (bf16 AMX, {mode_tag} vs docs/SOL.md) ===")
     lines.append("shape     M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
     errs_amx: list[float] = []
     for name, m, n, k, doc_gf in gnr_amx_rows:
-        res = solve(gnr, Problem(m, n, k, DType.BF16), verify_with_z3=False)
+        res = solve(gnr, Problem(m, n, k, DType.BF16), verify_with_z3=False, repo_only=repo_only)
         gf = res.best.cost.gflops
         err = 100.0 * (gf - doc_gf) / doc_gf
         errs_amx.append(abs(err))
@@ -415,11 +422,11 @@ def compare_documented_tables() -> str:
         ("sq128", 128, 128, 128, DType.F32, 102),
         ("box512", 512, 128, 512, DType.F32, 139),
     ]
-    lines.append("=== haswell_2c (AVX2 f64/f32, zero fit vs docs/SOL.md) ===")
+    lines.append(f"=== haswell_2c (AVX2 f64/f32, {mode_tag} vs docs/SOL.md) ===")
     lines.append("shape     dt   M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
     errs_hsw: list[float] = []
     for name, m, n, k, dt, doc_gf in hsw_rows:
-        res = solve(hsw, Problem(m, n, k, dt), verify_with_z3=False)
+        res = solve(hsw, Problem(m, n, k, dt), verify_with_z3=False, repo_only=repo_only)
         gf = res.best.cost.gflops
         err = 100.0 * (gf - doc_gf) / doc_gf
         errs_hsw.append(abs(err))

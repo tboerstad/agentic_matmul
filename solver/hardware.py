@@ -55,6 +55,8 @@ class CacheLevel:
     hop_line_cycles: float = 0.0
     hop_cycles_1t: float = 0.0
     hop_line_cycles_1t: float = 0.0
+    # Calibrated capacity knee fraction where misses begin (0.0 = use associativity default).
+    knee_frac: float = 0.0
 
     def effective_bw_bpc(self, active_cores: int) -> float:
         """Per-worker effective bandwidth in bytes per core cycle."""
@@ -106,6 +108,9 @@ class AmxSpec:
     split_line_factor: float = 1.7  # slowdown factor when strided tileloadd splits 64B lines
     supports_bf16: bool = True
     supports_fp16: bool = True
+    # Measured cycles per 32x32 tile store+narrow and per 64B line VNNI B-pack (0 = derive from core widths).
+    store_narrow_cy: float = 0.0
+    pack_b_cy_per_line: float = 0.0
 
     @property
     def k_elems(self) -> int:
@@ -119,6 +124,7 @@ class SyncSpec:
     fork_warm_ns: float = 2000.0
     fork_cold_ns: float = 35000.0
     phase_barrier_ns: float = 1500.0
+    parallelize_ns: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -149,9 +155,26 @@ class HardwareSpec:
     # chains the clock is measured with. The tile also issues its B loads, A
     # broadcasts and loop uops every K step. 1.0 when not calibrated.
     tile_efficiency: float = 1.0
+    tile_efficiency_f32: float = 0.0
+    tile_call_oh_cy: float = 0.0
+    # Cross-core Modified->Shared cache-line handoff rate in bytes per cycle per reader.
+    coherency_handoff_bpc: float = 0.0
 
     def lanes(self, dtype: DType) -> int:
         return self.vec_bytes // dtype.bytes
+
+    def tile_efficiency_for(self, compute_dtype: DType) -> float:
+        """Measured register-tile FMA efficiency for `compute_dtype`."""
+        if compute_dtype == DType.F32 and self.tile_efficiency_f32 > 0.0:
+            return self.tile_efficiency_f32
+        return self.tile_efficiency
+
+    def effective_handoff_bpc(self, active_cores: int) -> float:
+        """Effective per-reader transfer rate for cross-core Modified->Shared data."""
+        if self.coherency_handoff_bpc > 0.0:
+            return self.coherency_handoff_bpc
+        base = min(self.l2.bw_per_core_bpc, self.l3.effective_bw_bpc(max(2, active_cores)))
+        return max(1.0, 0.45 * base)
 
     def max_acc_regs(self, widen_in_loop: bool = False) -> int:
         """Maximum accumulator registers usable alongside operand staging."""
@@ -222,6 +245,9 @@ class HardwareSpec:
             sync=SyncSpec(**data["sync"]),
             amx=AmxSpec(**amx_data) if amx_data is not None else None,
             tile_efficiency=float(data.get("tile_efficiency", 1.0)),
+            tile_efficiency_f32=float(data.get("tile_efficiency_f32", 0.0)),
+            tile_call_oh_cy=float(data.get("tile_call_oh_cy", 0.0)),
+            coherency_handoff_bpc=float(data.get("coherency_handoff_bpc", 0.0)),
         )
 
     @classmethod
