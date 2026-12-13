@@ -202,18 +202,18 @@ def run[
     mut ws: Workspace,
 ) raises:
     comptime if FAM == 0:
-        ksplit_gemm[dtype, MR, NV, KU](c, a, b, kc, nc, p, ws)
+        ksplit_gemm[dtype, MR, NV, KU, 0](c, a, b, kc, nc, p, ws)
     elif FAM == 1:
-        packed_gemm[dtype, MR, NV, KU, True](c, a, b, kc, nc, p, ws)
+        packed_gemm[dtype, MR, NV, KU, True, 0](c, a, b, kc, nc, p, ws)
     elif FAM == 2:
-        packed_gemm[dtype, MR, NV, KU, False](c, a, b, kc, nc, p, ws)
+        packed_gemm[dtype, MR, NV, KU, False, 0](c, a, b, kc, nc, p, ws)
     else:
         # FAM 3 is only instantiated with dtype = bfloat16.
         amx_gemm(
             rebind[Matrix[DType.bfloat16]](c),
             rebind[Matrix[DType.bfloat16]](a),
             rebind[Matrix[DType.bfloat16]](b),
-            kc, nc, p, ws,
+            kc, nc, p, False, ws,
         )
 
 

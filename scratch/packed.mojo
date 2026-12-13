@@ -22,17 +22,52 @@ while every A panel sweeps past it.
 Packed A (shared): the whole of A is packed once, in parallel, before the
 column split. Each K block holds one panel per MR rows, and a panel stores
 the MR values of each k together. All workers read the same copy.
+
+Prefetch ahead (PFL > 0, the schedule's sw_prefetch_b): the tile sweep of
+one slab also requests the source rows of the worker's next slab, PFL cache
+lines per unrolled K step, over the last tile calls of the sweep. The lines
+arrive in L2 while the FMAs run, so the next pack reads them from L2. The
+schedule sets PFL so that the tile calls of one sweep cover one slab.
 """
 
 from matmul.matrix import Matrix
-from scratch.tile import tile_mul, tile_rows
+from scratch.tile import tile_mul, tile_mul_pf, tile_rows
 from scratch.workspace import Workspace
 from std.algorithm.functional import parallelize
 from std.sys import simd_width_of, size_of
 
 
+@always_inline
+def _sweep_tile[
+    dtype: DType, MR: Int, NV: Int, KU: Int, PFL: Int, co: MutOrigin, ao: Origin, bo: Origin, po: Origin
+](
+    c: UnsafePointer[Scalar[dtype], co],
+    c_rs: Int,
+    a: UnsafePointer[Scalar[dtype], ao],
+    a_rs: Int,
+    a_ks: Int,
+    b: UnsafePointer[Scalar[dtype], bo],
+    kc: Int,
+    cols: Int,
+    accumulate: Bool,
+    ahead_b: Bool,
+    pf: UnsafePointer[Scalar[dtype], po],
+    pf_stride: Int,
+):
+    """One full tile of the sweep over a packed B panel. `ahead_b` picks the
+    tile build that also prefetches the next B slab."""
+    comptime NR = NV * simd_width_of[dtype]()
+    comptime if PFL > 0:
+        if ahead_b:
+            tile_mul_pf[dtype, MR, NV, KU, PFL](
+                c, c_rs, a, a_rs, a_ks, b, NR, kc, cols, accumulate, pf, pf_stride
+            )
+            return
+    tile_mul[dtype, MR, NV, KU](c, c_rs, a, a_rs, a_ks, b, NR, kc, cols, accumulate)
+
+
 def packed_gemm[
-    dtype: DType, MR: Int, NV: Int, KU: Int, PACK_A: Bool
+    dtype: DType, MR: Int, NV: Int, KU: Int, PACK_A: Bool, PFL: Int
 ](
     mut c: Matrix[dtype],
     a: Matrix[dtype],
@@ -139,7 +174,41 @@ def packed_gemm[
                                 else:
                                     dst[j] = 0
 
-                # Sweep every A panel past the packed slab.
+                # The next slab this worker packs, and the tile calls that
+                # request its source rows. One tile call requests one group
+                # of PFL cache line columns down a run of `steps` rows, one
+                # row per unrolled K step. The slab needs `segs` such runs
+                # for each of its `groups`. The requests go to the last
+                # calls of the sweep, so the lines are still in L2 when the
+                # pack reads them.
+                var pf_src = b_ptr
+                var pf_kn: Int
+                var pf_groups = 1
+                var pf_need = 0
+                var steps = max(1, kcur // KU)
+                var full_calls = (m // MR) * npan
+                comptime if PFL > 0:
+                    var pc_n = pc + kc
+                    var t_n = t
+                    if pc_n >= k:
+                        pc_n = 0
+                        t_n = t + 1
+                    if t_n < jt1 and full_calls > 0:
+                        var jc_n = t_n * nc
+                        pf_src = b_ptr + (pc_n * n + jc_n)
+                        pf_kn = min(kc, k - pc_n)
+                        # Cache lines one row piece touches.
+                        var lead = Int(pf_src) % 64
+                        var row_lines = (lead + min(nc, n - jc_n) * ES + 63) // 64
+                        pf_groups = (row_lines + PFL - 1) // PFL
+                        var segs = (pf_kn + steps - 1) // steps
+                        pf_need = min(full_calls, segs * pf_groups)
+                var call = 0
+
+                # Sweep every A panel past the packed slab. One A panel
+                # visits every B panel of the slab before the next A panel
+                # starts, so the A panel and its C rows stay in L1 and the
+                # slab streams in from L2 in address order.
                 var acc = not first
                 var ir = 0
                 while ir < m:
@@ -148,13 +217,26 @@ def packed_gemm[
                         var cols = min(NR, ncur - jp * NR)
                         var dst = c_ptr + (ir * n + jc + jp * NR)
                         var bpan = bp + jp * kcur * NR
+                        # qq >= 0 marks a tile call that prefetches.
+                        var qq = -1
+                        var pf_ptr = pf_src
+                        comptime if PFL > 0:
+                            if rows == MR:
+                                qq = call - (full_calls - pf_need)
+                                if qq >= 0:
+                                    pf_ptr = pf_src + (
+                                        (qq // pf_groups) * steps * n
+                                        + (qq % pf_groups) * PFL * (64 // ES)
+                                    )
+                                call += 1
                         comptime if PACK_A:
                             var apan = ap_base + (
                                 pc * n_mp * MR + (ir // MR) * kcur * MR
                             )
                             if rows == MR:
-                                tile_mul[dtype, MR, NV, KU](
-                                    dst, n, apan, 1, MR, bpan, NR, kcur, cols, acc
+                                _sweep_tile[dtype, MR, NV, KU, PFL](
+                                    dst, n, apan, 1, MR, bpan, kcur, cols, acc,
+                                    qq >= 0, pf_ptr, n,
                                 )
                             else:
                                 tile_rows[dtype, MR, NV, KU](
@@ -163,8 +245,9 @@ def packed_gemm[
                         else:
                             var arow = a_ptr + (ir * k + pc)
                             if rows == MR:
-                                tile_mul[dtype, MR, NV, KU](
-                                    dst, n, arow, k, 1, bpan, NR, kcur, cols, acc
+                                _sweep_tile[dtype, MR, NV, KU, PFL](
+                                    dst, n, arow, k, 1, bpan, kcur, cols, acc,
+                                    qq >= 0, pf_ptr, n,
                                 )
                             else:
                                 tile_rows[dtype, MR, NV, KU](
