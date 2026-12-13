@@ -1330,7 +1330,7 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
         "    var stage = scratch.bitcast[Float32]()",
         "    var slabs = scratch + stage_bytes",
         "    var b_u16 = b_ptr.bitcast[UInt16]()",
-        "    def worker(wid: Int) {mut c_ptr, mut stage, mut slabs, read a_ptr, read b_u16, read m, read n, read k, read num_mp, read num_cp, read total, read nw, read grp, read kc_eff, read staged, read n_pad, read slab_bytes}:",
+        "    def worker(wid: Int) {mut c_ptr, mut stage, mut slabs, read a_ptr, read b_ptr, read b_u16, read m, read n, read k, read num_mp, read num_cp, read total, read nw, read grp, read kc_eff, read staged, read n_pad, read slab_bytes}:",
         "        var t_lo = wid * total // nw",
         "        var t_hi = (wid + 1) * total // nw",
         "        if t_lo >= t_hi:",
