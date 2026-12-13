@@ -1,0 +1,83 @@
+=== Haswell 2c Autotune Batch 1 (k=6, epochs=8, runs=10) ===
+
+[sq256-f64] 256x256x256 f64 | rank1=packed_gemm(6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel))
+  winner=pack_b_only_2d(4x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)) | regret=11.57%
+   s0  gen=  59.7 disp=  67.6 ratio=0.884+/-0.004 LOSE rSOL= 82.4% achSOL= 84.4% pred=  57.2 ( +4.5%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s1  gen=  61.3 disp=  67.5 ratio=0.909+/-0.017 LOSE rSOL= 84.6% achSOL= 86.6% pred=  57.1 ( +7.4%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+  *s2  gen=  67.2 disp=  67.3 ratio=0.999+/-0.015 tie  rSOL= 92.7% achSOL= 94.9% pred=  56.6 (+18.8%) | 4x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s3  gen=  67.1 disp=  67.4 ratio=0.995+/-0.004 tie  rSOL= 92.6% achSOL= 94.8% pred=  56.4 (+19.1%) | 4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=60 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s4  gen=  65.9 disp=  67.1 ratio=0.982+/-0.018 tie  rSOL= 90.9% achSOL= 93.0% pred=  55.5 (+18.6%) | 4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s5  gen=  65.7 disp=  67.0 ratio=0.980+/-0.006 LOSE rSOL= 90.6% achSOL= 92.8% pred=  55.5 (+18.3%) | 4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+  SURPRISE: model surprise 11.6% on 256x256x256 f64: rank1=s0 meas=59.7 GF vs pred=57.2 GF (err=+4.5%, bn=L2_bw, cmp=491900ns mem=518865ns pa=0ns pb=20456ns sync=250ns); winner=s2 meas=67.2 GF pred=56.6 GF (bn=L2_bw, regret=11.57%)
+
+[sq512-f64] 512x512x512 f64 | rank1=packed_ksplit_gemm(4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=60 par=(1,1,2,2d=False) pack=(per_worker,per_worker_panel))
+  winner=packed_gemm(6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)) | regret=20.35%
+   s0  gen=  49.0 disp=  60.7 ratio=0.807+/-0.010 LOSE rSOL= 67.9% achSOL= 69.5% pred=  56.4 (-13.2%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=60 par=(1,1,2,2d=False) pack=(per_worker,per_worker_panel)
+  *s1  gen=  61.6 disp=  60.9 ratio=1.013+/-0.014 tie  rSOL= 85.4% achSOL= 87.5% pred=  56.3 ( +9.4%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s2  gen=  61.8 disp=  61.2 ratio=1.009+/-0.013 tie  rSOL= 85.6% achSOL= 87.7% pred=  56.3 ( +9.7%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s3  gen=  50.6 disp=  60.7 ratio=0.834+/-0.010 LOSE rSOL= 70.1% achSOL= 71.8% pred=  56.2 (-10.0%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,1,2,2d=False) pack=(per_worker,per_worker_panel)
+   s4  gen=  59.3 disp=  61.1 ratio=0.970+/-0.009 LOSE rSOL= 82.2% achSOL= 84.2% pred=  55.2 ( +7.5%) | 4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s5  gen=  58.4 disp=  60.8 ratio=0.962+/-0.017 LOSE rSOL= 81.0% achSOL= 83.0% pred=  55.2 ( +5.9%) | 4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+  SURPRISE: model surprise 20.3% on 512x512x512 f64: rank1=s0 meas=49.0 GF vs pred=56.4 GF (err=-13.2%, bn=L2_bw, cmp=3935198ns mem=4015736ns pa=206596ns pb=93389ns sync=550ns); winner=s1 meas=61.6 GF pred=56.3 GF (bn=L2_bw, regret=20.35%)
+
+[sq1024-f64] 1024x1024x1024 f64 | rank1=packed_gemm(4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=48 par=(1,2,1,2d=False) pack=(none,per_worker_panel))
+  winner=packed_gemm(4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=48 par=(1,2,1,2d=False) pack=(none,per_worker_panel)) | regret=0.00%
+  *s0  gen=  62.5 disp=  62.8 ratio=0.995+/-0.005 tie  rSOL= 95.5% achSOL= 97.8% pred=  57.7 ( +8.3%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=48 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s1  gen=  61.8 disp=  62.7 ratio=0.986+/-0.003 LOSE rSOL= 94.4% achSOL= 96.6% pred=  57.7 ( +7.0%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=48 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s2  gen=  59.3 disp=  62.9 ratio=0.943+/-0.008 LOSE rSOL= 90.6% achSOL= 92.8% pred=  56.4 ( +5.1%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s3  gen=  58.7 disp=  62.4 ratio=0.942+/-0.008 LOSE rSOL= 89.7% achSOL= 91.8% pred=  56.4 ( +4.1%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s4  gen=  62.1 disp=  62.5 ratio=0.994+/-0.012 tie  rSOL= 94.8% achSOL= 97.1% pred=  56.4 (+10.1%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel)
+   s5  gen=  61.8 disp=  62.9 ratio=0.983+/-0.007 LOSE rSOL= 94.4% achSOL= 96.7% pred=  56.4 ( +9.7%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel)
+  SURPRISE: model surprise 8.3% on 1024x1024x1024 f64: rank1=s0 meas=62.5 GF vs pred=57.7 GF (err=+8.3%, bn=L2_bw, cmp=32211991ns mem=33815445ns pa=0ns pb=489972ns sync=250ns); winner=s0 meas=62.5 GF pred=57.7 GF (bn=L2_bw, regret=0.00%)
+
+[sq256-f32] 256x256x256 f32 | rank1=pack_b_only_2d(6x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=128 par=(1,2,1,2d=True) pack=(none,per_worker_group))
+  winner=packed_gemm(4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=128 par=(1,2,1,2d=False) pack=(none,per_worker_panel)) | regret=2.60%
+   s0  gen= 130.3 disp= 139.0 ratio=0.938+/-0.020 LOSE rSOL= 89.8% achSOL= 90.6% pred= 127.1 ( +2.5%) | 6x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=128 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s1  gen= 129.6 disp= 136.6 ratio=0.944+/-0.099 tie  rSOL= 89.3% achSOL= 90.1% pred= 125.8 ( +3.1%) | 4x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=128 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s2  gen= 130.2 disp= 139.6 ratio=0.933+/-0.010 LOSE rSOL= 89.7% achSOL= 90.6% pred= 120.9 ( +7.7%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=128 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s3  gen= 129.3 disp= 140.3 ratio=0.922+/-0.013 LOSE rSOL= 89.1% achSOL= 89.9% pred= 120.9 ( +6.9%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=128 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s4  gen= 133.6 disp= 140.3 ratio=0.953+/-0.016 LOSE rSOL= 92.1% achSOL= 92.9% pred= 119.0 (+12.3%) | 4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=256 nc=120 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+  *s5  gen= 136.2 disp= 141.5 ratio=0.963+/-0.004 LOSE rSOL= 93.9% achSOL= 94.7% pred= 118.1 (+15.3%) | 4x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=128 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+  within_3pct: rank1_err=+2.5% regret=2.60%
+
+=== Haswell 2c Autotune Batch 2 (k=6, epochs=8, runs=10) ===
+
+[sq512-f32] 512x512x512 f32 | rank1=pack_b_only_2d(4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=48 par=(1,2,1,2d=True) pack=(none,per_worker_group))
+  winner=pack_b_only_2d(4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=48 par=(1,2,1,2d=True) pack=(none,per_worker_group)) | regret=0.00%
+  *s0  gen= 130.7 disp= 129.9 ratio=1.006+/-0.012 tie  rSOL= 90.3% achSOL= 91.2% pred= 123.6 ( +5.8%) | 4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=48 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s1  gen= 123.1 disp= 130.0 ratio=0.947+/-0.016 LOSE rSOL= 85.1% achSOL= 85.9% pred= 123.4 ( -0.3%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s2  gen= 120.9 disp= 130.8 ratio=0.924+/-0.019 LOSE rSOL= 83.5% achSOL= 84.3% pred= 123.4 ( -2.0%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s3  gen= 128.1 disp= 128.3 ratio=0.999+/-0.022 tie  rSOL= 88.5% achSOL= 89.4% pred= 120.1 ( +6.7%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s4  gen= 129.9 disp= 130.1 ratio=0.998+/-0.016 tie  rSOL= 89.8% achSOL= 90.6% pred= 120.0 ( +8.2%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s5  gen= 121.9 disp= 128.5 ratio=0.949+/-0.014 LOSE rSOL= 84.2% achSOL= 85.0% pred= 119.9 ( +1.6%) | 6x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+  SURPRISE: model surprise 5.8% on 512x512x512 f32: rank1=s0 meas=130.7 GF vs pred=123.6 GF (err=+5.8%, bn=L2_bw, cmp=1921854ns mem=2003169ns pa=0ns pb=46027ns sync=250ns); winner=s0 meas=130.7 GF pred=123.6 GF (bn=L2_bw, regret=0.00%)
+
+[up-m512-f64] 512x2048x1024 f64 | rank1=packed_gemm(4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(none,per_worker_panel))
+  winner=packed_gemm(4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel)) | regret=0.05%
+   s0  gen=  59.9 disp=  59.4 ratio=1.008+/-0.006 tie  rSOL= 83.2% achSOL= 85.2% pred=  56.8 ( +5.5%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s1  gen=  58.8 disp=  59.3 ratio=0.993+/-0.007 tie  rSOL= 81.8% achSOL= 83.7% pred=  56.7 ( +3.8%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s2  gen=  59.3 disp=  59.8 ratio=0.992+/-0.013 tie  rSOL= 82.4% achSOL= 84.4% pred=  56.1 ( +5.7%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+  *s3  gen=  60.3 disp=  59.8 ratio=1.009+/-0.009 tie  rSOL= 83.8% achSOL= 85.8% pred=  56.1 ( +7.5%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel)
+   s4  gen=  58.4 disp=  60.1 ratio=0.972+/-0.005 LOSE rSOL= 81.2% achSOL= 83.1% pred=  56.1 ( +4.2%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s5  gen=  59.6 disp=  59.8 ratio=0.997+/-0.011 tie  rSOL= 82.9% achSOL= 84.9% pred=  56.0 ( +6.4%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel)
+  SURPRISE: model surprise 5.5% on 512x2048x1024 f64: rank1=s0 meas=59.9 GF vs pred=56.8 GF (err=+5.5%, bn=L2_bw, cmp=32574196ns mem=33136561ns pa=0ns pb=1126120ns sync=250ns); winner=s3 meas=60.3 GF pred=56.1 GF (bn=L2_bw, regret=0.05%)
+
+[box512-f32] 512x128x512 f32 | rank1=packed_gemm(6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel))
+  winner=pack_b_only_2d(4x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)) | regret=2.91%
+   s0  gen= 129.1 disp= 139.0 ratio=0.929+/-0.019 LOSE rSOL= 89.7% achSOL= 90.5% pred= 123.4 ( +4.6%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s1  gen= 125.7 disp= 137.9 ratio=0.911+/-0.027 LOSE rSOL= 87.3% achSOL= 88.1% pred= 123.4 ( +1.8%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s2  gen= 119.1 disp= 127.1 ratio=0.940+/-0.037 tie  rSOL= 82.7% achSOL= 83.5% pred= 122.1 ( -2.4%) | 6x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s3  gen= 107.6 disp= 119.6 ratio=0.900+/-0.025 LOSE rSOL= 74.8% achSOL= 75.5% pred= 119.1 ( -9.6%) | 4x(3Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=48 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+  *s4  gen= 132.8 disp= 138.8 ratio=0.957+/-0.007 LOSE rSOL= 92.2% achSOL= 93.1% pred= 118.0 (+12.5%) | 4x(2Z+0Y)x4 grid2d_rowblock/a_panel_major kc=512 nc=64 par=(1,2,1,2d=True) pack=(none,per_worker_group)
+   s5  gen= 118.4 disp= 137.7 ratio=0.860+/-0.033 LOSE rSOL= 82.2% achSOL= 83.0% pred= 117.3 ( +0.9%) | 4x(3Z+0Y)x4 grid2d_col/a_panel_major kc=512 nc=24 par=(1,2,1,2d=True) pack=(none,per_worker_panel)
+  SURPRISE: model surprise 4.6% on 512x128x512 f32: rank1=s0 meas=129.1 GF vs pred=123.4 GF (err=+4.6%, bn=L2_bw, cmp=481847ns mem=488711ns pa=0ns pb=10228ns sync=250ns); winner=s4 meas=132.8 GF pred=118.0 GF (bn=L2_bw, regret=2.91%)
+
+[prefill-f64] 96x2048x1024 f64 | rank1=packed_gemm(6x(2Z+0Y)x4 nc_kc_mc/b_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel))
+  winner=packed_gemm(6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)) | regret=3.12%
+   s0  gen=  54.9 disp=  54.0 ratio=1.017+/-0.009 tie  rSOL= 75.5% achSOL= 77.3% pred=  53.7 ( +2.3%) | 6x(2Z+0Y)x4 nc_kc_mc/b_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+  *s1  gen=  56.1 disp=  53.5 ratio=1.050+/-0.022 WIN  rSOL= 77.2% achSOL= 79.0% pred=  53.6 ( +4.6%) | 6x(2Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s2  gen=  54.9 disp=  53.8 ratio=1.022+/-0.015 tie  rSOL= 75.5% achSOL= 77.3% pred=  53.5 ( +2.6%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s3  gen=  52.9 disp=  53.3 ratio=0.992+/-0.014 tie  rSOL= 72.7% achSOL= 74.4% pred=  53.5 ( -1.2%) | 4x(3Z+0Y)x4 nc_kc_mc/b_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(none,per_worker_panel)
+   s4  gen=  54.0 disp=  54.0 ratio=1.000+/-0.024 tie  rSOL= 74.3% achSOL= 76.0% pred=  53.5 ( +0.9%) | 6x(2Z+0Y)x4 nc_kc_mc/b_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+   s5  gen=  54.9 disp=  54.7 ratio=1.004+/-0.019 tie  rSOL= 75.5% achSOL= 77.3% pred=  53.5 ( +2.7%) | 4x(3Z+0Y)x4 nc_kc_mc/a_panel_major kc=256 nc=96 par=(1,2,1,2d=False) pack=(shared,per_worker_panel)
+  SURPRISE: model surprise 3.1% on 96x2048x1024 f64: rank1=s0 meas=54.9 GF vs pred=53.7 GF (err=+2.3%, bn=L2_bw, cmp=5922581ns mem=6032744ns pa=58124ns pb=730779ns sync=550ns); winner=s1 meas=56.1 GF pred=53.6 GF (bn=L2_bw, regret=3.12%)

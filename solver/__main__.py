@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import sys
 
+from pathlib import Path
+
+from solver.autotune import WisdomCache, select_kernel
 from solver.benchmark_crossovers import compare_documented_tables, run_crossovers
 from solver.calibrate import calibrate_machine
+from solver.codegen import BenchSpec, can_emit, emit_bench_file, emit_kernel_fn, emit_module_header
 from solver.hardware import DType, get_preset
 from solver.optimize import generate_candidates, solve
 from solver.schedule import Problem
@@ -31,12 +35,19 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     s = b.schedule
     c = b.cost
     lb = res.lower_bound
+    ach = res.achievable_sol
     print(f"Machine: {hw.name} ({hw.cores} cores @ {hw.ghz:.3f} GHz, vec={hw.vec_regs}x{hw.vec_bytes}B)")
     print(f"Problem: {m}x{n}x{k} storage={dt.value} fast={args.fast}")
     print(
         f"SOL LB:  {lb.sol_gflops:.1f} GFLOPS ({lb.total_ns:.1f} ns, bound={lb.bound_by}, "
         f"engine={lb.engine}/{lb.compute_dtype.value})"
     )
+    if ach is not None:
+        pct_ach = 100.0 * (ach.achievable_total_ns / c.total_ns)
+        print(
+            f"Ach SOL: {ach.achievable_gflops:.1f} GFLOPS ({ach.achievable_total_ns:.1f} ns, "
+            f"bound={ach.bound_by}, best={pct_ach:.1f}% AchSOL)"
+        )
     print(
         f"Best:    {c.gflops:.1f} GFLOPS ({c.total_ns:.1f} ns, {c.pct_sol:.1f}% SOL, "
         f"{100.0*c.eta_peak:.1f}% peak, bottleneck={c.bottleneck})"
@@ -46,8 +57,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         f"tile={s.mr}x({s.nr_full_vecs}Z+{s.nr_half_vecs}Y) axis={s.vec_axis} ku={s.ku}"
     )
     print(
-        f"Blocking: kc={s.kc} mc={s.mc} nc={s.nc} order={s.loop_order} "
-        f"par=({s.pm},{s.pn},{s.pk},2d={s.grid_2d}) packA={s.pack_a} packB={s.pack_b} pf={s.sw_prefetch_b}"
+        f"Blocking: kc={s.kc} mc={s.mc} nc={s.nc} order={s.loop_order} sweep={s.sweep_order} "
+        f"par=({s.pm},{s.pn},{s.pk},2d={s.grid_2d}) launcher={s.launcher} "
+        f"packA={s.pack_a} packB={s.pack_b} pf={s.sw_prefetch_b}"
     )
     if res.verification is not None:
         print(
@@ -109,14 +121,72 @@ def _cmd_crossovers(_: argparse.Namespace) -> int:
     return 0 if passed >= len(res) - 2 else 1
 
 
-def _cmd_compare_doc(_: argparse.Namespace) -> int:
-    print(compare_documented_tables())
+def _cmd_compare_doc(args: argparse.Namespace) -> int:
+    print(compare_documented_tables(mode=args.mode))
     return 0
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     spec = calibrate_machine(args.out)
     print(spec.to_json())
+    return 0
+
+
+def _cmd_codegen(args: argparse.Namespace) -> int:
+    hw = get_preset(args.machine)
+    m, n, k = _parse_shape(args.shape)
+    dt = DType(args.dtype)
+    prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    res = solve(hw, prob, allow_amx=not args.no_amx, verify_with_z3=True, filter_fn=can_emit)
+    fn_name = f"gemm_{m}x{n}x{k}_{dt.value}"
+    if args.bench:
+        code = emit_bench_file([BenchSpec(name=f"{m}x{n}x{k}_{dt.value}", hw=hw, prob=prob, sched=res.best.schedule)])
+    else:
+        code = emit_module_header() + "\n" + emit_kernel_fn(hw, prob, res.best.schedule, fn_name)
+    if args.out is not None:
+        Path(args.out).write_text(code, encoding="utf-8")
+        print(f"wrote {args.out}")
+    else:
+        print(code)
+    return 0
+
+
+def _cmd_autotune(args: argparse.Namespace) -> int:
+    hw = get_preset(args.machine)
+    m, n, k = _parse_shape(args.shape)
+    dt = DType(args.dtype)
+    prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    cache = WisdomCache(args.cache) if args.cache is not None else None
+    at = select_kernel(
+        hw,
+        prob,
+        mode=args.mode,
+        k=args.k,
+        slack=args.slack,
+        cache=cache,
+        epochs=args.epochs,
+        runs=args.runs,
+        allow_amx=not args.no_amx,
+    )
+    ps = at.picked.schedule
+    print(
+        f"Mode={at.mode} picked={at.picked.kernel_name} engine={ps.engine}/{ps.compute_dtype.value} "
+        f"tile={ps.mr}x({ps.nr_full_vecs}Z+{ps.nr_half_vecs}Y) order={ps.loop_order}/{ps.sweep_order} "
+        f"kc={ps.kc} nc={ps.nc} par=({ps.pm},{ps.pn},{ps.pk},2d={ps.grid_2d}) "
+        f"pack=({ps.pack_a},{ps.pack_b}) pf={ps.sw_prefetch_b}"
+    )
+    print(f"Predicted: {at.picked.cost.gflops:.1f} GF ({at.picked.cost.pct_sol:.1f}% SOL) | regret={at.regret_pct:.2f}%")
+    if at.measured:
+        print("Shortlist measurements:")
+        for mc in at.measured:
+            print(
+                f"  {mc.name:4s} gen={mc.gen_gflops:7.1f} disp={mc.disp_gflops:7.1f} "
+                f"ratio={mc.ratio:.3f}+/-{mc.ratio_sd:.3f} {mc.verdict:4s} "
+                f"rSOL={mc.pct_roofline_sol:5.1f}% achSOL={mc.pct_achievable_sol:5.1f}% "
+                f"pred={mc.pred_gflops:7.1f} ({mc.model_err_pct:+.1f}%)"
+            )
+    if at.surprise_detail is not None:
+        print(f"SURPRISE: {at.surprise_detail}")
     return 0
 
 
@@ -142,11 +212,38 @@ def main(argv: list[str] | None = None) -> int:
     p_x.set_defaults(func=_cmd_crossovers)
 
     p_doc = sub.add_parser("compare-doc", help="Compare zero-fit predictions to docs/SOL.md")
+    p_doc.add_argument("--mode", default="optimal", choices=["repo", "optimal", "both"])
     p_doc.set_defaults(func=_cmd_compare_doc)
 
     p_cal = sub.add_parser("calibrate", help="Run C microbenchmark probe on this host")
     p_cal.add_argument("--out", default=None)
     p_cal.set_defaults(func=_cmd_calibrate)
+
+    p_cg = sub.add_parser("codegen", help="Emit standalone Mojo GEMM kernel or benchmark")
+    p_cg.add_argument("--machine", default="granite_rapids_4c")
+    p_cg.add_argument("--shape", required=True)
+    p_cg.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
+    p_cg.add_argument("--fast", action="store_true")
+    p_cg.add_argument("--no-amx", action="store_true")
+    p_cg.add_argument("--cold-pool", action="store_true")
+    p_cg.add_argument("--bench", action="store_true")
+    p_cg.add_argument("--out", default=None)
+    p_cg.set_defaults(func=_cmd_codegen)
+
+    p_at = sub.add_parser("autotune", help="Run zero-shot or diverse-shortlist autotuning")
+    p_at.add_argument("--machine", default="granite_rapids_4c")
+    p_at.add_argument("--shape", required=True)
+    p_at.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
+    p_at.add_argument("--fast", action="store_true")
+    p_at.add_argument("--no-amx", action="store_true")
+    p_at.add_argument("--cold-pool", action="store_true")
+    p_at.add_argument("--mode", default="autotune", choices=["zero-shot", "autotune"])
+    p_at.add_argument("--k", type=int, default=8)
+    p_at.add_argument("--slack", type=float, default=0.15)
+    p_at.add_argument("--epochs", type=int, default=5)
+    p_at.add_argument("--runs", type=int, default=8)
+    p_at.add_argument("--cache", default=None)
+    p_at.set_defaults(func=_cmd_autotune)
 
     args = parser.parse_args(argv)
     return args.func(args)

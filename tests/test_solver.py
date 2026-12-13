@@ -392,6 +392,7 @@ def test_live_calibration_and_json_roundtrip(tmp_path: Path) -> None:
         ["verify", "--machine", "haswell_2c"],
         ["crossovers"],
         ["compare-doc"],
+        ["codegen", "--machine", "haswell_2c", "--shape", "96x256x128", "--dtype", "f64"],
     ],
 )
 def test_cli_subcommands(cli_args: list[str]) -> None:
@@ -404,3 +405,280 @@ def test_cli_subcommands(cli_args: list[str]) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+def test_hardware_spec_from_dict_backward_compatible() -> None:
+    """Loading legacy hardware JSON without new optional fields fills sensible defaults."""
+    gnr = granite_rapids_4c()
+    d = gnr.to_dict()
+    for field in ("tile_efficiency_f32", "tile_call_oh_cy", "coherency_handoff_bpc"):
+        d.pop(field, None)
+    d["l1"].pop("knee_frac", None)
+    d["l2"].pop("knee_frac", None)
+    d["sync"].pop("parallelize_ns", None)
+    assert d["amx"] is not None
+    d["amx"].pop("store_narrow_cy", None)
+    d["amx"].pop("pack_b_cy_per_line", None)
+
+    restored = HardwareSpec.from_dict(d)
+    assert restored.cores == gnr.cores
+    assert restored.amx is not None
+    assert restored.amx.store_narrow_cy == 0.0
+    assert restored.amx.pack_b_cy_per_line == 0.0
+    assert restored.coherency_handoff_bpc == 0.0
+
+
+def test_achievable_sol_respects_roofline_and_amx_load_gap() -> None:
+    """Achievable SOL stays at or below roofline SOL and models AMX tile load serialization."""
+    from solver.lower_bound import compute_achievable_sol, compute_lower_bound
+
+    gnr = granite_rapids_4c()
+    p_f64 = Problem(512, 512, 512, DType.F64)
+    lb_f64 = compute_lower_bound(gnr, p_f64)
+    ach_f64 = compute_achievable_sol(gnr, p_f64)
+    assert ach_f64.achievable_gflops <= lb_f64.sol_gflops + 1e-9
+
+    p_bf16 = Problem(512, 512, 512, DType.BF16, DType.BF16)
+    lb_amx = compute_lower_bound(gnr, p_bf16, engine="amx", compute_dtype=DType.BF16)
+    ach_amx = compute_achievable_sol(gnr, p_bf16, engine="amx", compute_dtype=DType.BF16)
+    assert ach_amx.achievable_gflops < lb_amx.sol_gflops
+
+
+def test_sweep_order_changes_l1_l2_working_sets() -> None:
+    """Panel-major sweep ordering changes L1/L2 miss volume in nc_kc_mc."""
+    from dataclasses import replace
+
+    from solver.cost_model import evaluate
+
+    gnr = granite_rapids_4c()
+    prob = Problem(512, 1024, 512, DType.F64)
+    sched_a = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=64,
+        mc=512,
+        nc=128,
+        loop_order="nc_kc_mc",
+        pm=1,
+        pn=4,
+        pk=1,
+        pack_a="none",
+        pack_b="per_worker_panel",
+        sweep_order="a_panel_major",
+    )
+    sched_b = replace(sched_a, sweep_order="b_panel_major")
+    cost_a = evaluate(gnr, prob, sched_a)
+    cost_b = evaluate(gnr, prob, sched_b)
+    assert cost_a.feasible and cost_b.feasible
+    assert cost_a.q_l2_bytes != cost_b.q_l2_bytes
+
+
+def test_coherency_handoff_penalizes_shared_pack_a() -> None:
+    """Shared packed A pays Modified-to-Shared coherency handoff across cores."""
+    from dataclasses import replace
+
+    from solver.cost_model import evaluate
+
+    gnr = granite_rapids_4c()
+    prob = Problem(512, 512, 512, DType.F32)
+    sched_shared = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=512,
+        mc=48,
+        nc=64,
+        loop_order="nc_kc_mc",
+        pm=1,
+        pn=4,
+        pk=1,
+        pack_a="shared",
+        pack_b="per_worker_panel",
+    )
+    slow_coh = replace(gnr, coherency_handoff_bpc=2.0)
+    assert evaluate(slow_coh, prob, sched_shared).total_ns > evaluate(gnr, prob, sched_shared).total_ns
+
+
+def test_sw_prefetch_b_gives_no_credit_for_single_slab() -> None:
+    """When workers process a single B slab, sw_prefetch_b saves zero cycles."""
+    from dataclasses import replace
+
+    from solver.cost_model import evaluate
+
+    gnr = granite_rapids_4c()
+    prob = Problem(512, 128, 1024, DType.F64)
+    sched_off = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=512,
+        mc=512,
+        nc=32,
+        loop_order="nc_kc_mc",
+        pm=1,
+        pn=4,
+        pk=1,
+        pack_a="per_worker",
+        pack_b="per_worker_panel",
+        sw_prefetch_b=False,
+    )
+    sched_on = replace(sched_off, sw_prefetch_b=True)
+    cost_off = evaluate(gnr, prob, sched_off)
+    cost_on = evaluate(gnr, prob, sched_on)
+    assert cost_on.memory_cycles >= cost_off.memory_cycles
+
+
+def test_active_streams_prefetcher_limit_sensitivity() -> None:
+    """Strided row walks charge finer page hops when active streams exceed L2 stream count."""
+    from dataclasses import replace
+
+    from solver.cost_model import evaluate
+
+    live_path = REPO_ROOT / "scratch/machine/haswell_2c_live.json"
+    hw = HardwareSpec.from_json(live_path) if live_path.exists() else replace(
+        haswell_2c(),
+        l3=replace(haswell_2c().l3, hop_cycles=33.0, hop_line_cycles=4.0),
+        dram=replace(haswell_2c().dram, hop_cycles=10.0, hop_line_cycles=21.0),
+    )
+    prob = Problem(4096, 1024, 256, DType.F64)
+    sched = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=4,
+        nr_full_vecs=3,
+        ku=2,
+        kc=12,
+        mc=4096,
+        nc=48,
+        loop_order="kc_mc_nc",
+        pm=1,
+        pn=2,
+        pk=1,
+        pack_a="none",
+        pack_b="none",
+    )
+    hw_few = replace(hw, l2=replace(hw.l2, prefetch_streams=8))
+    hw_many = replace(hw, l2=replace(hw.l2, prefetch_streams=32))
+    assert evaluate(hw_few, prob, sched).memory_cycles > evaluate(hw_many, prob, sched).memory_cycles
+
+
+def test_lane_waste_and_dead_halfvec_feasibility() -> None:
+    """Feasibility rejects oversized SIMD widths for narrow N and dead half-vectors."""
+    gnr = granite_rapids_4c()
+
+    narrow_n = Problem(128, 1, 128, DType.F32)
+    bad_width = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        vec_axis="n",
+        mr=6,
+        nr_full_vecs=2,
+        nr_half_vecs=0,
+        ku=2,
+        kc=128,
+        mc=6,
+        nc=32,
+        loop_order="nc_kc_mc",
+        pm=1,
+        pn=1,
+        pk=1,
+        pack_a="none",
+        pack_b="per_worker_panel",
+    )
+    errs_width = check_feasibility(gnr, narrow_n, bad_width)
+    assert any("wastes empty vectors" in e for e in errs_width)
+
+    small_n = Problem(128, 8, 128, DType.F64)
+    bad_half = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        vec_axis="n",
+        mr=4,
+        nr_full_vecs=2,
+        nr_half_vecs=1,
+        ku=2,
+        kc=128,
+        mc=4,
+        nc=20,
+        loop_order="nc_kc_mc",
+        pm=1,
+        pn=1,
+        pk=1,
+        pack_a="none",
+        pack_b="per_worker_panel",
+    )
+    errs_half = check_feasibility(gnr, small_n, bad_half)
+    assert any("dead lanes" in e for e in errs_half)
+
+
+def test_select_diverse_shortlist_starts_with_rank1() -> None:
+    """Diverse shortlist keeps rank-1 first and returns distinct strategies within slack."""
+    from solver.optimize import select_diverse_shortlist
+
+    hsw = haswell_2c()
+    prob = Problem(512, 512, 512, DType.F64)
+    best_only = solve(hsw, prob, verify_with_z3=True)
+    shortlist = select_diverse_shortlist(hsw, prob, k=6, slack=0.15)
+    assert len(shortlist) >= 2
+    assert shortlist[0].schedule == best_only.best.schedule
+    assert len({c.schedule for c in shortlist}) == len(shortlist)
+
+
+def test_codegen_can_emit_and_mojo_syntax() -> None:
+    """Codegen emits valid Mojo across SIMD families and Granite Rapids AMX."""
+    from solver.codegen import can_emit, emit_kernel_fn
+
+    hsw = haswell_2c()
+    gnr = granite_rapids_4c()
+
+    simd_cases = [
+        ("k_rowdot", Problem(64, 2, 256, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, vec_axis="k", mr=4, nr_full_vecs=2, nr_half_vecs=0, ku=1, kc=256, mc=4, nc=2, loop_order="mc_kc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="transpose_cols")),
+        ("k_packed", Problem(256, 256, 256, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, nr_half_vecs=0, ku=2, kc=128, mc=32, nc=24, loop_order="nc_kc_mc", pm=1, pn=2, pk=1, pack_a="per_worker", pack_b="per_worker_panel")),
+        ("k_grid2d", Problem(128, 128, 128, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, nr_half_vecs=0, ku=2, kc=128, mc=128, nc=24, loop_order="grid2d_col", pm=1, pn=2, pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_panel")),
+        ("k_mckcnc", Problem(128, 64, 128, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, nr_half_vecs=0, ku=2, kc=64, mc=4, nc=64, loop_order="mc_kc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="shared_all")),
+        ("k_kcmcnc", Problem(128, 128, 128, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, nr_half_vecs=0, ku=2, kc=64, mc=128, nc=24, loop_order="kc_mc_nc", pm=1, pn=2, pk=1, pack_a="none", pack_b="none")),
+        ("k_ksplit", Problem(32, 32, 512, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, nr_half_vecs=0, ku=2, kc=256, mc=32, nc=32, loop_order="kc_mc_nc", pm=1, pn=1, pk=2, pack_a="none", pack_b="none")),
+    ]
+    for name, prob, sched in simd_cases:
+        assert can_emit(hsw, prob, sched), name
+        src = emit_kernel_fn(hsw, prob, sched, name)
+        assert f"def {name}(" in src
+        assert "Matrix[" in src
+
+    p_bf16 = Problem(512, 512, 512, DType.BF16)
+    s_bf16 = solve(gnr, p_bf16, verify_with_z3=True, filter_fn=can_emit).best.schedule
+    assert s_bf16.engine == "amx"
+    assert "llvm.x86.tdpbf16ps" in emit_kernel_fn(gnr, p_bf16, s_bf16, "k_amx_bf16")
+
+    p_f16 = Problem(512, 512, 512, DType.F16)
+    s_f16 = solve(gnr, p_f16, verify_with_z3=True, filter_fn=can_emit).best.schedule
+    assert s_f16.engine == "amx"
+    assert "llvm.x86.tdpfp16ps" in emit_kernel_fn(gnr, p_f16, s_f16, "k_amx_f16")
+
+
+def test_wisdom_cache_roundtrip_and_isolation(tmp_path: Path) -> None:
+    """WisdomCache persists schedules by hardware, shape, dtype, and precision flag."""
+    from solver.autotune import WisdomCache
+
+    cache_path = tmp_path / "wisdom.json"
+    cache = WisdomCache(cache_path)
+    s1 = Schedule(compute_dtype=DType.F32, mr=4, nr_full_vecs=3, kc=128)
+    s2 = Schedule(compute_dtype=DType.F32, mr=4, nr_full_vecs=2, kc=64)
+
+    p_acc = Problem(128, 128, 128, DType.F32, allow_fast=False)
+    p_fast = Problem(128, 128, 128, DType.F32, allow_fast=True)
+    cache.put("hsw", p_acc, s1, stats={"ratio": 1.01})
+    cache.put("hsw", p_fast, s2, stats={"ratio": 1.05})
+
+    reloaded = WisdomCache(cache_path)
+    assert reloaded.get("hsw", p_acc) == s1
+    assert reloaded.get("hsw", p_fast) == s2
+    assert reloaded.get("gnr", p_acc) is None
+

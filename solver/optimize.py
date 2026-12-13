@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable
 
 from solver.cost_model import CostBreakdown, evaluate
 from solver.hardware import DType, HardwareSpec
-from solver.lower_bound import LowerBound, compute_lower_bound
+from solver.lower_bound import AchievableSOL, LowerBound, compute_achievable_sol, compute_lower_bound
 from solver.schedule import (
     EngineKind,
     Problem,
@@ -50,6 +50,7 @@ class SolveResult:
     verification: VerificationReport | None
     evaluated_count: int
     pruned_count: int
+    achievable_sol: AchievableSOL | None = None
 
 
 def _ceildiv(a: int, b: int) -> int:
@@ -305,6 +306,7 @@ def generate_candidates(
                                         sw_prefetch_b=False,
                                         stage_c_f32=kc < k,
                                         sw_prefetch_a=pf_a,
+                                        launcher="serial" if pm * pn * pk == 1 else "spin_pool",
                                     )
                                     if s_grp not in seen:
                                         seen.add(s_grp)
@@ -329,6 +331,7 @@ def generate_candidates(
                                     pack_b=pb,  # type: ignore[arg-type]
                                     sw_prefetch_b=False,
                                     stage_c_f32=kc < k,
+                                    launcher="serial" if pm * pn * pk == 1 else "spin_pool",
                                 )
                                 if s not in seen:
                                     seen.add(s)
@@ -365,6 +368,7 @@ def generate_candidates(
                         pack_b="transpose_cols" if n > 1 else "none",
                         sw_prefetch_b=False,
                         stage_c_f32=False,
+                        launcher="serial" if pm == 1 else "spin_pool",
                     )
                     if s not in seen:
                         seen.add(s)
@@ -397,31 +401,39 @@ def generate_candidates(
                         for tn in tn_opts:
                             if tn < nr_cols:
                                 continue
+                            sweep_opts = (
+                                ("a_panel_major", "b_panel_major")
+                                if (tn > nr_cols and m > mr)
+                                else ("a_panel_major",)
+                            )
                             for pa, pf_b in ((pa, pf_b) for pa in pa_opts for pf_b in pf_opts):
-                                s = Schedule(
-                                    engine="simd",
-                                    compute_dtype=cdt,
-                                    vec_axis="n",
-                                    mr=mr,
-                                    nr_full_vecs=nv_f,
-                                    nr_half_vecs=nv_h,
-                                    ku=ku,
-                                    kc=kc,
-                                    mc=m,
-                                    nc=tn,
-                                    loop_order="nc_kc_mc",
-                                    pm=1,
-                                    pn=pn,
-                                    pk=1,
-                                    grid_2d=False,
-                                    pack_a=pa,  # type: ignore[arg-type]
-                                    pack_b="per_worker_panel",
-                                    sw_prefetch_b=pf_b,
-                                    stage_c_f32=(widen_needed and kc < k),
-                                )
-                                if s not in seen:
-                                    seen.add(s)
-                                    yield tile_lb, s
+                                for sw_ord in sweep_opts:
+                                    s = Schedule(
+                                        engine="simd",
+                                        compute_dtype=cdt,
+                                        vec_axis="n",
+                                        mr=mr,
+                                        nr_full_vecs=nv_f,
+                                        nr_half_vecs=nv_h,
+                                        ku=ku,
+                                        kc=kc,
+                                        mc=m,
+                                        nc=tn,
+                                        loop_order="nc_kc_mc",
+                                        pm=1,
+                                        pn=pn,
+                                        pk=1,
+                                        grid_2d=False,
+                                        pack_a=pa,  # type: ignore[arg-type]
+                                        pack_b="per_worker_panel",
+                                        sw_prefetch_b=pf_b,
+                                        stage_c_f32=(widen_needed and kc < k),
+                                        sweep_order=sw_ord,  # type: ignore[arg-type]
+                                        launcher="serial" if pn == 1 else "spin_pool",
+                                    )
+                                    if s not in seen:
+                                        seen.add(s)
+                                        yield tile_lb, s
 
                 # 2) 2D grid pack-B-only family (grid2d_col & grid2d_rowblock).
                 if grid_2d:
@@ -447,6 +459,7 @@ def generate_candidates(
                             pack_b="per_worker_group" if lo == "grid2d_rowblock" else "per_worker_panel",
                             sw_prefetch_b=False,
                             stage_c_f32=False,
+                            launcher="serial" if pm * pn == 1 else "spin_pool",
                         )
                         if s not in seen:
                             seen.add(s)
@@ -491,6 +504,7 @@ def generate_candidates(
                                 pack_b=pb,  # type: ignore[arg-type]
                                 sw_prefetch_b=False,
                                 stage_c_f32=False,
+                                launcher="serial" if pm == 1 else "spin_pool",
                             )
                             if s not in seen:
                                 seen.add(s)
@@ -531,6 +545,7 @@ def generate_candidates(
                                     pack_b="none",
                                     sw_prefetch_b=pf,
                                     stage_c_f32=False,
+                                    launcher="spin_pool",
                                 )
                                 if s not in seen:
                                     seen.add(s)
@@ -592,10 +607,104 @@ def generate_candidates(
                                 pack_b=pb,  # type: ignore[arg-type]
                                 sw_prefetch_b=pf_b,
                                 stage_c_f32=widen_needed,
+                                launcher="spin_pool",
                             )
                             if s not in seen:
                                 seen.add(s)
                                 yield tile_lb, s
+
+
+def _structural_family_key(s: Schedule) -> tuple:
+    return (
+        s.engine,
+        s.loop_order,
+        s.sweep_order,
+        s.pm,
+        s.pn,
+        s.pk,
+        s.grid_2d,
+        s.pack_a,
+        s.pack_b,
+        s.mr,
+        s.nr_full_vecs,
+        s.nr_half_vecs,
+        s.sw_prefetch_b,
+    )
+
+
+def select_diverse_shortlist(
+    hw: HardwareSpec,
+    prob: Problem,
+    k: int = 8,
+    slack: float = 0.15,
+    allow_amx: bool = True,
+    warm_inputs: bool = True,
+    filter_fn: Callable[[HardwareSpec, Problem, Schedule], bool] | None = None,
+) -> list[CandidateResult]:
+    """Select up to `k` fast, structurally diverse schedules near the optimum."""
+    raw = list(generate_candidates(hw, prob, allow_amx=allow_amx, use_z3_tiles=True))
+    raw.sort(key=lambda item: item[0])
+
+    evaluated_cands: list[CandidateResult] = []
+    best_ns = float("inf")
+
+    for cand_lb, sched in raw:
+        if cand_lb > best_ns * (1.0 + slack) and len(evaluated_cands) >= k:
+            continue
+        if check_feasibility(hw, prob, sched):
+            continue
+        if filter_fn is not None and not filter_fn(hw, prob, sched):
+            continue
+        cost = evaluate(hw, prob, sched, warm_inputs=warm_inputs)
+        if not cost.feasible:
+            continue
+        cand = CandidateResult(
+            schedule=sched,
+            cost=cost,
+            kernel_name=map_to_repo_kernel(hw, prob, sched),
+        )
+        evaluated_cands.append(cand)
+        if cost.total_ns < best_ns:
+            best_ns = cost.total_ns
+
+    assert evaluated_cands, f"no feasible schedule found for {prob} on {hw.name}"
+    evaluated_cands.sort(key=lambda c: c.cost.total_ns)
+
+    chosen: list[CandidateResult] = [evaluated_cands[0]]
+    first_sk = _structural_family_key(evaluated_cands[0].schedule)
+    seen_struct = {first_sk}
+    seen_blocking = {(first_sk, evaluated_cands[0].schedule.kc, evaluated_cands[0].schedule.nc)}
+    cutoff = evaluated_cands[0].cost.total_ns * (1.0 + slack)
+
+    for cand in evaluated_cands[1:]:
+        if len(chosen) >= k or cand.cost.total_ns > cutoff:
+            break
+        sk = _structural_family_key(cand.schedule)
+        if sk not in seen_struct:
+            chosen.append(cand)
+            seen_struct.add(sk)
+            seen_blocking.add((sk, cand.schedule.kc, cand.schedule.nc))
+
+    for cand in evaluated_cands[1:]:
+        if len(chosen) >= k or cand.cost.total_ns > cutoff:
+            break
+        sk = _structural_family_key(cand.schedule)
+        bk = (sk, cand.schedule.kc, cand.schedule.nc)
+        if bk not in seen_blocking:
+            chosen.append(cand)
+            seen_blocking.add(bk)
+
+    if len(chosen) < k:
+        for cand in evaluated_cands[1:]:
+            if len(chosen) >= k:
+                break
+            sk = _structural_family_key(cand.schedule)
+            bk = (sk, cand.schedule.kc, cand.schedule.nc)
+            if bk not in seen_blocking:
+                chosen.append(cand)
+                seen_blocking.add(bk)
+
+    return chosen
 
 
 def solve(
@@ -606,6 +715,7 @@ def solve(
     verify_with_z3: bool = True,
     warm_inputs: bool = True,
     repo_only: bool = False,
+    filter_fn: Callable[[HardwareSpec, Problem, Schedule], bool] | None = None,
 ) -> SolveResult:
     """Find the globally optimal Schedule for `(hw, prob)` via branch-and-bound."""
     modes = prob.legal_compute_modes(hw)
@@ -641,6 +751,8 @@ def solve(
             continue
         if check_feasibility(hw, prob, sched):
             continue
+        if filter_fn is not None and not filter_fn(hw, prob, sched):
+            continue
         kname = map_to_repo_kernel(hw, prob, sched)
         if repo_only and kname.startswith("NEW_KERNEL_CANDIDATE"):
             continue
@@ -666,6 +778,13 @@ def solve(
         if verify_with_z3
         else None
     )
+    achievable = compute_achievable_sol(
+        hw,
+        prob,
+        engine=best_cand.schedule.engine,
+        compute_dtype=best_cand.schedule.compute_dtype,
+        warm_inputs=warm_inputs,
+    )
 
     return SolveResult(
         problem=prob,
@@ -677,4 +796,5 @@ def solve(
         verification=verification,
         evaluated_count=evaluated,
         pruned_count=pruned,
+        achievable_sol=achievable,
     )

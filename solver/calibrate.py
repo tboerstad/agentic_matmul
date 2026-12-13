@@ -12,7 +12,10 @@ from solver.hardware import AmxSpec, CacheLevel, HardwareSpec, SyncSpec, TlbSpec
 _PROBE_SRC = Path(__file__).resolve().parent / "hw_probe.c"
 
 
-def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
+def calibrate_machine(
+    out_path: Path | str | None = None,
+    fork_warm_ns_override: float | None = None,
+) -> HardwareSpec:
     """Build and execute `hw_probe.c` with native ISA flags and return a `HardwareSpec`."""
     with tempfile.TemporaryDirectory() as tmp:
         bin_path = Path(tmp) / "hw_probe"
@@ -50,6 +53,8 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
                 tile_load_strided_bpc=float(amx_raw["load_l2_strided_bpc"]),
                 supports_bf16=True,
                 supports_fp16=bool(raw["has_amx_fp16"]),
+                store_narrow_cy=float(amx_raw.get("store_narrow_cy", 0.0)),
+                pack_b_cy_per_line=float(amx_raw.get("pack_b_cy_per_line", 0.0)),
             )
         else:
             amx_spec = AmxSpec(
@@ -62,12 +67,18 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
     l3_raw = raw["l3"]
     dram_raw = raw["dram"]
     hop_raw = raw.get("row_hop", {})
+    coherency_raw = raw.get("coherency", {})
     tlb_raw = raw["tlb"]
     sync_raw = raw["sync"]
 
     # Clamp private L1/L2 per-core bandwidth floor safely above read_sweep ILP limit.
     l1_bpc = max(float(l1_raw["bpc"]), float(vec_bytes) * 2.0)
     l2_bpc_1t = max(float(l2_raw["bpc_1t"]), float(l2_raw["bpc_all"]) / max(1, cores))
+    fork_warm = (
+        float(fork_warm_ns_override)
+        if fork_warm_ns_override is not None
+        else max(250.0, float(sync_raw["fork_warm_ns"]))
+    )
 
     spec = HardwareSpec(
         name=f"calibrated_{cores}c_{'avx512' if is_avx512 else 'avx2'}",
@@ -94,6 +105,7 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             latency_cycles=5.0 if is_avx512 else 4.0,
             write_allocate_factor=1.5,
             prefetch_streams=24 if is_avx512 else 16,
+            knee_frac=float(l1_raw.get("knee_frac", 0.0)),
         ),
         l2=CacheLevel(
             name="L2",
@@ -106,6 +118,7 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             latency_cycles=14.0 if is_avx512 else 12.0,
             write_allocate_factor=1.5,
             prefetch_streams=24 if is_avx512 else 16,
+            knee_frac=float(l2_raw.get("knee_frac", 0.0)),
         ),
         l3=CacheLevel(
             name="L3",
@@ -149,12 +162,16 @@ def calibrate_machine(out_path: Path | str | None = None) -> HardwareSpec:
             l2_miss_cycles=float(tlb_raw["l2_miss_cy"]),
         ),
         sync=SyncSpec(
-            fork_warm_ns=max(500.0, float(sync_raw["fork_warm_ns"])),
+            fork_warm_ns=fork_warm,
             fork_cold_ns=max(5000.0, float(sync_raw["fork_cold_ns"])),
-            phase_barrier_ns=max(400.0, 0.75 * float(sync_raw["fork_warm_ns"])),
+            phase_barrier_ns=max(300.0, 0.75 * fork_warm),
+            parallelize_ns=max(fork_warm, 6500.0),
         ),
         amx=amx_spec,
         tile_efficiency=max(0.5, min(1.0, float(raw.get("tile_eff", 1.0)))),
+        tile_efficiency_f32=max(0.5, min(1.0, float(raw["tile_eff_f32"]))) if "tile_eff_f32" in raw else 0.0,
+        tile_call_oh_cy=max(0.0, float(raw.get("tile_call_oh_cy", 0.0))),
+        coherency_handoff_bpc=max(0.0, float(coherency_raw.get("handoff_bpc", 0.0))),
     )
     if out_path is not None:
         spec.to_json(out_path)

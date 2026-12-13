@@ -149,3 +149,58 @@ def compute_lower_bound(
         sol_gflops=sol_gflops,
         bound_by=bound_by,
     )
+
+
+@dataclass(frozen=True)
+class AchievableSOL:
+    """Realistic ISA-achievable Speed of Light accounting for measured tile efficiency
+    and non-overlapping AMX tile loads, paired with the provable roofline bound."""
+
+    roofline: LowerBound
+    achievable_compute_cycles: float
+    achievable_total_cycles: float
+    achievable_total_ns: float
+    achievable_gflops: float
+    bound_by: str
+
+
+def compute_achievable_sol(
+    hw: HardwareSpec,
+    prob: Problem,
+    engine: EngineKind = "simd",
+    compute_dtype: DType | None = None,
+    warm_inputs: bool = True,
+) -> AchievableSOL:
+    """Compute realistic ISA-achievable SOL alongside the provable LowerBound."""
+    lb = compute_lower_bound(
+        hw, prob, engine=engine, compute_dtype=compute_dtype, warm_inputs=warm_inputs
+    )
+    flops = prob.flops()
+    if engine == "amx" and hw.amx is not None:
+        # Best-case 2x2 AMX tile step shares 2 A tiles + 2 B tiles (4096 B) across
+        # 4 tdp ops (= 1024 B/tdp) at the L1 tile load rate.
+        flops_per_tdp = 2.0 * hw.amx.tile_m * hw.amx.tile_n * hw.amx.k_elems
+        cycles_per_tdp = hw.amx.tdp_cycles + 1024.0 / max(1.0, hw.amx.tile_load_bpc)
+        ach_compute = flops / (float(hw.cores) * (flops_per_tdp / cycles_per_tdp))
+    else:
+        eff = max(0.5, min(1.0, hw.tile_efficiency_for(lb.compute_dtype)))
+        ach_compute = lb.compute_cycles / eff
+
+    candidates = [
+        ("compute", ach_compute),
+        ("L1", lb.l1_cycles),
+        ("L2", lb.l2_cycles),
+        ("L3", lb.l3_cycles),
+        ("DRAM", lb.dram_cycles),
+    ]
+    bound_by, total_cycles = max(candidates, key=lambda kv: kv[1])
+    total_ns = total_cycles / hw.ghz
+    ach_gf = flops / total_ns if total_ns > 0.0 else float("inf")
+    return AchievableSOL(
+        roofline=lb,
+        achievable_compute_cycles=ach_compute,
+        achievable_total_cycles=total_cycles,
+        achievable_total_ns=total_ns,
+        achievable_gflops=ach_gf,
+        bound_by=bound_by,
+    )
