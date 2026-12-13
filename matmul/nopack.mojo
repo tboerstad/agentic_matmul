@@ -427,11 +427,11 @@ def nopack_ncols_gemm[
 @no_inline
 def _zy_block[
     dtype: DType, R: Int, c_org: MutOrigin, a_org: ImmutOrigin, b_org: ImmutOrigin,
-    NZ: Int = 1,
+    NZ: Int = 1, ADT: DType = dtype, BDT: DType = dtype,
 ](
     c: Tile[dtype, c_org],
-    a: Tile[dtype, a_org],
-    b: Tile[dtype, b_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
     i: Int,
 ):
     """Rows [i, i+R) of a C with W < N <= 1.5 W (W the full vector width:
@@ -442,7 +442,10 @@ def _zy_block[
     vectors (one a quarter empty) cost. Columns 16..N-1 go through a lane
     mask when N < 24. With NZ full-width vectors per row (NZ = 2 for
     2W < N <= 2.5W) the half-width one covers columns NZ*W onward."""
-    comptime Z = simd_width_of[dtype]()
+    # f16 runs with A and B widened to f32 by the caller (ADT = BDT = f32)
+    # and accumulates in f32; f32 and f64 compute in their own dtype.
+    comptime CDT = DType.float32 if dtype == DType.float16 else dtype
+    comptime Z = simd_width_of[CDT]()
     comptime Y = Z // 2
     comptime ZW = NZ * Z
     var n = c.cols
@@ -451,41 +454,79 @@ def _zy_block[
     comptime for e in range(Y):
         lane[e] = Int32(e)
     var mask = lane.lt(SIMD[DType.int32, Y](Int32(n - ZW)))
-    var z = InlineArray[SIMD[dtype, Z], R * NZ](fill=0)
-    var y = InlineArray[SIMD[dtype, Y], R](fill=0)
+    var z = InlineArray[SIMD[CDT, Z], R * NZ](fill=0)
+    var y = InlineArray[SIMD[CDT, Y], R](fill=0)
     for p in range(k):
         var bp = b.addr(p, 0)
-        var bz = InlineArray[SIMD[dtype, Z], NZ](fill=0)
+        var bz = InlineArray[SIMD[CDT, Z], NZ](fill=0)
         comptime for v in range(NZ):
-            bz[v] = bp.load[width=Z](v * Z)
-        var by = masked_load[Y](bp + ZW, mask, SIMD[dtype, Y](0))
+            bz[v] = bp.load[width=Z](v * Z).cast[CDT]()
+        var by = masked_load[Y](bp + ZW, mask, SIMD[BDT, Y](0)).cast[CDT]()
         var ap = a.addr(i, p)
         comptime for r in range(R):
-            var av = ap[r * a.stride]
+            var av = ap[r * a.stride].cast[CDT]()
             comptime for v in range(NZ):
-                z[r * NZ + v] = SIMD[dtype, Z](av).fma(bz[v], z[r * NZ + v])
-            y[r] = SIMD[dtype, Y](av).fma(by, y[r])
+                z[r * NZ + v] = SIMD[CDT, Z](av).fma(bz[v], z[r * NZ + v])
+            y[r] = SIMD[CDT, Y](av).fma(by, y[r])
     comptime for r in range(R):
         var cp = c.addr(i + r, 0)
         comptime for v in range(NZ):
-            cp.store(offset=v * Z, val=z[r * NZ + v])
-        masked_store[Y](y[r], cp + ZW, mask)
+            cp.store(offset=v * Z, val=z[r * NZ + v].cast[dtype]())
+        masked_store[Y](y[r].cast[dtype](), cp + ZW, mask)
 
 
-def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1](
+def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
     mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]
 ):
-    """M-parallel no-pack GEMM for f32 (dtype must be f32; generic only so
-    dispatch can call it from its dtype-generic body) with 16 < N <= 24 on the mixed
-    16 + 8 lane tile of `_zy_block` (dispatch's thin-N route). Row bands as
-    in `nopack_gemm`; the band's last short block runs on a tile of its own
-    height."""
+    """M-parallel no-pack GEMM on the mixed full + half vector tile of
+    `_zy_block` (dispatch's thin-N route: f32 16 < N <= 24 or 32 < N <= 40,
+    f64 at half those widths). Row bands as in `nopack_gemm`; the band's
+    last short block runs on a tile of its own height. f16 runs with WIDEN:
+    each worker widens its rows of A and all of B to f32 first."""
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
     var m = a_view.rows
     var num_workers = num_physical_cores()
     var rows_per = ceildiv(m, num_workers)
+    comptime if WIDEN:
+        # f16: each worker widens its band of A and a private copy of all
+        # of B to f32 first, as `nopack_gemm` does, so the tile loads and
+        # broadcasts f32.
+        var k = a_view.cols
+        var n = b_view.cols
+        var b_len = (k * n + 15) // 16 * 16
+        var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
+        var aw = scratch.ptr.bitcast[Float32]()
+        var bw0 = aw + m * k
+
+        def wworker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read n, read k, read rows_per, read aw, read bw0, read b_len}:
+            var i0 = worker_id * rows_per
+            var i1 = min(m, i0 + rows_per)
+            if i1 <= i0:
+                return
+            _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
+            var at = Tile(aw.as_immutable(), m, k, k)
+            var bp = bw0 + worker_id * b_len
+            _widen_a_into(b_view, 0, k, bp)
+            var bt = Tile(bp.as_immutable(), k, n, n)
+            for i in range(i0, i1, R):
+                var r = min(R, i1 - i)
+                if r == R:
+                    _zy_block[
+                        dtype, R, NZ=NZ, ADT=DType.float32, BDT=DType.float32
+                    ](c_view, at, bt, i)
+                else:
+                    comptime for t in range(1, R):
+                        if r == t:
+                            _zy_block[
+                                dtype, t, NZ=NZ, ADT=DType.float32,
+                                BDT=DType.float32,
+                            ](c_view, at, bt, i)
+
+        fork_join(wworker, num_workers)
+        scratch.release()
+        return
 
     def worker(worker_id: Int) {read c_view, read a_view, read b_view, read m, read rows_per}:
         var i0 = worker_id * rows_per

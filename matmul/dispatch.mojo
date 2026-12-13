@@ -1010,6 +1010,23 @@ def matmul_dispatch[
     # 0.68x), and so did N under 96 (130x93x1420 0.90x).
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
         if m * n * k >= (1 << 19):
+            # 17-24 and 33-40 columns on the f32 thin tiles (16 + 8 lanes per
+            # row, or two full vectors and a half one) with A and B widened
+            # per worker: 500x17x500 1.56x, 1000x24x300 1.41x, 64x40x800
+            # 1.43x, 256x18x256 1.31x, 229x24x167 1.25x,
+            # 4000x40x300 1.23x, 1000x33x1000 1.22x. Under 64 rows the band
+            # per worker is too thin (32x24x700 0.87x, 40x40x500 0.81x,
+            # 16x24x1000 0.71x), and from K = 1024
+            # the K split routes win (128x24x1100 0.86x, 3000x24x5000 0.85x).
+            if (
+                simd_width_of[DType.float32]() == 16
+                and m >= 64 and k < 1024 and (16 < n <= 24 or 32 < n <= 40)
+            ):
+                if n <= 24:
+                    nopack_zy_gemm[dtype, 12, WIDEN=True](c, a, b)
+                else:
+                    nopack_zy_gemm[dtype, 9, NZ=2, WIDEN=True](c, a, b)
+                return
             if (
                 8 <= m <= 64
                 and n >= (128 if m < 64 else 192)
