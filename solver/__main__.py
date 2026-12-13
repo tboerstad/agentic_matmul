@@ -10,7 +10,14 @@ from pathlib import Path
 from solver.autotune import WisdomCache, select_kernel
 from solver.benchmark_crossovers import compare_documented_tables, run_crossovers
 from solver.calibrate import calibrate_machine
-from solver.codegen import BenchSpec, can_emit, emit_bench_file, emit_kernel_fn, emit_module_header
+from solver.codegen import (
+    BenchSpec,
+    can_emit,
+    emit_adaptive_kernel,
+    emit_bench_file,
+    emit_kernel_fn,
+    emit_module_header,
+)
 from solver.hardware import DType, get_preset
 from solver.optimize import generate_candidates, solve
 from solver.schedule import Problem
@@ -29,7 +36,14 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     m, n, k = _parse_shape(args.shape)
     dt = DType(args.dtype)
     prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
-    res = solve(hw, prob, top_k=args.top, allow_amx=not args.no_amx, verify_with_z3=True)
+    res = solve(
+        hw,
+        prob,
+        top_k=args.top,
+        allow_amx=not args.no_amx,
+        verify_with_z3=True,
+        policy=args.policy,
+    )
 
     b = res.best
     s = b.schedule
@@ -37,6 +51,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     lb = res.lower_bound
     ach = res.achievable_sol
     print(f"Machine: {hw.name} ({hw.cores} cores @ {hw.ghz:.3f} GHz, vec={hw.vec_regs}x{hw.vec_bytes}B)")
+    print(f"Policy:  {res.policy_used} (fingerprint={hw.fingerprint()}, worst_case_regret={res.worst_case_regret_pct:.2f}%)")
     print(f"Problem: {m}x{n}x{k} storage={dt.value} fast={args.fast}")
     print(
         f"SOL LB:  {lb.sol_gflops:.1f} GFLOPS ({lb.total_ns:.1f} ns, bound={lb.bound_by}, "
@@ -127,7 +142,7 @@ def _cmd_compare_doc(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    spec = calibrate_machine(args.out)
+    spec = calibrate_machine(args.out, samples=args.samples)
     print(spec.to_json())
     return 0
 
@@ -137,10 +152,21 @@ def _cmd_codegen(args: argparse.Namespace) -> int:
     m, n, k = _parse_shape(args.shape)
     dt = DType(args.dtype)
     prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
-    res = solve(hw, prob, allow_amx=not args.no_amx, verify_with_z3=True, filter_fn=can_emit)
+    res = solve(
+        hw,
+        prob,
+        allow_amx=not args.no_amx,
+        verify_with_z3=True,
+        filter_fn=can_emit,
+        policy=args.policy,
+    )
     fn_name = f"gemm_{m}x{n}x{k}_{dt.value}"
     if args.bench:
         code = emit_bench_file([BenchSpec(name=f"{m}x{n}x{k}_{dt.value}", hw=hw, prob=prob, sched=res.best.schedule)])
+    elif args.adaptive:
+        safe_s = res.contended_best.schedule if res.contended_best is not None else res.best.schedule
+        fast_s = res.quiet_best.schedule if res.quiet_best is not None else res.best.schedule
+        code = emit_module_header() + "\n" + emit_adaptive_kernel(hw, prob, safe_s, fast_s, fn_name)
     else:
         code = emit_module_header() + "\n" + emit_kernel_fn(hw, prob, res.best.schedule, fn_name)
     if args.out is not None:
@@ -167,8 +193,13 @@ def _cmd_autotune(args: argparse.Namespace) -> int:
         epochs=args.epochs,
         runs=args.runs,
         allow_amx=not args.no_amx,
+        policy=args.policy,
     )
     ps = at.picked.schedule
+    print(
+        f"Policy: {at.policy_used} (fingerprint={hw.fingerprint()}, "
+        f"confident={at.confident}, cached={at.cached_written})"
+    )
     print(
         f"Mode={at.mode} picked={at.picked.kernel_name} engine={ps.engine}/{ps.compute_dtype.value} "
         f"tile={ps.mr}x({ps.nr_full_vecs}Z+{ps.nr_half_vecs}Y) order={ps.loop_order}/{ps.sweep_order} "
@@ -179,11 +210,12 @@ def _cmd_autotune(args: argparse.Namespace) -> int:
     if at.measured:
         print("Shortlist measurements:")
         for mc in at.measured:
+            rel_txt = f" rel={mc.rel_score:.3f}+/-{mc.rel_sd:.3f}" if mc.rel_score > 0.0 else ""
             print(
                 f"  {mc.name:4s} gen={mc.gen_gflops:7.1f} disp={mc.disp_gflops:7.1f} "
                 f"ratio={mc.ratio:.3f}+/-{mc.ratio_sd:.3f} {mc.verdict:4s} "
                 f"rSOL={mc.pct_roofline_sol:5.1f}% achSOL={mc.pct_achievable_sol:5.1f}% "
-                f"pred={mc.pred_gflops:7.1f} ({mc.model_err_pct:+.1f}%)"
+                f"pred={mc.pred_gflops:7.1f} ({mc.model_err_pct:+.1f}%){rel_txt}"
             )
     if at.surprise_detail is not None:
         print(f"SURPRISE: {at.surprise_detail}")
@@ -201,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--fast", action="store_true")
     p_solve.add_argument("--no-amx", action="store_true")
     p_solve.add_argument("--cold-pool", action="store_true")
+    p_solve.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
     p_solve.add_argument("--top", type=int, default=5)
     p_solve.set_defaults(func=_cmd_solve)
 
@@ -217,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cal = sub.add_parser("calibrate", help="Run C microbenchmark probe on this host")
     p_cal.add_argument("--out", default=None)
+    p_cal.add_argument("--samples", type=int, default=1)
     p_cal.set_defaults(func=_cmd_calibrate)
 
     p_cg = sub.add_parser("codegen", help="Emit standalone Mojo GEMM kernel or benchmark")
@@ -226,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.add_argument("--fast", action="store_true")
     p_cg.add_argument("--no-amx", action="store_true")
     p_cg.add_argument("--cold-pool", action="store_true")
+    p_cg.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
+    p_cg.add_argument("--adaptive", action="store_true")
     p_cg.add_argument("--bench", action="store_true")
     p_cg.add_argument("--out", default=None)
     p_cg.set_defaults(func=_cmd_codegen)
@@ -237,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     p_at.add_argument("--fast", action="store_true")
     p_at.add_argument("--no-amx", action="store_true")
     p_at.add_argument("--cold-pool", action="store_true")
+    p_at.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
     p_at.add_argument("--mode", default="autotune", choices=["zero-shot", "autotune"])
     p_at.add_argument("--k", type=int, default=8)
     p_at.add_argument("--slack", type=float, default=0.15)

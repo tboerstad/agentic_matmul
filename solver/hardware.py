@@ -10,7 +10,7 @@ true architectural Speed of Light (SOL).
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -128,6 +128,18 @@ class SyncSpec:
 
 
 @dataclass(frozen=True)
+class HostProfile:
+    """Static CPU identity and observed host stability telemetry."""
+
+    is_virtualized: bool = False
+    cpu_vendor: str = ""
+    cpu_signature: int = 0
+    cpuid_l3_bytes: int = 0
+    ghz_spread_pct: float = 0.0
+    l3_retention: float = 1.0
+
+
+@dataclass(frozen=True)
 class HardwareSpec:
     """Complete architectural machine specification."""
 
@@ -159,6 +171,33 @@ class HardwareSpec:
     tile_call_oh_cy: float = 0.0
     # Cross-core Modified->Shared cache-line handoff rate in bytes per cycle per reader.
     coherency_handoff_bpc: float = 0.0
+    host: HostProfile = HostProfile()
+
+    @property
+    def is_noisy_host(self) -> bool:
+        """True when running under a hypervisor or exhibiting significant clock or L3 drift."""
+        return (
+            self.host.is_virtualized
+            or self.host.ghz_spread_pct >= 5.0
+            or self.host.l3_retention < 0.80
+        )
+
+    def fingerprint(self) -> str:
+        """Deterministic static microarchitecture key for WisdomCache isolation."""
+        isa = "avx512" if self.vec_bytes >= 64 else "avx2"
+        if self.amx is not None:
+            amx_tag = "amx16" if self.amx.supports_fp16 else "amx"
+        else:
+            amx_tag = "noamx"
+        env_tag = "vm" if self.host.is_virtualized else "bm"
+        l1k = self.l1.capacity_bytes // 1024
+        l2k = self.l2.capacity_bytes // 1024
+        if self.host.cpu_signature != 0:
+            vendor = self.host.cpu_vendor or "x86"
+            prefix = f"{vendor}_{self.host.cpu_signature:x}"
+        else:
+            prefix = self.name
+        return f"{prefix}_{self.cores}c_{isa}_{amx_tag}_l1k{l1k}_l2k{l2k}_{env_tag}"
 
     def lanes(self, dtype: DType) -> int:
         return self.vec_bytes // dtype.bytes
@@ -223,6 +262,7 @@ class HardwareSpec:
     @classmethod
     def from_dict(cls, data: dict) -> HardwareSpec:
         amx_data = data.get("amx")
+        host_data = data.get("host")
         return cls(
             name=data["name"],
             cores=int(data["cores"]),
@@ -248,6 +288,7 @@ class HardwareSpec:
             tile_efficiency_f32=float(data.get("tile_efficiency_f32", 0.0)),
             tile_call_oh_cy=float(data.get("tile_call_oh_cy", 0.0)),
             coherency_handoff_bpc=float(data.get("coherency_handoff_bpc", 0.0)),
+            host=HostProfile(**host_data) if host_data is not None else HostProfile(),
         )
 
     @classmethod
@@ -366,24 +407,11 @@ def granite_rapids_4c_no_amx_fp16() -> HardwareSpec:
     """Sapphire/Emerald Rapids class: AMX-BF16 present, no AMX-FP16 or AVX-512 FP16."""
     base = granite_rapids_4c()
     assert base.amx is not None
-    return HardwareSpec(
-        **{
-            **base.to_dict(),
-            "name": "emerald_rapids_4c",
-            "has_avx512_fp16": False,
-            "amx": AmxSpec(
-                **{
-                    **asdict(base.amx),
-                    "supports_fp16": False,
-                }
-            ),
-            "l1": CacheLevel(**base.l1.__dict__),
-            "l2": CacheLevel(**base.l2.__dict__),
-            "l3": CacheLevel(**base.l3.__dict__),
-            "dram": CacheLevel(**base.dram.__dict__),
-            "tlb": TlbSpec(**base.tlb.__dict__),
-            "sync": SyncSpec(**base.sync.__dict__),
-        }
+    return replace(
+        base,
+        name="emerald_rapids_4c",
+        has_avx512_fp16=False,
+        amx=replace(base.amx, supports_fp16=False),
     )
 
 

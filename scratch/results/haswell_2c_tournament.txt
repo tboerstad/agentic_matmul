@@ -1,0 +1,59 @@
+=== 256x256x256 f64 ===
+Policy: robust (fingerprint=GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm, confident=False, cached=False)
+Mode=autotune picked=pack_b_only_2d engine=simd/f64 tile=4x(3Z+0Y) order=grid2d_rowblock/a_panel_major kc=256 nc=60 par=(1,2,1,2d=True) pack=(none,per_worker_group) pf=False
+Predicted: 62.7 GF (75.6% SOL) | regret=20.33%
+Shortlist measurements:
+  s0   gen=   52.6 disp=   56.4 ratio=0.943+/-0.140 tie  rSOL= 63.9% achSOL= 65.8% pred=   65.8 (-20.0%) rel=0.748+/-0.138
+  s1   gen=   57.1 disp=   56.4 ratio=1.016+/-0.142 tie  rSOL= 69.3% achSOL= 71.4% pred=   65.7 (-13.2%) rel=0.805+/-0.121
+  s2   gen=   60.6 disp=   56.4 ratio=1.089+/-0.208 tie  rSOL= 73.6% achSOL= 75.8% pred=   63.8 (-5.0%) rel=0.855+/-0.124
+  s3   gen=   62.9 disp=   56.4 ratio=1.130+/-0.229 tie  rSOL= 76.3% achSOL= 78.7% pred=   63.7 (-1.4%) rel=0.886+/-0.128
+  s4   gen=   66.7 disp=   56.4 ratio=1.192+/-0.182 tie  rSOL= 80.9% achSOL= 83.4% pred=   62.7 (+6.3%) rel=0.939+/-0.108
+  s5   gen=   53.7 disp=   56.4 ratio=0.952+/-0.032 tie  rSOL= 65.2% achSOL= 67.2% pred=   62.0 (-13.4%) rel=0.758+/-0.099
+SURPRISE: model surprise 20.3% on 256x256x256 f64: rank1=s0 meas=52.6 GF vs pred=65.8 GF (err=-20.0%, bn=L2_bw, cmp=427720ns mem=441858ns pa=0ns pb=17847ns sync=250ns); winner=s4 meas=66.7 GF pred=62.7 GF (bn=L2_bw, regret=20.33%)
+=== 512x512x512 f64 ===
+Policy: robust (fingerprint=GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm, confident=True, cached=True)
+Mode=autotune picked=packed_gemm engine=simd/f64 tile=6x(2Z+0Y) order=nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel) pf=True
+Predicted: 64.7 GF (78.1% SOL) | regret=20.28%
+Shortlist measurements:
+  s0   gen=   53.6 disp=   67.9 ratio=0.789+/-0.013 LOSE rSOL= 64.5% achSOL= 66.4% pred=   65.1 (-17.6%) rel=0.795+/-0.025
+  s1   gen=   66.5 disp=   67.9 ratio=0.979+/-0.030 tie  rSOL= 80.0% achSOL= 82.4% pred=   64.8 (+2.6%) rel=0.986+/-0.019
+  s2   gen=   67.2 disp=   67.9 ratio=0.991+/-0.024 tie  rSOL= 80.9% achSOL= 83.4% pred=   64.7 (+3.9%) rel=0.997+/-0.006
+  s3   gen=   55.3 disp=   67.9 ratio=0.815+/-0.019 LOSE rSOL= 66.6% achSOL= 68.6% pred=   64.7 (-14.4%) rel=0.821+/-0.031
+  s4   gen=   63.6 disp=   67.9 ratio=0.937+/-0.022 LOSE rSOL= 76.6% achSOL= 78.9% pred=   63.0 (+1.0%) rel=0.944+/-0.028
+  s5   gen=   63.3 disp=   67.9 ratio=0.933+/-0.026 LOSE rSOL= 76.2% achSOL= 78.5% pred=   63.0 (+0.6%) rel=0.939+/-0.020
+SURPRISE: model surprise 20.3% on 512x512x512 f64: rank1=s0 meas=53.6 GF vs pred=65.1 GF (err=-17.6%, bn=compute, cmp=3421762ns mem=3401966ns pa=181191ns pb=79639ns sync=550ns); winner=s2 meas=67.2 GF pred=64.7 GF (bn=L2_bw, regret=20.28%)
+=== 1024x1024x1024 f64 ===
+Policy: robust (fingerprint=GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm, confident=True, cached=True)
+Mode=autotune picked=packed_gemm engine=simd/f64 tile=6x(2Z+0Y) order=nc_kc_mc/a_panel_major kc=256 nc=64 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel) pf=True
+Predicted: 65.2 GF (78.6% SOL) | regret=3.42%
+Shortlist measurements:
+  s0   gen=   67.4 disp=   69.7 ratio=0.967+/-0.011 LOSE rSOL= 81.7% achSOL= 84.2% pred=   65.7 (+2.6%) rel=0.965+/-0.006
+  s1   gen=   67.3 disp=   69.7 ratio=0.965+/-0.011 LOSE rSOL= 81.5% achSOL= 84.0% pred=   65.7 (+2.4%) rel=0.963+/-0.009
+  s2   gen=   64.2 disp=   69.7 ratio=0.921+/-0.018 LOSE rSOL= 77.8% achSOL= 80.2% pred=   63.7 (+0.8%) rel=0.918+/-0.008
+  s3   gen=   63.6 disp=   69.7 ratio=0.912+/-0.013 LOSE rSOL= 77.0% achSOL= 79.4% pred=   63.7 (-0.1%) rel=0.909+/-0.008
+  s4   gen=   69.5 disp=   69.7 ratio=0.997+/-0.017 tie  rSOL= 84.2% achSOL= 86.8% pred=   65.2 (+6.6%) rel=0.994+/-0.006
+  s5   gen=   69.8 disp=   69.7 ratio=1.002+/-0.019 tie  rSOL= 84.6% achSOL= 87.2% pred=   65.2 (+7.1%) rel=0.999+/-0.003
+SURPRISE: model surprise 3.4% on 1024x1024x1024 f64: rank1=s0 meas=67.4 GF vs pred=65.7 GF (err=+2.6%, bn=L2_bw, cmp=27462643ns mem=28127775ns pa=604612ns pb=523568ns sync=550ns); winner=s5 meas=69.8 GF pred=65.2 GF (bn=L2_bw, regret=3.42%)
+=== 512x512x512 f32 ===
+Policy: robust (fingerprint=GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm, confident=False, cached=False)
+Mode=autotune picked=packed_gemm engine=simd/f32 tile=6x(2Z+0Y) order=nc_kc_mc/a_panel_major kc=512 nc=64 par=(1,2,1,2d=False) pack=(shared,per_worker_panel) pf=True
+Predicted: 138.3 GF (83.4% SOL) | regret=3.86%
+Shortlist measurements:
+  s0   gen=  135.4 disp=  140.4 ratio=0.965+/-0.041 tie  rSOL= 81.4% achSOL= 82.7% pred=  143.7 (-5.7%) rel=0.931+/-0.044
+  s1   gen=  127.2 disp=  140.4 ratio=0.906+/-0.042 LOSE rSOL= 76.5% achSOL= 77.6% pred=  142.4 (-10.7%) rel=0.873+/-0.042
+  s2   gen=  126.0 disp=  140.4 ratio=0.898+/-0.032 LOSE rSOL= 75.8% achSOL= 76.9% pred=  142.4 (-11.5%) rel=0.866+/-0.037
+  s3   gen=  135.6 disp=  140.4 ratio=0.969+/-0.083 tie  rSOL= 81.6% achSOL= 82.8% pred=  138.4 (-2.0%) rel=0.932+/-0.052
+  s4   gen=  141.0 disp=  140.4 ratio=1.006+/-0.082 tie  rSOL= 84.8% achSOL= 86.1% pred=  138.3 (+1.9%) rel=0.968+/-0.046
+  s5   gen=  137.4 disp=  140.4 ratio=0.980+/-0.060 tie  rSOL= 82.6% achSOL= 83.9% pred=  140.3 (-2.1%) rel=0.943+/-0.045
+SURPRISE: model surprise 5.7% on 512x512x512 f32: rank1=s0 meas=135.4 GF vs pred=143.7 GF (err=-5.7%, bn=L2_bw, cmp=1670454ns mem=1702634ns pa=0ns pb=40156ns sync=250ns); winner=s4 meas=141.0 GF pred=138.3 GF (bn=compute, regret=3.86%)
+=== 96x2048x1024 f64 ===
+Policy: robust (fingerprint=GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm, confident=True, cached=True)
+Mode=autotune picked=packed_gemm engine=simd/f64 tile=6x(2Z+0Y) order=nc_kc_mc/a_panel_major kc=128 nc=64 par=(1,2,1,2d=False) pack=(per_worker,per_worker_panel) pf=True
+Predicted: 59.9 GF (72.3% SOL) | regret=1.79%
+Shortlist measurements:
+  s0   gen=   61.0 disp=   57.5 ratio=1.061+/-0.026 WIN  rSOL= 74.6% achSOL= 76.8% pred=   60.3 (+1.1%) rel=0.982+/-0.016
+  s1   gen=   59.8 disp=   57.5 ratio=1.041+/-0.027 tie  rSOL= 73.2% achSOL= 75.4% pred=   61.8 (-3.2%) rel=0.963+/-0.013
+  s2   gen=   55.9 disp=   57.5 ratio=0.973+/-0.021 tie  rSOL= 68.4% achSOL= 70.5% pred=   59.8 (-6.5%) rel=0.900+/-0.009
+  s3   gen=   57.1 disp=   57.5 ratio=0.994+/-0.020 tie  rSOL= 69.9% achSOL= 72.0% pred=   61.1 (-6.5%) rel=0.920+/-0.012
+  s4   gen=   62.1 disp=   57.5 ratio=1.081+/-0.023 WIN  rSOL= 75.9% achSOL= 78.3% pred=   59.9 (+3.6%) rel=1.000+/-0.001
+  s5   gen=   56.2 disp=   57.5 ratio=0.978+/-0.025 tie  rSOL= 68.8% achSOL= 70.8% pred=   59.4 (-5.4%) rel=0.905+/-0.012

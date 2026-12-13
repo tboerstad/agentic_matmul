@@ -4,7 +4,7 @@ This document synthesizes the end-to-end kernel generation framework built on to
 
 ## 1. Core Thesis: What It Takes to Consistently Meet SOL
 
-Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, data types, and x86 microarchitectures requires five tightly coupled layers:
+Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, data types, and x86 microarchitectures requires six tightly coupled layers:
 
 1. **Live hardware calibration and AchievableSOL (`solver/hw_probe.c`, `solver/calibrate.py`, `solver/lower_bound.py`)**
    Static datasheet peaks fail under KVM and heterogeneous turbo behavior. `hw_probe.c` measures sustained multi-core AVX2/AVX-512/AMX FMA throughput and dependent latency, L1/L2/L3/DRAM bandwidths, usable shared L3 capacity under contention, DTLB and STLB miss latencies, page-crossing row-hop rates, AMX tile load serialization, register-tile FMA efficiency, and warm spin-pool vs cold fork launch costs on the live host. `compute_lower_bound()` establishes the strict physical floor for `%RooflineSOL` (`rSOL <= 100%` for cold DRAM), while `AchievableSOL` (`achSOL`) reports throughput relative to a same-process ceiling combining measured micro-kernel efficiency and live cache/DRAM bandwidth.
@@ -27,6 +27,14 @@ Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, 
 
 5. **Bounded diverse-shortlist autotuning and `WisdomCache` (`solver/autotune.py`)**
    Zero-shot ranking reaches near-SOL throughput on most shapes, while closely clustered schedules inside 1% to 3% predicted runtime (for instance packed vs 2D rowblock, or `6x2` vs `4x3` tiles on `sq256-f64` and `sq512-f64`) are resolved cleanly by benchmarking a bounded diverse shortlist (`k=6`, multi-epoch interleaved trials against `matmul_dispatch`) and caching winners in `WisdomCache` per machine, shape, and dtype.
+
+6. **Dual-mode bare-metal and shared-VM policy (`solver/hardware.py`, `solver/optimize.py`, `solver/codegen.py`, `solver/autotune.py`)**
+   To deliver architectural SOL on dedicated bare-metal hosts alongside effective SOL under shared-VM contention, the framework pairs hardware identity with minimax optimization, round-robin benchmarking, variance gating, and adaptive runtime selection:
+   - `hw_probe.c` captures `HostProfile` telemetry (`is_virtualized`, `cpu_vendor`, `cpu_signature`, `cpuid_l3_bytes`, clock spread `ghz_spread_pct`, and `l3_retention`). `calibrate_machine(samples=...)` aggregates multi-sample medians and filters scheduler preemption spikes exceeding `fork_cold_ns` out of `fork_warm_ns`.
+   - `resolve_policy(hw, policy="auto")` selects `"bare_metal"` on quiet bare-metal hosts (`is_noisy_host=False`) and selects `"robust"` when virtualized or exhibiting clock drift (`ghz_spread_pct >= 5.0`) or L3 pressure (`l3_retention < 0.80`). Under `"robust"`, `_minimax_robust_ranking()` evaluates every feasible candidate across simulated `vm_regimes()` (`contended`, `nominal`, `quiet`, varying shared L3 capacity and bandwidth, DRAM bandwidth, sync latency, and clock while keeping private L1/L2, TLB, and ISA fixed) and picks the schedule minimizing worst-case normalized regret.
+   - `emit_tournament_file()` runs all shortlist candidates alongside `matmul_dispatch` in a rotated `(step + e + r) % (k + 1)` round-robin tournament inside every epoch, reporting within-epoch relative score (`rel`) and standard deviation (`rel_sd`) so process-wide turbo drift cancels cleanly.
+   - `_pick_tournament_winner()` ties back to the minimax rank-1 pick inside `1.5 * se` and gates writes to `WisdomCache` on `max_noise_sd=0.08`. Cache entries are isolated by static `HardwareSpec.fingerprint()` and active policy.
+   - `emit_adaptive_kernel()` collapses cleanly to a single direct function when `sched_safe == sched_fast`, or emits a `{fn_name}_selector` wrapper with `recheck_every=64` periodic probing and multiplicative `hysteresis=0.05` switching when contended and quiet optima differ.
 
 ## 2. Verified Multi-Architecture Evidence
 
@@ -99,6 +107,22 @@ Measured with `k=6`, `epochs=8`, `runs=10` interleaved reps:
 | `prefill-f64` | `96x2048x1024` `f64` | `s0` (`6x2 b_panel_major`) | 54.9 (`1.017 tie`) | `s1` (`6x2 a_panel_major`) | 56.1 | 53.5 | `1.050` (`WIN`) | 79.0% | 3.12% |
 
 Shortlist autotuning closes both `sq512-f64` (`49.0 GF` / `69.5% achSOL` up to `61.6 GF` / `87.5% achSOL`, `1.013 tie`) and `sq256-f64` (`59.7 GF` / `84.4% achSOL` up to `67.2 GF` / `94.9% achSOL`, `0.999 tie`), lifts `sq256-f32` to `94.7% achSOL` (`136.2 GF`) and `box512-f32` to `93.1% achSOL` (`132.8 GF`), and achieves `1.050 WIN` on `prefill-f64`.
+
+### 2.5 Live Haswell 2-Core Dual-Mode Tournament Verification (`haswell_2c_tournament.txt`)
+
+Recalibrating `scratch/machine/haswell_2c_live.json` with `--samples 2` on an idle host recorded `2.591 GHz`, `fork_warm_ns=250.0`, `fork_cold_ns=60095.0`, and `HostProfile(is_virtualized=True, cpu_vendor='GenuineIntel', cpu_signature=198384, cpuid_l3_bytes=47185920, ghz_spread_pct=1.92, l3_retention=0.7595)`, producing static fingerprint `GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm`. Because `is_virtualized=True` and `l3_retention < 0.80`, `--policy auto` automatically selects `"robust"` minimax scheduling.
+
+Measured with `--policy auto --k 6 --epochs 8 --runs 10` in rotated round-robin tournament mode (`scratch/results/haswell_2c_tournament.txt`):
+
+| Shape & Dtype | Picked Winner | Winner GF | `disp` GF | Ratio (2-sigma Verdict) | `%achSOL` | `rel` (+/- `rel_sd`) | Variance Gate (`confident` / `cached`) |
+| :--- | :--- | ---: | ---: | :--- | ---: | :--- | :--- |
+| `256x256x256 f64` | `s4` (`pack_b_only_2d`, `4x3`, `grid2d_rowblock`) | 66.7 | 56.4 | `1.192+/-0.182` (`tie`) | 83.4% | `0.939+/-0.108` | `False` / `False` |
+| `512x512x512 f64` | `s2` (`packed_gemm`, `6x2`, `nc_kc_mc`, `shared A`) | 67.2 | 67.9 | `0.991+/-0.024` (`tie`) | 83.4% | `0.997+/-0.006` | `True` / `True` |
+| `1024x1024x1024 f64` | `s5` (`packed_gemm`, `6x2`, `nc_kc_mc`, `pw A`) | 69.8 | 69.7 | `1.002+/-0.019` (`tie`) | 87.2% | `0.999+/-0.003` | `True` / `True` |
+| `512x512x512 f32` | `s4` (`packed_gemm`, `6x2`, `nc_kc_mc`, `shared A`) | 141.0 | 140.4 | `1.006+/-0.082` (`tie`) | 86.1% | `0.968+/-0.046` | `False` / `False` |
+| `96x2048x1024 f64` | `s4` (`packed_gemm`, `6x2`, `nc_kc_mc`, `pw A`) | 62.1 | 57.5 | `1.081+/-0.023` (`WIN`) | 78.3% | `1.000+/-0.001` | `True` / `True` |
+
+Variance gating cached all three low-jitter results (`512x512x512 f64` `rel_sd=0.006`, `1024x1024x1024 f64` `rel_sd=0.003`, and `96x2048x1024 f64` `rel_sd=0.001` with `1.081 WIN`), while refusing to persist noisy measurements (`256x256x256 f64` with `rel_sd=0.108` and `512x512x512 f32` with `ratio_sd=0.082` above `max_noise_sd=0.08`) into `WisdomCache`.
 
 ## 3. Open Gaps and Roadmap
 

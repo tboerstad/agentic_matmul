@@ -149,11 +149,14 @@ Run commands from the repository root with `.venv/bin/python`:
 # Compare zero-fit solver predictions against docs/SOL.md tables
 .venv/bin/python -m solver compare-doc --mode both
 
-# Emit a standalone Mojo kernel for a shape and machine spec
-.venv/bin/python -m solver codegen --machine granite_rapids_4c --shape 96x512x256 --dtype f64
+# Multi-sample live hardware calibration with HostProfile telemetry
+.venv/bin/python -m solver calibrate --samples 2 --out scratch/machine/live_hw.json
 
-# Autotune a bounded diverse shortlist with persistent WisdomCache (JSON)
-.venv/bin/python -m solver autotune --machine granite_rapids_4c --shape 256x256x256 --dtype f64 --mode autotune --k 6 --epochs 8 --runs 10 --cache scratch/wisdom.json
+# Emit a standalone Mojo kernel (or hysteresis-guarded adaptive selector with --adaptive)
+.venv/bin/python -m solver codegen --machine granite_rapids_4c --shape 96x512x2048 --dtype f64 --policy auto --adaptive
+
+# Autotune a bounded diverse shortlist in round-robin tournament mode with fingerprinted WisdomCache
+.venv/bin/python -m solver autotune --machine granite_rapids_4c --policy auto --shape 256x256x256 --dtype f64 --mode autotune --k 6 --epochs 8 --runs 10 --cache scratch/wisdom.json
 
 # Run the solver pytest suite
 .venv/bin/pytest -q tests/test_solver.py
@@ -164,11 +167,11 @@ Run commands from the repository root with `.venv/bin/python`:
 
 ## Validation Summary
 
-Current verified state after the ECM, associativity, two-level L2, codegen, and autotuner updates (iteration history in `docs/MODEL_ITERATIONS.md`; framework synthesis in `docs/SOL_FRAMEWORK.md`):
+Current verified state after the ECM, associativity, two-level L2, codegen, autotuner, and dual-mode bare-metal/VM updates (iteration history in `docs/MODEL_ITERATIONS.md`; framework synthesis in `docs/SOL_FRAMEWORK.md`):
 - **Crossovers**: `23 / 24` empirical A/B crossover tests pass (Crossover 6, `Prefill PACK_A`, remains open at `238.5 vs 241.3`).
 - **`compare-doc --mode both`** (zero-fit solver vs `docs/SOL.md`): `granite_rapids_4c` f64 median `8.0%` (`mean=7.5%`), bf16 AMX median `19.9%` (`mean=33.8%`), and `haswell_2c` AVX2 median `7.1%` (`mean=8.7%`).
 - **Granite Rapids replay**: multi-candidate `heldshort_it5.txt` (`vm_cal5_1.json`) reaches `2.40%` mean clock-invariant regret across 10 shapes (raw un-normalized `harness.py score`: heldout median `|err|=13.2%`, `mean|err|=18.8%`, `bias=+4.7%`); `fixed_run3.txt` (`vm_cal5_1.json`) reaches `3.5%` train regret (`n=29`) and `0.0%` heldout regret (`n=15`); `fixed_2c.txt` (`vm_2c.json`) reaches `1.6%` train regret (`n=28`) and `0.0%` heldout regret (`n=15`).
-- **Test gates**: `.venv/bin/pytest -q tests/test_solver.py` passes `29` tests, `.venv/bin/mojo build -I . tests/test_codegen.mojo` passes all `23` SIMD schedule-family cases (`err=0.0`), Z3 `verify` proves `unbounded_unsat=True` and `soundness=True` on both `granite_rapids_4c` and calibrated `haswell_2c_live.json`, and `tests/test_dispatch.mojo` and `tests/test_dtypes.mojo` pass.
+- **Test gates**: `.venv/bin/pytest -q tests/test_solver.py` passes `36` tests (including dual-mode minimax policy, `HostProfile` fingerprinting, round-robin tournament variance gating, multi-sample calibration, and compiled adaptive Mojo execution), `.venv/bin/mojo build -I . tests/test_codegen.mojo` passes all `23` SIMD schedule-family cases (`err=0.0`), Z3 `verify` proves `unbounded_unsat=True` and `soundness=True` on both `granite_rapids_4c` and calibrated `haswell_2c_live.json`, and `tests/test_dispatch.mojo` and `tests/test_dtypes.mojo` pass.
 
 The list below is the record of the first version.
 

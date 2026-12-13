@@ -682,3 +682,243 @@ def test_wisdom_cache_roundtrip_and_isolation(tmp_path: Path) -> None:
     assert reloaded.get("hsw", p_fast) == s2
     assert reloaded.get("gnr", p_acc) is None
 
+
+def test_host_profile_and_fingerprint() -> None:
+    """HostProfile serializes cleanly, keeps backwards compatibility, and fingerprints SKUs."""
+    from dataclasses import replace
+
+    from solver.hardware import HostProfile
+
+    gnr = granite_rapids_4c()
+    assert not gnr.is_noisy_host
+    assert gnr.fingerprint().endswith("_bm")
+
+    d = gnr.to_dict()
+    d.pop("host", None)
+    legacy = HardwareSpec.from_dict(d)
+    assert legacy.host == HostProfile()
+
+    vm_hw = replace(
+        haswell_2c(),
+        host=HostProfile(
+            is_virtualized=True,
+            cpu_vendor="GenuineIntel",
+            cpu_signature=0x306F0,
+            cpuid_l3_bytes=45 * 1024 * 1024,
+            ghz_spread_pct=8.5,
+            l3_retention=0.55,
+        ),
+    )
+    assert vm_hw.is_noisy_host
+    assert vm_hw.fingerprint().endswith("_vm")
+    assert vm_hw.fingerprint() != gnr.fingerprint()
+
+    reloaded = HardwareSpec.from_dict(vm_hw.to_dict())
+    assert reloaded.host == vm_hw.host
+    assert HardwareSpec.from_dict(replace(gnr, host=HostProfile(ghz_spread_pct=6.0)).to_dict()).is_noisy_host
+    assert HardwareSpec.from_dict(replace(gnr, host=HostProfile(l3_retention=0.65)).to_dict()).is_noisy_host
+
+
+def test_vm_regimes_preserve_private_caches() -> None:
+    """vm_regimes keeps private L1/L2/TLB/ISA fixed while varying shared L3, DRAM, sync, and clock."""
+    from solver.optimize import vm_regimes
+
+    gnr = granite_rapids_4c()
+    regimes = dict(vm_regimes(gnr))
+    assert set(regimes.keys()) == {"contended", "nominal", "quiet"}
+
+    cont = regimes["contended"]
+    nom = regimes["nominal"]
+    quiet = regimes["quiet"]
+
+    assert cont.l1 == nom.l1 == quiet.l1
+    assert cont.l2 == nom.l2 == quiet.l2
+    assert cont.tlb == nom.tlb == quiet.tlb
+    assert cont.vec_regs == nom.vec_regs == quiet.vec_regs
+    assert cont.l3.capacity_bytes <= nom.l3.capacity_bytes <= quiet.l3.capacity_bytes
+    assert cont.l3.bw_agg_bpc < nom.l3.bw_agg_bpc < quiet.l3.bw_agg_bpc
+    assert cont.dram.bw_agg_bpc < nom.dram.bw_agg_bpc < quiet.dram.bw_agg_bpc
+    assert cont.sync.fork_warm_ns > nom.sync.fork_warm_ns
+
+
+def test_minimax_robust_vs_bare_metal_policy() -> None:
+    """Auto policy routes bare metal vs noisy VM cleanly and minimax caps worst-case regret."""
+    from dataclasses import replace
+
+    from solver.cost_model import evaluate
+    from solver.hardware import HostProfile
+    from solver.optimize import resolve_policy, select_diverse_shortlist, vm_regimes
+
+    gnr = granite_rapids_4c()
+    assert resolve_policy(gnr, "auto") == "bare_metal"
+    prob = Problem(512, 512, 512, DType.F64)
+    res_bm = solve(gnr, prob, policy="auto", verify_with_z3=False)
+    assert res_bm.policy_used == "bare_metal"
+    assert res_bm.worst_case_regret_pct == 0.0
+
+    vm_gnr = replace(
+        gnr,
+        l3=replace(gnr.l3, capacity_bytes=36 * 1024 * 1024),
+        host=HostProfile(is_virtualized=True, cpu_vendor="GenuineIntel", cpu_signature=0xA06D0, cpuid_l3_bytes=260 * 1024 * 1024, ghz_spread_pct=10.0, l3_retention=0.14),
+    )
+    assert resolve_policy(vm_gnr, "auto") == "robust"
+    p_large = Problem(512, 4096, 2048, DType.F64)
+    res_rob = solve(vm_gnr, p_large, policy="auto", verify_with_z3=True)
+    res_nom = solve(vm_gnr, p_large, policy="bare_metal", verify_with_z3=False)
+    assert res_rob.policy_used == "robust"
+    assert res_rob.verification is not None and res_rob.verification.valid
+    assert res_rob.contended_best is not None and res_rob.quiet_best is not None
+
+    regimes = vm_regimes(vm_gnr)
+    shortlist = select_diverse_shortlist(vm_gnr, p_large, k=6, policy="robust")
+    assert shortlist[0].schedule == res_rob.best.schedule
+
+    # Compare worst-case regret across regimes against bare-metal nominal pick.
+    rob_worst = max(
+        evaluate(reg_hw, p_large, res_rob.best.schedule).total_ns
+        / max(1.0, evaluate(reg_hw, p_large, res_nom.best.schedule).total_ns)
+        for _, reg_hw in regimes
+    )
+    assert rob_worst < 1.50
+
+
+def test_tournament_emission_and_variance_gating(tmp_path: Path) -> None:
+    """Tournament codegen interleaves candidates and variance gating guards WisdomCache."""
+    from dataclasses import replace
+
+    from solver.autotune import MeasuredCandidate, WisdomCache, _pick_tournament_winner
+    from solver.codegen import BenchSpec, can_emit, emit_tournament_file
+    from solver.hardware import HostProfile
+    from solver.optimize import CandidateResult, select_diverse_shortlist
+
+    hw = haswell_2c()
+    prob = Problem(128, 128, 128, DType.F64)
+    sl = select_diverse_shortlist(hw, prob, k=3, filter_fn=can_emit)
+    specs = [BenchSpec(f"s{i}", hw, prob, c.schedule) for i, c in enumerate(sl[:2])]
+    t_src = emit_tournament_file(hw, prob, specs, epochs=2, runs=2)
+    assert "_summarize_tournament" in t_src
+    assert "(step + e + r) %" in t_src
+    assert "rel=" in t_src and "rel_sd=" in t_src
+
+    c0 = CandidateResult(schedule=sl[0].schedule, cost=sl[0].cost, kernel_name="k0")
+    c1 = CandidateResult(schedule=sl[1].schedule, cost=sl[1].cost, kernel_name="k1")
+    m0_tie = MeasuredCandidate("s0", c0, 60.0, 60.0, 1.00, 0.02, "tie", 95.0, 96.0, 58.0, 3.0, rel_score=0.992, rel_sd=0.02)
+    m1_tie = MeasuredCandidate("s1", c1, 60.5, 60.0, 1.008, 0.02, "tie", 95.8, 96.8, 57.5, 5.0, rel_score=1.000, rel_sd=0.02)
+    win_tie, conf_tie = _pick_tournament_winner([m0_tie, m1_tie], epochs=8, max_noise_sd=0.08)
+    assert win_tie.name == "s0"
+    assert conf_tie is True
+
+    m0_lose = MeasuredCandidate("s0", c0, 50.0, 60.0, 0.83, 0.01, "LOSE", 80.0, 81.0, 58.0, -13.0, rel_score=0.83, rel_sd=0.01)
+    m1_win = MeasuredCandidate("s1", c1, 61.0, 60.0, 1.017, 0.01, "tie", 96.0, 97.0, 57.5, 6.0, rel_score=1.00, rel_sd=0.01)
+    win_clear, conf_clear = _pick_tournament_winner([m0_lose, m1_win], epochs=8, max_noise_sd=0.08)
+    assert win_clear.name == "s1"
+    assert conf_clear is True
+
+    m1_noisy = MeasuredCandidate("s1", c1, 61.0, 60.0, 1.017, 0.12, "tie", 96.0, 97.0, 57.5, 6.0, rel_score=1.00, rel_sd=0.11)
+    _, conf_noisy = _pick_tournament_winner([m0_lose, m1_noisy], epochs=8, max_noise_sd=0.08)
+    assert conf_noisy is False
+
+    vm_hw = replace(hw, host=HostProfile(is_virtualized=True, cpu_vendor="GenuineIntel", cpu_signature=0x306F0))
+    cache = WisdomCache(tmp_path / "pol_wisdom.json")
+    cache.put(hw, prob, sl[0].schedule, policy="bare_metal")
+    cache.put(vm_hw, prob, sl[1].schedule, policy="robust")
+    assert cache.get(hw, prob, policy="bare_metal") == sl[0].schedule
+    assert cache.get(vm_hw, prob, policy="robust") == sl[1].schedule
+    assert cache.get(hw, prob, policy="robust") is None
+
+
+def test_adaptive_codegen_single_and_dual() -> None:
+    """emit_adaptive_kernel omits selector overhead when schedules match and includes hysteresis otherwise."""
+    from solver.codegen import can_emit, emit_adaptive_kernel
+    from solver.optimize import select_diverse_shortlist
+
+    hw = haswell_2c()
+    prob = Problem(128, 128, 128, DType.F64)
+    sl = select_diverse_shortlist(hw, prob, k=3, filter_fn=can_emit)
+    s_single = emit_adaptive_kernel(hw, prob, sl[0].schedule, sl[0].schedule, "single_k")
+    assert "def single_k(" in s_single
+    assert "selector" not in s_single
+
+    s_dual = emit_adaptive_kernel(
+        hw, prob, sl[0].schedule, sl[1].schedule, "dual_k", recheck_every=32, hysteresis=0.05
+    )
+    assert "def _dual_k_safe(" in s_dual
+    assert "def _dual_k_fast(" in s_dual
+    assert "struct dual_k_selector:" in s_dual
+    assert "self.calls % 32" in s_dual
+    assert "* 1.05" in s_dual
+
+
+def test_calibrate_multisample_and_host_telemetry() -> None:
+    """Multi-sample calibration measures host cpuid vendor/signature, clock spread, and L3 retention."""
+    hw = calibrate_machine(samples=2)
+    assert hw.cores >= 1
+    assert hw.host.cpu_vendor != ""
+    assert hw.host.cpu_signature > 0
+    assert hw.host.cpuid_l3_bytes > 0
+    assert isinstance(hw.host.is_virtualized, bool)
+    assert hw.host.ghz_spread_pct >= 0.0
+    assert 0.0 < hw.host.l3_retention <= 1.0
+    assert hw.fingerprint().endswith("_vm" if hw.host.is_virtualized else "_bm")
+
+
+def test_adaptive_mojo_execution(tmp_path: Path) -> None:
+    """Compiled dual-variant adaptive selector kernel executes 70 calls cleanly with zero error."""
+    from solver.codegen import can_emit, emit_adaptive_kernel, emit_module_header
+    from solver.optimize import select_diverse_shortlist
+
+    hw = haswell_2c()
+    prob = Problem(64, 64, 64, DType.F64)
+    sl = select_diverse_shortlist(hw, prob, k=3, filter_fn=can_emit)
+    assert len(sl) >= 2
+    header = emit_module_header().replace("from matmul import Matrix, matmul_dispatch\n", "from matmul import Matrix\n")
+    src = (
+        header
+        + "\n"
+        + emit_adaptive_kernel(
+            hw,
+            prob,
+            sl[0].schedule,
+            sl[1].schedule,
+            "adap_64",
+            recheck_every=16,
+            hysteresis=0.05,
+        )
+        + """
+def main() raises:
+    var ws = Workspace()
+    var a = Matrix[DType.float64](64, 64)
+    var b = Matrix[DType.float64](64, 64)
+    var c = Matrix[DType.float64](64, 64)
+    var r = Matrix[DType.float64](64, 64)
+    for i in range(64):
+        for j in range(64):
+            a[i, j] = Float64((i + j) % 7) * 0.25
+            b[i, j] = Float64((i * 3 + j) % 5) * 0.25
+    for i in range(64):
+        for j in range(64):
+            var s = Float64(0.0)
+            for p in range(64):
+                s += a[i, p] * b[p, j]
+            r[i, j] = s
+    var sel = adap_64_selector()
+    for _ in range(70):
+        adap_64(c, a, b, ws, sel)
+    var err = Float64(0.0)
+    for i in range(64):
+        for j in range(64):
+            err = max(err, abs(c[i, j] - r[i, j]))
+    print("ADAPTIVE active=" + String(sel.active) + " calls=" + String(sel.calls) + " err=" + String(err))
+"""
+    )
+    src_path = tmp_path / "adaptive_test.mojo"
+    bin_path = tmp_path / "adaptive_test"
+    src_path.write_text(src, encoding="utf-8")
+    mojo_bin = REPO_ROOT / ".venv" / "bin" / "mojo"
+    subprocess.run([str(mojo_bin), "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)], check=True, capture_output=True, text=True)
+    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
+    assert "calls=70" in proc.stdout
+    assert "err=0.0" in proc.stdout
+
+
+

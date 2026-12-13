@@ -1787,3 +1787,343 @@ def _summarize(
         + "".join(calls)
     )
     return "\n".join(parts) + "\n"
+
+
+def emit_tournament_file(
+    hw: HardwareSpec,
+    prob: Problem,
+    specs: Sequence[BenchSpec],
+    epochs: int = 8,
+    runs: int = 10,
+) -> str:
+    """Emit a single-shape round-robin tournament benchmark across candidate kernels."""
+    if not specs:
+        raise ValueError("specs must contain at least one candidate")
+    sdt = _MOJO_DTYPE[prob.storage_dtype]
+    elem_b = prob.storage_dtype.bytes
+    disp_param = f"[{sdt}, Precision.FAST]" if prob.allow_fast else ""
+    ncand = len(specs)
+    from solver.cost_model import evaluate
+
+    parts = [
+        '"""Generated single-shape round-robin tournament benchmark with SOL metrics."""\n',
+        emit_module_header(),
+        """
+def _fill[dtype: DType](mut mat: Matrix[dtype], seed: Int):
+    for i in range(mat.rows):
+        for j in range(mat.cols):
+            mat[i, j] = Scalar[dtype](Float64((i * mat.cols + j) % seed) * 0.0625)
+
+
+def _warm_pool():
+    var xs = List[Int64]()
+    for _ in range(max(2, num_physical_cores())):
+        xs.append(0)
+    var p = xs.unsafe_ptr()
+    def noop(wid: Int) {read p}:
+        p[wid] = Int64(wid)
+    if num_physical_cores() > 1:
+        fork_join(noop, num_physical_cores())
+
+
+def _roofline_and_ach(
+    m: Int,
+    n: Int,
+    k: Int,
+    elem_bytes: Int,
+    comp_peak_gf: Float64,
+    tile_eff: Float64,
+    l3_bw: Float64,
+    dram_bw: Float64,
+    l3_sz: Int,
+) -> Tuple[Float64, Float64]:
+    var bytes = Float64(m * k + k * n + m * n) * Float64(elem_bytes)
+    var flops = 2.0 * Float64(m) * Float64(n) * Float64(k)
+    var ai = flops / max(Float64(1.0), bytes)
+    var bw = dram_bw if bytes > Float64(l3_sz) else l3_bw
+    var bw_cap = ai * bw
+    var roof = min(comp_peak_gf, bw_cap)
+    var ach = min(comp_peak_gf * tile_eff, bw_cap)
+    return (roof, ach)
+
+
+def _summarize_tournament(
+    name: String,
+    g_ep: List[Float64],
+    d_ep: List[Float64],
+    rel_ep: List[Float64],
+    roof_sol: Float64,
+    ach_sol: Float64,
+    pred_gf: Float64,
+):
+    var n = len(g_ep)
+    var sum_g = Float64(0.0)
+    var sum_d = Float64(0.0)
+    var sum_r = Float64(0.0)
+    var sum_rel = Float64(0.0)
+    for i in range(n):
+        sum_g += g_ep[i]
+        sum_d += d_ep[i]
+        sum_r += g_ep[i] / max(Float64(1e-9), d_ep[i])
+        sum_rel += rel_ep[i]
+    var mean_g = sum_g / Float64(n)
+    var mean_d = sum_d / Float64(n)
+    var mean_r = sum_r / Float64(n)
+    var mean_rel = sum_rel / Float64(n)
+    var var_r = Float64(0.0)
+    var var_rel = Float64(0.0)
+    for i in range(n):
+        var diff = g_ep[i] / max(Float64(1e-9), d_ep[i]) - mean_r
+        var_r += diff * diff
+        var drel = rel_ep[i] - mean_rel
+        var_rel += drel * drel
+    var sd_r = sqrt(var_r / Float64(max(1, n - 1)))
+    var sd_rel = sqrt(var_rel / Float64(max(1, n - 1)))
+    var lo = mean_r - 2.0 * sd_r
+    var hi = mean_r + 2.0 * sd_r
+    var verdict = "WIN" if lo > 1.0 else ("LOSE" if hi < 1.0 else "tie")
+    var pct_r = 100.0 * mean_g / max(Float64(1e-9), roof_sol)
+    var pct_a = 100.0 * mean_g / max(Float64(1e-9), ach_sol)
+    var mod_err = 100.0 * (mean_g / max(Float64(1e-9), pred_gf) - 1.0)
+    print(
+        "BENCH", name,
+        "gen=" + String(mean_g),
+        "disp=" + String(mean_d),
+        "ratio=" + String(mean_r),
+        "sd=" + String(sd_r),
+        verdict,
+        "rSOL=" + String(pct_r),
+        "achSOL=" + String(pct_a),
+        "pred=" + String(pred_gf),
+        "err=" + String(mod_err),
+        "rel=" + String(mean_rel),
+        "rel_sd=" + String(sd_rel),
+    )
+""",
+    ]
+
+    meta: list[tuple[str, float, str, float]] = []
+    any_amx = False
+    for idx, case in enumerate(specs):
+        fn_name = f"k_{idx}"
+        parts.append(emit_kernel_fn(case.hw, case.prob, case.sched, fn_name))
+        cost = evaluate(case.hw, case.prob, case.sched)
+        if case.sched.engine == "amx":
+            any_amx = True
+        if case.sched.engine == "amx" and case.hw.amx is not None:
+            eff = case.hw.amx.tdp_cycles / (
+                case.hw.amx.tdp_cycles + 1024.0 / max(1.0, case.hw.amx.tile_load_bpc)
+            )
+        else:
+            eff = case.hw.tile_efficiency_for(case.sched.compute_dtype)
+        peak_expr = (
+            "amx_peak"
+            if case.sched.engine == "amx"
+            else ("f64_peak" if case.sched.compute_dtype == DType.F64 else "f32_peak")
+        )
+        meta.append((case.name, cost.gflops, peak_expr, eff))
+
+    warm_calls = "\n".join(f"    k_{i}(c, a, b, ws)" for i in range(ncand))
+    ep_lists = "\n".join(
+        f"    var g_ep_{i} = List[Float64]()\n    var rel_ep_{i} = List[Float64]()"
+        for i in range(ncand)
+    )
+    min_inits = "\n".join(f"        var min_{i} = Float64(1e30)" for i in range(ncand))
+
+    slot_arms = []
+    for i in range(ncand):
+        kw = "if" if i == 0 else "elif"
+        slot_arms.append(
+            f"                {kw} slot == {i}:\n"
+            f"                    var t_s = perf_counter_ns()\n"
+            f"                    k_{i}(c, a, b, ws)\n"
+            f"                    min_{i} = min(min_{i}, Float64(perf_counter_ns() - t_s))"
+        )
+    slot_arms.append(
+        f"                else:\n"
+        f"                    var t_d = perf_counter_ns()\n"
+        f"                    matmul_dispatch{disp_param}(d, a, b)\n"
+        f"                    d_min = min(d_min, Float64(perf_counter_ns() - t_d))"
+    )
+    slot_block = "\n".join(slot_arms)
+
+    best_expr = "min_0"
+    for i in range(1, ncand):
+        best_expr = f"min({best_expr}, min_{i})"
+
+    appends = "\n".join(
+        f"        g_ep_{i}.append(flops / min_{i})\n"
+        f"        rel_ep_{i}.append(best_gen / max(Float64(1e-9), min_{i}))"
+        for i in range(ncand)
+    )
+    summaries = "\n".join(
+        f"    var sp_{i} = _roofline_and_ach({prob.m}, {prob.n}, {prob.k}, {elem_b}, {meta[i][2]}, {meta[i][3]}, l3_bw, dram_bw, l3_sz)\n"
+        f"    _summarize_tournament('{meta[i][0]}', g_ep_{i}, d_ep, rel_ep_{i}, sp_{i}[0], sp_{i}[1], {meta[i][1]})"
+        for i in range(ncand)
+    )
+
+    raise_kw = " raises" if any_amx else ""
+    parts.append(
+        f"def _run_tournament(\n"
+        f"    mut ws: Workspace,\n"
+        f"    epochs: Int,\n"
+        f"    runs: Int,\n"
+        f"    l3_bw: Float64,\n"
+        f"    dram_bw: Float64,\n"
+        f"    l3_sz: Int,\n"
+        f"    f64_peak: Float64,\n"
+        f"    f32_peak: Float64,\n"
+        f"    amx_peak: Float64,\n"
+        f"){raise_kw}:\n"
+        f"    var a = Matrix[{sdt}]({prob.m}, {prob.k})\n"
+        f"    var b = Matrix[{sdt}]({prob.k}, {prob.n})\n"
+        f"    var c = Matrix[{sdt}]({prob.m}, {prob.n})\n"
+        f"    var d = Matrix[{sdt}]({prob.m}, {prob.n})\n"
+        f"    _fill(a, 17)\n"
+        f"    _fill(b, 13)\n"
+        f"{warm_calls}\n"
+        f"    matmul_dispatch{disp_param}(d, a, b)\n"
+        f"    var flops = 2.0 * Float64({prob.m}) * Float64({prob.n}) * Float64({prob.k})\n"
+        f"    var d_ep = List[Float64]()\n"
+        f"{ep_lists}\n"
+        f"    for e in range(epochs):\n"
+        f"        var d_min = Float64(1e30)\n"
+        f"{min_inits}\n"
+        f"        for r in range(runs):\n"
+        f"            for step in range({ncand + 1}):\n"
+        f"                var slot = (step + e + r) % {ncand + 1}\n"
+        f"{slot_block}\n"
+        f"        var best_gen = {best_expr}\n"
+        f"        d_ep.append(flops / d_min)\n"
+        f"{appends}\n"
+        f"{summaries}\n"
+    )
+
+    parts.append(
+        f"def main() raises:\n"
+        f"    var args = argv()\n"
+        f"    var epochs = {epochs}\n"
+        f"    var runs = {runs}\n"
+        f"    var i = 1\n"
+        f"    while i < len(args):\n"
+        f"        var arg = String(args[i])\n"
+        f"        if arg == '--epochs' and i + 1 < len(args):\n"
+        f"            epochs = Int(String(args[i + 1]))\n"
+        f"            i += 1\n"
+        f"        elif arg == '--runs' and i + 1 < len(args):\n"
+        f"            runs = Int(String(args[i + 1]))\n"
+        f"            i += 1\n"
+        f"        i += 1\n"
+        f"    _warm_pool()\n"
+        f"    var l3_sz = l3_cache_size()\n"
+        f"    var l3_bw = l3_read_bw_gbs()\n"
+        f"    var dram_bw = dram_read_bw_gbs()\n"
+        f"    var f64_peak = fma_peak_gflops[DType.float64]()\n"
+        f"    var f32_peak = fma_peak_gflops[DType.float32]()\n"
+        f"    var amx_peak = amx_bf16_peak_gflops()\n"
+        f"    print('SOL_CEILINGS f64=' + String(f64_peak) + ' f32=' + String(f32_peak) + ' amx=' + String(amx_peak) + ' l3_gbs=' + String(l3_bw) + ' dram_gbs=' + String(dram_bw) + ' l3_sz=' + String(l3_sz))\n"
+        f"    var ws = Workspace()\n"
+        f"    _run_tournament(ws, epochs, runs, l3_bw, dram_bw, l3_sz, f64_peak, f32_peak, amx_peak)\n"
+    )
+    return "\n".join(parts) + "\n"
+
+
+def emit_adaptive_kernel(
+    hw: HardwareSpec,
+    prob: Problem,
+    sched_safe: Schedule,
+    sched_fast: Schedule,
+    fn_name: str,
+    recheck_every: int = 64,
+    hysteresis: float = 0.05,
+) -> str:
+    """Emit a zero-overhead single kernel or hysteresis-guarded 2-variant selector."""
+    if sched_safe == sched_fast:
+        return emit_kernel_fn(hw, prob, sched_safe, fn_name)
+
+    sdt = _MOJO_DTYPE[prob.storage_dtype]
+    safe_name = f"_{fn_name}_safe"
+    fast_name = f"_{fn_name}_fast"
+    recheck = max(4, int(recheck_every))
+    hyst = max(0.0, float(hysteresis))
+    needs_raises = sched_safe.engine == "amx" or sched_fast.engine == "amx"
+    raise_kw = " raises" if needs_raises else ""
+
+    safe_src = emit_kernel_fn(hw, prob, sched_safe, safe_name)
+    fast_src = emit_kernel_fn(hw, prob, sched_fast, fast_name)
+    sel_name = f"{fn_name}_selector"
+
+    selector_src = f"""struct {sel_name}:
+    var active: Int
+    var calls: Int
+    var safe_ns: Float64
+    var fast_ns: Float64
+
+    def __init__(out self):
+        self.active = -1
+        self.calls = 0
+        self.safe_ns = 0.0
+        self.fast_ns = 0.0
+
+    def run(
+        mut self,
+        mut c: Matrix[{sdt}],
+        a: Matrix[{sdt}],
+        b: Matrix[{sdt}],
+        mut ws: Workspace,
+    ){raise_kw}:
+        if self.active < 0:
+            var t0 = perf_counter_ns()
+            {safe_name}(c, a, b, ws)
+            self.safe_ns = Float64(perf_counter_ns() - t0)
+            self.active = 0
+            self.calls = 1
+            return
+        if self.calls == 1:
+            var t0 = perf_counter_ns()
+            {fast_name}(c, a, b, ws)
+            self.fast_ns = Float64(perf_counter_ns() - t0)
+            self.active = 1 if self.fast_ns < self.safe_ns else 0
+            self.calls = 2
+            return
+        var slot = self.calls % {recheck}
+        self.calls += 1
+        if slot == 0:
+            var t0 = perf_counter_ns()
+            if self.active == 0:
+                {safe_name}(c, a, b, ws)
+                self.safe_ns = Float64(perf_counter_ns() - t0)
+            else:
+                {fast_name}(c, a, b, ws)
+                self.fast_ns = Float64(perf_counter_ns() - t0)
+            return
+        if slot == 1:
+            var t0 = perf_counter_ns()
+            if self.active == 0:
+                {fast_name}(c, a, b, ws)
+                self.fast_ns = Float64(perf_counter_ns() - t0)
+                if self.fast_ns * {1.0 + hyst} < self.safe_ns:
+                    self.active = 1
+            else:
+                {safe_name}(c, a, b, ws)
+                self.safe_ns = Float64(perf_counter_ns() - t0)
+                if self.safe_ns * {1.0 + hyst} < self.fast_ns:
+                    self.active = 0
+            return
+        if self.active == 0:
+            {safe_name}(c, a, b, ws)
+        else:
+            {fast_name}(c, a, b, ws)
+
+
+def {fn_name}(
+    mut c: Matrix[{sdt}],
+    a: Matrix[{sdt}],
+    b: Matrix[{sdt}],
+    mut ws: Workspace,
+    mut sel: {sel_name},
+){raise_kw}:
+    sel.run(c, a, b, ws)
+"""
+    return safe_src + "\n" + fast_src + "\n" + selector_src
+

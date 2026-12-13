@@ -16,7 +16,7 @@ to the provable Speed-of-Light lower bound.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 from solver.cost_model import CostBreakdown, evaluate
@@ -51,6 +51,11 @@ class SolveResult:
     evaluated_count: int
     pruned_count: int
     achievable_sol: AchievableSOL | None = None
+    policy_used: str = "bare_metal"
+    worst_case_regret_pct: float = 0.0
+    regime_gflops: tuple[tuple[str, float], ...] = ()
+    contended_best: CandidateResult | None = None
+    quiet_best: CandidateResult | None = None
 
 
 def _ceildiv(a: int, b: int) -> int:
@@ -632,6 +637,179 @@ def _structural_family_key(s: Schedule) -> tuple:
     )
 
 
+def resolve_policy(hw: HardwareSpec, policy: str = "auto") -> str:
+    """Resolve optimization policy (`auto`, `bare_metal`, or `robust`)."""
+    if policy == "auto":
+        return "robust" if hw.is_noisy_host else "bare_metal"
+    if policy in ("bare_metal", "robust"):
+        return policy
+    raise ValueError(f"unsupported optimization policy: {policy!r}")
+
+
+def vm_regimes(hw: HardwareSpec) -> tuple[tuple[str, HardwareSpec], ...]:
+    """Generate contended, nominal, and quiet shared-resource operating regimes.
+
+    Private core geometry (ISA, registers, L1/L2 capacities, private bandwidths, TLB)
+    stays constant across regimes while shared L3 capacity, shared bandwidths, clock
+    drift, and launch overheads vary cleanly.
+    """
+    min_contended_l3 = hw.l2.capacity_bytes * hw.cores * 2
+    contended_l3_cap = max(min_contended_l3, int(hw.l3.capacity_bytes * 0.35))
+    contended_l3_cap = min(hw.l3.capacity_bytes, contended_l3_cap)
+
+    spread_half = max(0.05, hw.host.ghz_spread_pct / 200.0)
+    ghz_low = hw.ghz * max(0.85, 1.0 - spread_half)
+    ghz_high = hw.ghz * min(1.15, 1.0 + spread_half)
+
+    contended_hw = replace(
+        hw,
+        ghz=ghz_low,
+        l3=replace(
+            hw.l3,
+            capacity_bytes=contended_l3_cap,
+            bw_per_core_bpc=hw.l3.bw_per_core_bpc * 0.75,
+            bw_agg_bpc=hw.l3.bw_agg_bpc * 0.75,
+        ),
+        dram=replace(
+            hw.dram,
+            bw_per_core_bpc=hw.dram.bw_per_core_bpc * 0.75,
+            bw_agg_bpc=hw.dram.bw_agg_bpc * 0.75,
+        ),
+        sync=replace(
+            hw.sync,
+            fork_warm_ns=hw.sync.fork_warm_ns * 1.5,
+            phase_barrier_ns=hw.sync.phase_barrier_ns * 1.5,
+            parallelize_ns=hw.sync.parallelize_ns * 1.5,
+        ),
+    )
+
+    quiet_l3_cap = (
+        hw.host.cpuid_l3_bytes
+        if hw.host.cpuid_l3_bytes > hw.l3.capacity_bytes
+        else int(hw.l3.capacity_bytes * 1.25)
+    )
+    quiet_hw = replace(
+        hw,
+        ghz=ghz_high,
+        l3=replace(
+            hw.l3,
+            capacity_bytes=max(hw.l3.capacity_bytes, quiet_l3_cap),
+            bw_per_core_bpc=hw.l3.bw_per_core_bpc * 1.15,
+            bw_agg_bpc=hw.l3.bw_agg_bpc * 1.15,
+        ),
+        dram=replace(
+            hw.dram,
+            bw_per_core_bpc=hw.dram.bw_per_core_bpc * 1.15,
+            bw_agg_bpc=hw.dram.bw_agg_bpc * 1.15,
+        ),
+    )
+    return (
+        ("contended", contended_hw),
+        ("nominal", hw),
+        ("quiet", quiet_hw),
+    )
+
+
+def _minimax_robust_ranking(
+    hw: HardwareSpec,
+    prob: Problem,
+    evaluated_cands: list[CandidateResult],
+    warm_inputs: bool = True,
+    pool_limit: int = 48,
+) -> tuple[
+    list[CandidateResult],
+    float,
+    tuple[tuple[str, float], ...],
+    CandidateResult,
+    CandidateResult,
+]:
+    """Rank candidates by worst-case regret across shared-VM operating regimes."""
+    sorted_nom = sorted(evaluated_cands, key=lambda c: c.cost.total_ns)
+    best_nom_ns = sorted_nom[0].cost.total_ns
+    pool: list[CandidateResult] = []
+    seen_scheds: set[Schedule] = set()
+    seen_families: set[tuple] = set()
+
+    for c in sorted_nom[:24]:
+        if c.schedule not in seen_scheds:
+            pool.append(c)
+            seen_scheds.add(c.schedule)
+            seen_families.add(_structural_family_key(c.schedule))
+
+    for c in sorted_nom:
+        if len(pool) >= pool_limit:
+            break
+        if c.cost.total_ns > best_nom_ns * 1.25:
+            break
+        fk = _structural_family_key(c.schedule)
+        if fk not in seen_families and c.schedule not in seen_scheds:
+            pool.append(c)
+            seen_scheds.add(c.schedule)
+            seen_families.add(fk)
+
+    for c in sorted_nom:
+        if len(pool) >= pool_limit:
+            break
+        if c.schedule not in seen_scheds:
+            pool.append(c)
+            seen_scheds.add(c.schedule)
+
+    regimes = vm_regimes(hw)
+    per_cand_regimes: list[dict[str, float]] = []
+    min_regime_ns: dict[str, float] = {name: float("inf") for name, _ in regimes}
+
+    for cand in pool:
+        reg_times: dict[str, float] = {}
+        for r_name, reg_hw in regimes:
+            ev = cand.cost if r_name == "nominal" else evaluate(
+                reg_hw, prob, cand.schedule, warm_inputs=warm_inputs
+            )
+            t_ns = ev.total_ns if ev.feasible else float("inf")
+            reg_times[r_name] = t_ns
+            if t_ns < min_regime_ns[r_name]:
+                min_regime_ns[r_name] = t_ns
+        per_cand_regimes.append(reg_times)
+
+    scored: list[tuple[float, float, int, CandidateResult]] = []
+    contended_idx = 0
+    contended_min = float("inf")
+    quiet_idx = 0
+    quiet_min = float("inf")
+
+    for idx, (cand, reg_times) in enumerate(zip(pool, per_cand_regimes)):
+        if reg_times["contended"] < contended_min:
+            contended_min = reg_times["contended"]
+            contended_idx = idx
+        if reg_times["quiet"] < quiet_min:
+            quiet_min = reg_times["quiet"]
+            quiet_idx = idx
+        worst_reg = 0.0
+        for r_name, t_ns in reg_times.items():
+            best_r = min_regime_ns[r_name]
+            if math.isinf(t_ns):
+                worst_reg = 10.0
+            elif best_r > 0.0 and not math.isinf(best_r):
+                worst_reg = max(worst_reg, (t_ns - best_r) / best_r)
+        scored.append((round(worst_reg, 6), cand.cost.total_ns, idx, cand))
+
+    scored.sort(key=lambda item: (item[0], item[1]))
+    winner_regret, _, win_idx, winner_cand = scored[0]
+    flops = prob.flops()
+    win_regimes = tuple(
+        (r_name, flops / per_cand_regimes[win_idx][r_name])
+        for r_name, _ in regimes
+        if 0.0 < per_cand_regimes[win_idx][r_name] < float("inf")
+    )
+    ranked_pool = [item[3] for item in scored]
+    return (
+        ranked_pool,
+        100.0 * winner_regret,
+        win_regimes,
+        pool[contended_idx],
+        pool[quiet_idx],
+    )
+
+
 def select_diverse_shortlist(
     hw: HardwareSpec,
     prob: Problem,
@@ -640,16 +818,19 @@ def select_diverse_shortlist(
     allow_amx: bool = True,
     warm_inputs: bool = True,
     filter_fn: Callable[[HardwareSpec, Problem, Schedule], bool] | None = None,
+    policy: str = "auto",
 ) -> list[CandidateResult]:
     """Select up to `k` fast, structurally diverse schedules near the optimum."""
+    eff_policy = resolve_policy(hw, policy)
     raw = list(generate_candidates(hw, prob, allow_amx=allow_amx, use_z3_tiles=True))
     raw.sort(key=lambda item: item[0])
 
     evaluated_cands: list[CandidateResult] = []
     best_ns = float("inf")
+    lb_mult = 1.25 if eff_policy == "robust" else 1.0
 
     for cand_lb, sched in raw:
-        if cand_lb > best_ns * (1.0 + slack) and len(evaluated_cands) >= k:
+        if cand_lb > best_ns * (1.0 + slack) * lb_mult and len(evaluated_cands) >= k:
             continue
         if check_feasibility(hw, prob, sched):
             continue
@@ -670,38 +851,65 @@ def select_diverse_shortlist(
     assert evaluated_cands, f"no feasible schedule found for {prob} on {hw.name}"
     evaluated_cands.sort(key=lambda c: c.cost.total_ns)
 
-    chosen: list[CandidateResult] = [evaluated_cands[0]]
-    first_sk = _structural_family_key(evaluated_cands[0].schedule)
-    seen_struct = {first_sk}
-    seen_blocking = {(first_sk, evaluated_cands[0].schedule.kc, evaluated_cands[0].schedule.nc)}
+    if eff_policy == "robust":
+        ranked_pool, _, _, contended_best, quiet_best = _minimax_robust_ranking(
+            hw, prob, evaluated_cands, warm_inputs=warm_inputs
+        )
+        chosen: list[CandidateResult] = [ranked_pool[0]]
+        seen_scheds = {ranked_pool[0].schedule}
+        first_sk = _structural_family_key(ranked_pool[0].schedule)
+        seen_struct = {first_sk}
+        seen_blocking = {(first_sk, ranked_pool[0].schedule.kc, ranked_pool[0].schedule.nc)}
+
+        for anchor in (evaluated_cands[0], contended_best, quiet_best):
+            if len(chosen) >= k:
+                break
+            if anchor.schedule not in seen_scheds and anchor.cost.total_ns <= evaluated_cands[0].cost.total_ns * (1.0 + max(slack, 0.20)):
+                chosen.append(anchor)
+                seen_scheds.add(anchor.schedule)
+                sk = _structural_family_key(anchor.schedule)
+                seen_struct.add(sk)
+                seen_blocking.add((sk, anchor.schedule.kc, anchor.schedule.nc))
+        candidate_stream = ranked_pool[1:] + evaluated_cands
+    else:
+        chosen = [evaluated_cands[0]]
+        seen_scheds = {evaluated_cands[0].schedule}
+        first_sk = _structural_family_key(evaluated_cands[0].schedule)
+        seen_struct = {first_sk}
+        seen_blocking = {(first_sk, evaluated_cands[0].schedule.kc, evaluated_cands[0].schedule.nc)}
+        candidate_stream = evaluated_cands[1:]
+
     cutoff = evaluated_cands[0].cost.total_ns * (1.0 + slack)
 
-    for cand in evaluated_cands[1:]:
+    for cand in candidate_stream:
         if len(chosen) >= k or cand.cost.total_ns > cutoff:
-            break
+            continue
         sk = _structural_family_key(cand.schedule)
-        if sk not in seen_struct:
+        if sk not in seen_struct and cand.schedule not in seen_scheds:
             chosen.append(cand)
+            seen_scheds.add(cand.schedule)
             seen_struct.add(sk)
             seen_blocking.add((sk, cand.schedule.kc, cand.schedule.nc))
 
-    for cand in evaluated_cands[1:]:
+    for cand in candidate_stream:
         if len(chosen) >= k or cand.cost.total_ns > cutoff:
-            break
+            continue
         sk = _structural_family_key(cand.schedule)
         bk = (sk, cand.schedule.kc, cand.schedule.nc)
-        if bk not in seen_blocking:
+        if bk not in seen_blocking and cand.schedule not in seen_scheds:
             chosen.append(cand)
+            seen_scheds.add(cand.schedule)
             seen_blocking.add(bk)
 
     if len(chosen) < k:
-        for cand in evaluated_cands[1:]:
+        for cand in candidate_stream:
             if len(chosen) >= k:
                 break
             sk = _structural_family_key(cand.schedule)
             bk = (sk, cand.schedule.kc, cand.schedule.nc)
-            if bk not in seen_blocking:
+            if bk not in seen_blocking and cand.schedule not in seen_scheds:
                 chosen.append(cand)
+                seen_scheds.add(cand.schedule)
                 seen_blocking.add(bk)
 
     return chosen
@@ -716,8 +924,10 @@ def solve(
     warm_inputs: bool = True,
     repo_only: bool = False,
     filter_fn: Callable[[HardwareSpec, Problem, Schedule], bool] | None = None,
+    policy: str = "auto",
 ) -> SolveResult:
-    """Find the globally optimal Schedule for `(hw, prob)` via branch-and-bound."""
+    """Find the optimal Schedule for `(hw, prob)` using bare-metal or robust minimax policy."""
+    eff_policy = resolve_policy(hw, policy)
     modes = prob.legal_compute_modes(hw)
     if not allow_amx:
         modes = [m for m in modes if m[0] != "amx"]
@@ -742,11 +952,13 @@ def solve(
     best_ns = float("inf")
     best_cand: CandidateResult | None = None
     distinct_best: dict[str, CandidateResult] = {}
+    all_evals: list[CandidateResult] = []
     evaluated = 0
     pruned = 0
+    prune_mult = 1.25 if eff_policy == "robust" else 1.0
 
     for cand_lb, sched in raw:
-        if cand_lb > best_ns and len(distinct_best) >= top_k:
+        if cand_lb > best_ns * prune_mult and len(distinct_best) >= top_k:
             pruned += 1
             continue
         if check_feasibility(hw, prob, sched):
@@ -761,6 +973,8 @@ def solve(
         if not cost.feasible:
             continue
         cand = CandidateResult(schedule=sched, cost=cost, kernel_name=kname)
+        if eff_policy == "robust":
+            all_evals.append(cand)
         if cost.total_ns < best_ns:
             best_ns = cost.total_ns
             best_cand = cand
@@ -769,6 +983,21 @@ def solve(
             distinct_best[kname] = cand
 
     assert best_cand is not None, f"no feasible schedule found for {prob} on {hw.name}"
+
+    worst_regret_pct = 0.0
+    regime_gf: tuple[tuple[str, float], ...] = ()
+    contended_best: CandidateResult | None = best_cand
+    quiet_best: CandidateResult | None = best_cand
+
+    if eff_policy == "robust":
+        ranked_pool, worst_regret_pct, regime_gf, contended_best, quiet_best = (
+            _minimax_robust_ranking(hw, prob, all_evals, warm_inputs=warm_inputs)
+        )
+        best_cand = ranked_pool[0]
+        for c in ranked_pool[:top_k]:
+            prev = distinct_best.get(c.kernel_name)
+            if prev is None or c.schedule == best_cand.schedule:
+                distinct_best[c.kernel_name] = c
 
     top = tuple(
         sorted(distinct_best.values(), key=lambda c: c.cost.total_ns)[:top_k]
@@ -797,4 +1026,9 @@ def solve(
         evaluated_count=evaluated,
         pruned_count=pruned,
         achievable_sol=achievable,
+        policy_used=eff_policy,
+        worst_case_regret_pct=worst_regret_pct,
+        regime_gflops=regime_gf,
+        contended_best=contended_best,
+        quiet_best=quiet_best,
     )
