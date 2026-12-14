@@ -44,6 +44,10 @@ SweepOrder = Literal["a_panel_major", "b_panel_major"]
 LauncherKind = Literal["serial", "spin_pool", "parallelize"]
 
 
+def ceildiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
 @dataclass(frozen=True)
 class Problem:
     """One GEMM problem instance C[m, n] = A[m, k] * B[k, n]."""

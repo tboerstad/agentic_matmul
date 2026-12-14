@@ -344,7 +344,35 @@ def compare_documented_tables(mode: str = "optimal") -> str:
 
     gnr = granite_rapids_4c()
     hsw = haswell_2c()
-    lines: list[str] = []
+    def _format_table(
+        hw,
+        title: str,
+        rows: list[tuple],
+        fixed_dt: DType | None = None,
+    ) -> list[str]:
+        dt_col = "  dt " if fixed_dt is None else ""
+        tbl = [
+            f"=== {title} ===",
+            f"shape   {dt_col}  M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel",
+        ]
+        errs: list[float] = []
+        for row in rows:
+            if fixed_dt is None:
+                name, m, n, k, dt, doc_gf = row
+                dt_cell = f" {dt.value:3s}"
+            else:
+                name, m, n, k, doc_gf = row
+                dt = fixed_dt
+                dt_cell = ""
+            res = solve(hw, Problem(m, n, k, dt), verify_with_z3=False, repo_only=repo_only)
+            gf = res.best.cost.gflops
+            err = 100.0 * (gf - doc_gf) / doc_gf
+            errs.append(abs(err))
+            tbl.append(
+                f"{name:8s}{dt_cell} {m:4d} {n:5d} {k:5d} | {gf:9.1f} | {doc_gf:6d} | {err:+5.1f} | {res.best.cost.pct_sol:4.0f} | {res.best.kernel_name}"
+            )
+        tbl.append(f"median |err| = {_median(errs):.1f}% (mean = {sum(errs)/len(errs):.1f}%)")
+        return tbl
 
     gnr_f64_rows = [
         ("decode", 1, 11008, 2048, 25),
@@ -364,20 +392,6 @@ def compare_documented_tables(mode: str = "optimal") -> str:
         ("sq300", 300, 300, 300, 258),
         ("sq320", 320, 320, 320, 278),
     ]
-    lines.append(f"=== granite_rapids_4c (f64, {mode_tag} vs docs/SOL.md) ===")
-    lines.append("shape     M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
-    errs: list[float] = []
-    for name, m, n, k, doc_gf in gnr_f64_rows:
-        res = solve(gnr, Problem(m, n, k, DType.F64), verify_with_z3=False, repo_only=repo_only)
-        gf = res.best.cost.gflops
-        err = 100.0 * (gf - doc_gf) / doc_gf
-        errs.append(abs(err))
-        lines.append(
-            f"{name:8s} {m:4d} {n:5d} {k:5d} | {gf:9.1f} | {doc_gf:6d} | {err:+5.1f} | {res.best.cost.pct_sol:4.0f} | {res.best.kernel_name}"
-        )
-    lines.append(f"median |err| = {_median(errs):.1f}% (mean = {sum(errs)/len(errs):.1f}%)")
-    lines.append("")
-
     gnr_amx_rows = [
         ("prefill", 96, 11008, 2048, 1689),
         ("up-m256", 256, 11008, 2048, 2229),
@@ -392,20 +406,6 @@ def compare_documented_tables(mode: str = "optimal") -> str:
         ("box512", 512, 128, 512, 1655),
         ("sq320", 320, 320, 320, 1614),
     ]
-    lines.append(f"=== granite_rapids_4c (bf16 AMX, {mode_tag} vs docs/SOL.md) ===")
-    lines.append("shape     M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
-    errs_amx: list[float] = []
-    for name, m, n, k, doc_gf in gnr_amx_rows:
-        res = solve(gnr, Problem(m, n, k, DType.BF16), verify_with_z3=False, repo_only=repo_only)
-        gf = res.best.cost.gflops
-        err = 100.0 * (gf - doc_gf) / doc_gf
-        errs_amx.append(abs(err))
-        lines.append(
-            f"{name:8s} {m:4d} {n:5d} {k:5d} | {gf:9.1f} | {doc_gf:6d} | {err:+5.1f} | {res.best.cost.pct_sol:4.0f} | {res.best.kernel_name}"
-        )
-    lines.append(f"median |err| = {_median(errs_amx):.1f}% (mean = {sum(errs_amx)/len(errs_amx):.1f}%)")
-    lines.append("")
-
     hsw_rows = [
         ("prefill", 96, 11008, 2048, DType.F64, 57),
         ("sq512", 512, 512, 512, DType.F64, 68),
@@ -422,16 +422,9 @@ def compare_documented_tables(mode: str = "optimal") -> str:
         ("sq128", 128, 128, 128, DType.F32, 102),
         ("box512", 512, 128, 512, DType.F32, 139),
     ]
-    lines.append(f"=== haswell_2c (AVX2 f64/f32, {mode_tag} vs docs/SOL.md) ===")
-    lines.append("shape     dt   M     N     K | solver_GF | doc_GF |  err% | %SOL | picked_kernel")
-    errs_hsw: list[float] = []
-    for name, m, n, k, dt, doc_gf in hsw_rows:
-        res = solve(hsw, Problem(m, n, k, dt), verify_with_z3=False, repo_only=repo_only)
-        gf = res.best.cost.gflops
-        err = 100.0 * (gf - doc_gf) / doc_gf
-        errs_hsw.append(abs(err))
-        lines.append(
-            f"{name:8s} {dt.value:3s} {m:4d} {n:5d} {k:5d} | {gf:9.1f} | {doc_gf:6d} | {err:+5.1f} | {res.best.cost.pct_sol:4.0f} | {res.best.kernel_name}"
-        )
-    lines.append(f"median |err| = {_median(errs_hsw):.1f}% (mean = {sum(errs_hsw)/len(errs_hsw):.1f}%)")
-    return "\n".join(lines)
+    sections = [
+        _format_table(gnr, f"granite_rapids_4c (f64, {mode_tag} vs docs/SOL.md)", gnr_f64_rows, DType.F64),
+        _format_table(gnr, f"granite_rapids_4c (bf16 AMX, {mode_tag} vs docs/SOL.md)", gnr_amx_rows, DType.BF16),
+        _format_table(hsw, f"haswell_2c (AVX2 f64/f32, {mode_tag} vs docs/SOL.md)", hsw_rows),
+    ]
+    return "\n\n".join("\n".join(sec) for sec in sections)

@@ -69,10 +69,8 @@ The overall lower bound `total_ns` takes the maximum over compute and all memory
 
 The first version took the larger of compute time and each bandwidth time,
 which hides memory time under compute whenever the two are close. Measuring
-solver schedules on a live VM (recorded in `docs/MODEL_ITERATIONS.md`) showed
-every case 20% to 61% below that naive max prediction. The model now follows
-the Execution-Cache-Memory (ECM) structure, and the changes are documented
-with their evidence in `docs/MODEL_ITERATIONS.md`:
+solver schedules on a live VM showed every case 20% to 61% below that naive max
+prediction. The model now follows the Execution-Cache-Memory (ECM) structure:
 
 - **ECM sum.** The compute phase is `max(T_OL, T_nOL + T_data)`. `T_OL` is the
   FMA work. `T_nOL` is the load uops of the tile at the L1 load rate. `T_data`
@@ -102,7 +100,7 @@ with their evidence in `docs/MODEL_ITERATIONS.md`:
 - Unified `_emit_mc_kc_nc` supports all 12 `(pack_a, pack_b)` combinations (`none`/`widen_per_worker`/`widen_shared` paired with `none`/`shared_all`/`widen_per_worker`/`widen_shared`).
 - `_emit_packed` hoists `while pc < k:` outside the column-chunk loop for per-worker packed A so A panels stay packed across column tiles.
 - `_emit_grid2d` (`rowblock=True`) uses an `mc`-blocked B-panel-major sweep matching L1/L2 residency assumptions.
-- Full interior micro-tiles specialize via comptime `FULL_N: Bool` (`tile_core`, `tile_mul_full`, `tile_mul_pf_full`, `tile_mul_ahead_full` in `solver/mojo_rt/tile.mojo`) to emit branchless unmasked stores, C write prefetches, and C pre-loads when `SETS == 1` and `accumulate=True`.
+- Full interior micro-tiles specialize via comptime `FULL_N: Bool` (`tile_core`, `tile_mul`, and `tile_mul_pf` in `solver/mojo_rt/tile.mojo`) to emit branchless unmasked stores, C write prefetches, and C pre-loads when `SETS == 1` and `accumulate=True`.
 
 `solver/autotune.py` pairs zero-shot analytical ranking with bounded diverse-shortlist autotuning (`k` top diverse candidates benchmarked across interleaved multi-epoch runs against `matmul_dispatch`) and saves winning schedules per machine, shape, and dtype in `WisdomCache`.
 
@@ -163,8 +161,8 @@ Run commands from the repository root with `.venv/bin/python`:
 
 ## Validation Summary
 
-Current verified state after the ECM, associativity, two-level L2, codegen, autotuner, and dual-mode bare-metal/VM updates (historical measurement logs summarized in `docs/MODEL_ITERATIONS.md`; framework synthesis in `docs/SOL_FRAMEWORK.md`):
+Current verified state after the ECM, associativity, two-level L2, codegen, autotuner, and dual-mode bare-metal/VM updates (framework synthesis in `docs/SOL_FRAMEWORK.md`):
 - **Crossovers**: `23 / 24` empirical A/B crossover tests pass (Crossover 6, `Prefill PACK_A`, remains open at `229.2 vs 241.3`).
 - **`compare-doc --mode both`** (zero-fit solver vs `docs/SOL.md`): `granite_rapids_4c` f64 median `8.0%` (`mean=7.5%`), bf16 AMX median `19.9%` (`mean=33.8%`), and `haswell_2c` AVX2 median `7.2%` (`mean=8.9%`).
-- **Granite Rapids replay**: multi-candidate replay logs summarized in `docs/MODEL_ITERATIONS.md` reach `2.40%` mean clock-invariant regret across 10 shapes (`heldshort_it5` `n=71` median `|err|=13.2%`), `3.5%` train regret / `0.0%` heldout regret on 4c (`n=29`/`n=15`), and `1.6%` train regret / `0.0%` heldout regret on 2c (`n=28`/`n=15`).
+- **Granite Rapids replay**: multi-candidate empirical replays reach `2.40%` mean clock-invariant regret across 10 shapes (`heldshort_it5` `n=71` median `|err|=13.2%`), `3.5%` train regret / `0.0%` heldout regret on 4c (`n=29`/`n=15`), and `1.6%` train regret / `0.0%` heldout regret on 2c (`n=28`/`n=15`).
 - **Test gates**: `.venv/bin/pytest -v tests/test_solver.py` covers `40` tests (including dual-mode minimax policy, `HostProfile` fingerprinting, round-robin tournament variance gating, multi-sample calibration, compiled adaptive Mojo execution, and dynamic Mojo correctness across `31` SIMD/half-vec/AMX-fallback schedule configurations), Z3 `verify` passes on both `granite_rapids_4c` and `haswell_2c`, `gcc -Wall -Wextra -Werror` compiles `solver/hw_probe.c` cleanly, and `tests/test_dispatch.mojo`, `tests/test_dtypes.mojo`, and `examples/demo.mojo` pass on Mojo 1.4.0.

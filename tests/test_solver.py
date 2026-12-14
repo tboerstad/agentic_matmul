@@ -324,7 +324,7 @@ def test_empirical_crossovers_all_pass() -> None:
     # one open disagreement. The model charges unpacked A rows a conflict
     # penalty only when they overflow an L1 set, which six rows in a 12-way
     # set do not, and it puts the two schedules about 1% apart. On the live
-    # Granite Rapids VM of docs/MODEL_ITERATIONS.md the scratch kernels
+    # Granite Rapids VM, the scratch kernels
     # measured packed and in-place A within noise of each other on this shape.
     known_open = {6}
     failures = [

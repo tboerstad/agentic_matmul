@@ -24,7 +24,7 @@ import z3
 from solver.cost_model import CostBreakdown, evaluate
 from solver.hardware import DType, HardwareSpec
 from solver.lower_bound import compute_lower_bound
-from solver.schedule import Problem, Schedule
+from solver.schedule import Problem, Schedule, ceildiv
 
 
 @dataclass(frozen=True)
@@ -50,10 +50,6 @@ class VerificationReport:
     lb_sound: bool
     violations: tuple[str, ...]
     smt2: str
-
-
-def _ceildiv(a: int, b: int) -> int:
-    return (a + b - 1) // b
 
 
 def _tile_objective(
@@ -154,7 +150,7 @@ def prove_register_tile_optimum(
     cost_var = z3.Int("cost_per_mac_scaled")
 
     max_mr = min(m, hw.vec_regs, 12)
-    max_nv = min(_ceildiv(n, lanes) + 1, hw.vec_regs)
+    max_nv = min(ceildiv(n, lanes) + 1, hw.vec_regs)
 
     # Symbolic hardware vector + scalar GPR constraints matching Schedule.
     nv_total = nv_full_var + nv_half_var
@@ -182,7 +178,7 @@ def prove_register_tile_optimum(
     unbounded_check = z3.Solver()
     unbounded_check.add(hard_constraints)
     big_m = max(m, 64)
-    big_nv = max(_ceildiv(n, lanes), 16)
+    big_nv = max(ceildiv(n, lanes), 16)
     unbounded_check.add(mr_var == big_m, nv_full_var == big_nv, nv_half_var == 0)
     unbounded_unsat = unbounded_check.check() == z3.unsat
 

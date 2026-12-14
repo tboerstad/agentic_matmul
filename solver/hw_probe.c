@@ -29,6 +29,11 @@ static double now_ns(void) {
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
 }
 
+static double log_crossing(double x0, double y0, double x1, double y1, double thr) {
+    double frac = y0 > y1 ? (y0 - thr) / (y0 - y1) : 0.0;
+    return x0 * pow(x1 / x0, frac);
+}
+
 typedef struct {
     int size_bytes;
     int assoc;
@@ -91,8 +96,10 @@ static volatile uint64_t g_ptr_sink = 0;
 #define VEC_T __m512d
 #define VEC_ZERO() _mm512_setzero_pd()
 #define VEC_LOAD(p) _mm512_loadu_pd(p)
+#define VEC_LOAD_ALIGNED(p) _mm512_load_pd(p)
 #define VEC_STORE(p, v) _mm512_storeu_pd((p), (v))
 #define VEC_SET1(x) _mm512_set1_pd(x)
+#define VEC_ADD(a, b) _mm512_add_pd((a), (b))
 #define VEC_FMA(a, b, c) _mm512_fmadd_pd((a), (b), (c))
 
 #define VEC_F32_T __m512
@@ -101,75 +108,7 @@ static volatile uint64_t g_ptr_sink = 0;
 #define VEC_F32_STORE(p, v) _mm512_storeu_ps((p), (v))
 #define VEC_F32_SET1(x) _mm512_set1_ps(x)
 #define VEC_F32_FMA(a, b, c) _mm512_fmadd_ps((a), (b), (c))
-
-__attribute__((noinline))
-static double fma_burst_ghz(long iters) {
-    __m512d acc[FMA_CHAINS];
-    __m512d a = _mm512_set1_pd(1.0000001);
-    __m512d b = _mm512_set1_pd(0.9999999);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = _mm512_set1_pd((double)(i + 1) * 1e-12);
-    double t0 = now_ns();
-    for (long it = 0; it < iters; it++) {
-        #pragma GCC unroll 16
-        for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = _mm512_fmadd_pd(a, acc[i], b);
-    }
-    double t1 = now_ns();
-    double s = 0.0;
-    for (int i = 0; i < FMA_CHAINS; i++) s += ((double *)&acc[i])[0];
-    g_sink = s;
-    // Dual FMA ports retire 2 FMAs/cycle -> 16/2 = 8 cycles per iter.
-    return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0);
-}
-
-__attribute__((noinline))
-static double fma_burst_f32_ghz(long iters) {
-    __m512 acc[FMA_CHAINS];
-    __m512 a = _mm512_set1_ps(1.0000001f);
-    __m512 b = _mm512_set1_ps(0.9999999f);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = _mm512_set1_ps((float)(i + 1) * 1e-6f);
-    double t0 = now_ns();
-    for (long it = 0; it < iters; it++) {
-        #pragma GCC unroll 16
-        for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = _mm512_fmadd_ps(a, acc[i], b);
-    }
-    double t1 = now_ns();
-    float s = 0.0f;
-    for (int i = 0; i < FMA_CHAINS; i++) s += ((float *)&acc[i])[0];
-    g_sink = (double)s;
-    return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0);
-}
-
-__attribute__((noinline))
-static double fma_dep_latency_ns(long iters) {
-    __m512d acc = _mm512_set1_pd(1e-12);
-    __m512d a = _mm512_set1_pd(1.0000001);
-    __m512d b = _mm512_set1_pd(0.9999999);
-    double t0 = now_ns();
-    for (long it = 0; it < iters; it++) {
-        acc = _mm512_fmadd_pd(a, acc, b);
-    }
-    double t1 = now_ns();
-    g_sink = ((double *)&acc)[0];
-    return t1 - t0;
-}
-
-__attribute__((noinline))
-static double read_sweep(const double *buf, size_t n, int reps) {
-    __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();
-    __m512d acc2 = _mm512_setzero_pd(), acc3 = _mm512_setzero_pd();
-    for (int r = 0; r < reps; r++) {
-        for (size_t i = 0; i + 32 <= n; i += 32) {
-            acc0 = _mm512_add_pd(acc0, _mm512_load_pd(buf + i));
-            acc1 = _mm512_add_pd(acc1, _mm512_load_pd(buf + i + 8));
-            acc2 = _mm512_add_pd(acc2, _mm512_load_pd(buf + i + 16));
-            acc3 = _mm512_add_pd(acc3, _mm512_load_pd(buf + i + 24));
-        }
-    }
-    acc0 = _mm512_add_pd(_mm512_add_pd(acc0, acc1), _mm512_add_pd(acc2, acc3));
-    return ((double *)&acc0)[0];
-}
+#define UNROLL_FMA_CHAINS() _Pragma("GCC unroll 16")
 #else
 #define VEC_REGS 16
 #define VEC_BYTES 32
@@ -182,8 +121,10 @@ static double read_sweep(const double *buf, size_t n, int reps) {
 #define VEC_T __m256d
 #define VEC_ZERO() _mm256_setzero_pd()
 #define VEC_LOAD(p) _mm256_loadu_pd(p)
+#define VEC_LOAD_ALIGNED(p) _mm256_load_pd(p)
 #define VEC_STORE(p, v) _mm256_storeu_pd((p), (v))
 #define VEC_SET1(x) _mm256_set1_pd(x)
+#define VEC_ADD(a, b) _mm256_add_pd((a), (b))
 #define VEC_FMA(a, b, c) _mm256_fmadd_pd((a), (b), (c))
 
 #define VEC_F32_T __m256
@@ -192,37 +133,40 @@ static double read_sweep(const double *buf, size_t n, int reps) {
 #define VEC_F32_STORE(p, v) _mm256_storeu_ps((p), (v))
 #define VEC_F32_SET1(x) _mm256_set1_ps(x)
 #define VEC_F32_FMA(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#define UNROLL_FMA_CHAINS() _Pragma("GCC unroll 10")
+#endif
 
 __attribute__((noinline))
 static double fma_burst_ghz(long iters) {
-    __m256d acc[FMA_CHAINS];
-    __m256d a = _mm256_set1_pd(1.0000001);
-    __m256d b = _mm256_set1_pd(0.9999999);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = _mm256_set1_pd((double)(i + 1) * 1e-12);
+    VEC_T acc[FMA_CHAINS];
+    VEC_T a = VEC_SET1(1.0000001);
+    VEC_T b = VEC_SET1(0.9999999);
+    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = VEC_SET1((double)(i + 1) * 1e-12);
     double t0 = now_ns();
     for (long it = 0; it < iters; it++) {
-        #pragma GCC unroll 10
+        UNROLL_FMA_CHAINS()
         for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = _mm256_fmadd_pd(a, acc[i], b);
+            acc[i] = VEC_FMA(a, acc[i], b);
     }
     double t1 = now_ns();
     double s = 0.0;
     for (int i = 0; i < FMA_CHAINS; i++) s += ((double *)&acc[i])[0];
     g_sink = s;
+    // Dual FMA ports retire 2 FMAs/cycle: FMA_CHAINS / 2 cycles per iter.
     return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0);
 }
 
 __attribute__((noinline))
 static double fma_burst_f32_ghz(long iters) {
-    __m256 acc[FMA_CHAINS];
-    __m256 a = _mm256_set1_ps(1.0000001f);
-    __m256 b = _mm256_set1_ps(0.9999999f);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = _mm256_set1_ps((float)(i + 1) * 1e-6f);
+    VEC_F32_T acc[FMA_CHAINS];
+    VEC_F32_T a = VEC_F32_SET1(1.0000001f);
+    VEC_F32_T b = VEC_F32_SET1(0.9999999f);
+    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = VEC_F32_SET1((float)(i + 1) * 1e-6f);
     double t0 = now_ns();
     for (long it = 0; it < iters; it++) {
-        #pragma GCC unroll 10
+        UNROLL_FMA_CHAINS()
         for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = _mm256_fmadd_ps(a, acc[i], b);
+            acc[i] = VEC_F32_FMA(a, acc[i], b);
     }
     double t1 = now_ns();
     float s = 0.0f;
@@ -233,12 +177,12 @@ static double fma_burst_f32_ghz(long iters) {
 
 __attribute__((noinline))
 static double fma_dep_latency_ns(long iters) {
-    __m256d acc = _mm256_set1_pd(1e-12);
-    __m256d a = _mm256_set1_pd(1.0000001);
-    __m256d b = _mm256_set1_pd(0.9999999);
+    VEC_T acc = VEC_SET1(1e-12);
+    VEC_T a = VEC_SET1(1.0000001);
+    VEC_T b = VEC_SET1(0.9999999);
     double t0 = now_ns();
     for (long it = 0; it < iters; it++) {
-        acc = _mm256_fmadd_pd(a, acc, b);
+        acc = VEC_FMA(a, acc, b);
     }
     double t1 = now_ns();
     g_sink = ((double *)&acc)[0];
@@ -247,20 +191,20 @@ static double fma_dep_latency_ns(long iters) {
 
 __attribute__((noinline))
 static double read_sweep(const double *buf, size_t n, int reps) {
-    __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
-    __m256d acc2 = _mm256_setzero_pd(), acc3 = _mm256_setzero_pd();
+    VEC_T acc0 = VEC_ZERO(), acc1 = VEC_ZERO();
+    VEC_T acc2 = VEC_ZERO(), acc3 = VEC_ZERO();
+    const size_t step = 4 * LANES_F64;
     for (int r = 0; r < reps; r++) {
-        for (size_t i = 0; i + 16 <= n; i += 16) {
-            acc0 = _mm256_add_pd(acc0, _mm256_load_pd(buf + i));
-            acc1 = _mm256_add_pd(acc1, _mm256_load_pd(buf + i + 4));
-            acc2 = _mm256_add_pd(acc2, _mm256_load_pd(buf + i + 8));
-            acc3 = _mm256_add_pd(acc3, _mm256_load_pd(buf + i + 12));
+        for (size_t i = 0; i + step <= n; i += step) {
+            acc0 = VEC_ADD(acc0, VEC_LOAD_ALIGNED(buf + i));
+            acc1 = VEC_ADD(acc1, VEC_LOAD_ALIGNED(buf + i + LANES_F64));
+            acc2 = VEC_ADD(acc2, VEC_LOAD_ALIGNED(buf + i + 2 * LANES_F64));
+            acc3 = VEC_ADD(acc3, VEC_LOAD_ALIGNED(buf + i + 3 * LANES_F64));
         }
     }
-    acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    acc0 = VEC_ADD(VEC_ADD(acc0, acc1), VEC_ADD(acc2, acc3));
     return ((double *)&acc0)[0];
 }
-#endif
 
 static int cmp_double(const void *a, const void *b) {
     double da = *(const double *)a;
@@ -285,55 +229,34 @@ static double median_of(double *arr, int n) {
 // It also measures the differential per-call overhead between kc=32 and
 // kc=256 at the same total K steps.
 // ---------------------------------------------------------------------------
-__attribute__((noinline))
-static double tile_run_ns(const double *a, const double *b, double *c, long kc, long calls) {
-    double t0 = now_ns();
-    for (long call = 0; call < calls; call++) {
-        VEC_T acc[TILE_MR * TILE_NV];
-        #pragma GCC unroll 32
-        for (int i = 0; i < TILE_MR * TILE_NV; i++) acc[i] = VEC_ZERO();
-        for (long p = 0; p < kc; p++) {
-            VEC_T bv[TILE_NV];
-            #pragma GCC unroll 8
-            for (int v = 0; v < TILE_NV; v++) bv[v] = VEC_LOAD(b + p * (TILE_NV * LANES_F64) + v * LANES_F64);
-            #pragma GCC unroll 8
-            for (int r = 0; r < TILE_MR; r++) {
-                VEC_T av = VEC_SET1(a[p * TILE_MR + r]);
-                #pragma GCC unroll 8
-                for (int v = 0; v < TILE_NV; v++)
-                    acc[r * TILE_NV + v] = VEC_FMA(av, bv[v], acc[r * TILE_NV + v]);
-            }
-        }
-        #pragma GCC unroll 32
-        for (int i = 0; i < TILE_MR * TILE_NV; i++) VEC_STORE(c + i * LANES_F64, acc[i]);
-    }
-    return now_ns() - t0;
+#define DEFINE_TILE_RUN(NAME, ELEM_T, V_T, V_ZERO, V_LOAD, V_SET1, V_FMA, V_STORE, LANES) \
+__attribute__((noinline)) \
+static double NAME(const ELEM_T *a, const ELEM_T *b, ELEM_T *c, long kc, long calls) { \
+    double t0 = now_ns(); \
+    for (long call = 0; call < calls; call++) { \
+        V_T acc[TILE_MR * TILE_NV]; \
+        _Pragma("GCC unroll 32") \
+        for (int i = 0; i < TILE_MR * TILE_NV; i++) acc[i] = V_ZERO(); \
+        for (long p = 0; p < kc; p++) { \
+            V_T bv[TILE_NV]; \
+            _Pragma("GCC unroll 8") \
+            for (int v = 0; v < TILE_NV; v++) bv[v] = V_LOAD(b + p * (TILE_NV * (LANES)) + v * (LANES)); \
+            _Pragma("GCC unroll 8") \
+            for (int r = 0; r < TILE_MR; r++) { \
+                V_T av = V_SET1(a[p * TILE_MR + r]); \
+                _Pragma("GCC unroll 8") \
+                for (int v = 0; v < TILE_NV; v++) \
+                    acc[r * TILE_NV + v] = V_FMA(av, bv[v], acc[r * TILE_NV + v]); \
+            } \
+        } \
+        _Pragma("GCC unroll 32") \
+        for (int i = 0; i < TILE_MR * TILE_NV; i++) V_STORE(c + i * (LANES), acc[i]); \
+    } \
+    return now_ns() - t0; \
 }
 
-__attribute__((noinline))
-static double tile_run_f32_ns(const float *a, const float *b, float *c, long kc, long calls) {
-    double t0 = now_ns();
-    for (long call = 0; call < calls; call++) {
-        VEC_F32_T acc[TILE_MR * TILE_NV];
-        #pragma GCC unroll 32
-        for (int i = 0; i < TILE_MR * TILE_NV; i++) acc[i] = VEC_F32_ZERO();
-        for (long p = 0; p < kc; p++) {
-            VEC_F32_T bv[TILE_NV];
-            #pragma GCC unroll 8
-            for (int v = 0; v < TILE_NV; v++) bv[v] = VEC_F32_LOAD(b + p * (TILE_NV * LANES_F32) + v * LANES_F32);
-            #pragma GCC unroll 8
-            for (int r = 0; r < TILE_MR; r++) {
-                VEC_F32_T av = VEC_F32_SET1(a[p * TILE_MR + r]);
-                #pragma GCC unroll 8
-                for (int v = 0; v < TILE_NV; v++)
-                    acc[r * TILE_NV + v] = VEC_F32_FMA(av, bv[v], acc[r * TILE_NV + v]);
-            }
-        }
-        #pragma GCC unroll 32
-        for (int i = 0; i < TILE_MR * TILE_NV; i++) VEC_F32_STORE(c + i * LANES_F32, acc[i]);
-    }
-    return now_ns() - t0;
-}
+DEFINE_TILE_RUN(tile_run_ns, double, VEC_T, VEC_ZERO, VEC_LOAD, VEC_SET1, VEC_FMA, VEC_STORE, LANES_F64)
+DEFINE_TILE_RUN(tile_run_f32_ns, float, VEC_F32_T, VEC_F32_ZERO, VEC_F32_LOAD, VEC_F32_SET1, VEC_F32_FMA, VEC_F32_STORE, LANES_F32)
 
 static double measure_tile_efficiency(size_t l1_bytes, double *out_call_oh_cy) {
     long step_bytes = (TILE_MR + TILE_NV * LANES_F64) * (long)sizeof(double);
@@ -719,9 +642,7 @@ static void private_footprint_sweep(
         double thr = 0.85 * l1_peak;
         for (int i = l1_peak_idx + 1; i < count && sz[i] <= l1_bytes * 2; i++) {
             if (gbs[i] < thr) {
-                double hi = gbs[i - 1], lo = gbs[i];
-                double frac = hi > lo ? (hi - thr) / (hi - lo) : 0.0;
-                double cross = (double)sz[i - 1] * pow((double)sz[i] / (double)sz[i - 1], frac);
+                double cross = log_crossing((double)sz[i - 1], gbs[i - 1], (double)sz[i], gbs[i], thr);
                 double k = cross / (double)l1_bytes;
                 if (k < 0.35) k = 0.35;
                 if (k > 0.85) k = 0.85;
@@ -746,9 +667,7 @@ static void private_footprint_sweep(
         double thr = 0.85 * l2_peak + 0.15 * l3_floor;
         for (int i = l2_peak_idx + 1; i < count; i++) {
             if (gbs[i] < thr) {
-                double hi = gbs[i - 1], lo = gbs[i];
-                double frac = hi > lo ? (hi - thr) / (hi - lo) : 0.0;
-                double cross = (double)sz[i - 1] * pow((double)sz[i] / (double)sz[i - 1], frac);
+                double cross = log_crossing((double)sz[i - 1], gbs[i - 1], (double)sz[i], gbs[i], thr);
                 double k = cross / (double)l2_bytes;
                 if (k < 0.45) k = 0.45;
                 if (k > 0.85) k = 0.85;
@@ -811,9 +730,7 @@ static double effective_l3_bytes(
     double thr = sqrt(r_hi * r_lo);
     for (int i = imax + 1; i < n; i++) {
         if (pts[i].gbs < thr) {
-            double hi = pts[i - 1].gbs, lo = pts[i].gbs;
-            double frac = hi > lo ? (hi - thr) / (hi - lo) : 0.0;
-            return pts[i - 1].total_bytes * pow(pts[i].total_bytes / pts[i - 1].total_bytes, frac);
+            return log_crossing(pts[i - 1].total_bytes, pts[i - 1].gbs, pts[i].total_bytes, pts[i].gbs, thr);
         }
     }
     return 0.0;
@@ -923,9 +840,6 @@ static void measure_handoff(
     *out_agg_bpc = per_reader * (double)readers;
 }
 
-// ---------------------------------------------------------------------------
-// AMX tile costs: one K step is two A tiles, two B tiles and four tdpbf16ps.
-// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Row hops: short reads at page-crossing strides.
 //

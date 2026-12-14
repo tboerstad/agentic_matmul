@@ -11,6 +11,121 @@ from std.sys.intrinsics import (
 
 
 @always_inline
+def _tile_k_step[
+    cdtype: DType,
+    sd_a: DType,
+    sd_b: DType,
+    MR: Int,
+    NV: Int,
+    NH: Int,
+    SETS: Int,
+    BPF: Int,
+    SLOT_OFF: Int,
+    ao: Origin,
+    bo: Origin,
+](
+    ak: Pointer[Scalar[sd_a], ao],
+    a_rs: Int,
+    bk: Pointer[Scalar[sd_b], bo],
+    mut acc: Array[SIMD[cdtype, simd_width_of[cdtype]()], max(1, MR * NV * SETS)],
+    mut acc_h: Array[
+        SIMD[
+            cdtype,
+            simd_width_of[cdtype]() // 2 if simd_width_of[cdtype]() >= 2 else 1,
+        ],
+        max(1, MR * SETS * NH),
+    ],
+    mut bv: Array[SIMD[cdtype, simd_width_of[cdtype]()], max(1, NV)],
+):
+    comptime W = simd_width_of[cdtype]()
+    comptime HW = W // 2 if W >= 2 else 1
+    comptime NR = NV * W + NH * (W // 2)
+    comptime LPE = 64 // size_of[Scalar[sd_b]]()
+
+    comptime if BPF > 0:
+        comptime for v in range((NR + LPE - 1) // LPE):
+            prefetch[
+                PrefetchOptions().for_read().high_locality().to_data_cache()
+            ](bk.unsafe_offset((v + BPF) * LPE))
+    comptime if NV > 0:
+        comptime for v in range(NV):
+            bv[v] = (
+                bk.unsafe_offset(v * W)
+                .unsafe_load[width=W]()
+                .cast[cdtype]()
+            )
+    var bh = SIMD[cdtype, HW](0)
+    comptime if NH == 1:
+        bh = (
+            bk.unsafe_offset(NV * W)
+            .unsafe_load[width=HW]()
+            .cast[cdtype]()
+        )
+    comptime if NV > 0 or NH == 1:
+        comptime for r in range(MR):
+            var av_s = ak[unsafe_offset = r * a_rs].cast[cdtype]()
+            comptime if NV > 0:
+                var av = SIMD[cdtype, W](av_s)
+                comptime for v in range(NV):
+                    comptime SLOT = SLOT_OFF * NV + r * NV + v
+                    acc[SLOT] = av.fma(bv[v], acc[SLOT])
+            comptime if NH == 1:
+                var avh = SIMD[cdtype, HW](av_s)
+                comptime HSLOT = SLOT_OFF * MR + r
+                acc_h[HSLOT] = avh.fma(bh, acc_h[HSLOT])
+
+
+@always_inline
+def _store_full_tile[
+    cdtype: DType,
+    sd_c: DType,
+    MR: Int,
+    NV: Int,
+    NH: Int,
+    SETS: Int,
+    ALLOW_ACC: Bool,
+    co: MutOrigin,
+](
+    c: Pointer[Scalar[sd_c], co],
+    c_rs: Int,
+    acc: Array[SIMD[cdtype, simd_width_of[cdtype]()], max(1, MR * NV * SETS)],
+    acc_h: Array[
+        SIMD[
+            cdtype,
+            simd_width_of[cdtype]() // 2 if simd_width_of[cdtype]() >= 2 else 1,
+        ],
+        max(1, MR * SETS * NH),
+    ],
+    accumulate: Bool,
+):
+    comptime W = simd_width_of[cdtype]()
+    comptime HW = W // 2 if W >= 2 else 1
+    comptime if ALLOW_ACC:
+        if accumulate:
+            comptime for r in range(MR):
+                comptime if NV > 0:
+                    comptime for v in range(NV):
+                        var dst = c.unsafe_offset(r * c_rs + v * W)
+                        var cur = dst.unsafe_load[width=W]().cast[cdtype]()
+                        dst.unsafe_store((cur + acc[r * NV + v]).cast[sd_c]())
+                comptime if NH == 1:
+                    var dst_h = c.unsafe_offset(r * c_rs + NV * W)
+                    var cur_h = dst_h.unsafe_load[width=HW]().cast[cdtype]()
+                    dst_h.unsafe_store((cur_h + acc_h[r]).cast[sd_c]())
+            return
+    comptime for r in range(MR):
+        comptime if NV > 0:
+            comptime for v in range(NV):
+                c.unsafe_offset(r * c_rs + v * W).unsafe_store(
+                    acc[r * NV + v].cast[sd_c]()
+                )
+        comptime if NH == 1:
+            c.unsafe_offset(r * c_rs + NV * W).unsafe_store(
+                acc_h[r].cast[sd_c]()
+            )
+
+
+@always_inline
 def tile_core[
     cdtype: DType,
     sd_c: DType,
@@ -97,90 +212,27 @@ def tile_core[
                 ](pf_cur.unsafe_offset(l * LPE))
             pf_cur = pf_cur.unsafe_offset(pf_stride)
         comptime for u in range(KU):
-            var bk = b.unsafe_offset((p + u) * b_ks)
-            var ak = a.unsafe_offset((p + u) * a_ks)
-            comptime if BPF > 0:
-                comptime for v in range((NR + LPE - 1) // LPE):
-                    prefetch[
-                        PrefetchOptions()
-                        .for_read()
-                        .high_locality()
-                        .to_data_cache()
-                    ](bk.unsafe_offset((v + BPF) * LPE))
-            comptime if NV > 0:
-                comptime for v in range(NV):
-                    bv[v] = (
-                        bk.unsafe_offset(v * W)
-                        .unsafe_load[width=W]()
-                        .cast[cdtype]()
-                    )
-            comptime if NH == 1:
-                var bh = (
-                    bk.unsafe_offset(NV * W)
-                    .unsafe_load[width=HW]()
-                    .cast[cdtype]()
-                )
-                comptime for r in range(MR):
-                    var av_s = ak[unsafe_offset = r * a_rs].cast[cdtype]()
-                    comptime if NV > 0:
-                        var av = SIMD[cdtype, W](av_s)
-                        comptime for v in range(NV):
-                            comptime SLOT = (u % SETS) * NV + r * NV + v
-                            acc[SLOT] = av.fma(bv[v], acc[SLOT])
-                    var avh = SIMD[cdtype, HW](av_s)
-                    comptime HSLOT = (u % SETS) * MR + r
-                    acc_h[HSLOT] = avh.fma(bh, acc_h[HSLOT])
-            else:
-                comptime if NV > 0:
-                    comptime for r in range(MR):
-                        var av = SIMD[cdtype, W](
-                            ak[unsafe_offset = r * a_rs].cast[cdtype]()
-                        )
-                        comptime for v in range(NV):
-                            comptime SLOT = (u % SETS) * NV + r * NV + v
-                            acc[SLOT] = av.fma(bv[v], acc[SLOT])
+            _tile_k_step[
+                cdtype, sd_a, sd_b, MR, NV, NH, SETS, BPF, u % SETS
+            ](
+                a.unsafe_offset((p + u) * a_ks),
+                a_rs,
+                b.unsafe_offset((p + u) * b_ks),
+                acc,
+                acc_h,
+                bv,
+            )
         p += KU
 
     while p < kc:
-        var bk = b.unsafe_offset(p * b_ks)
-        var ak = a.unsafe_offset(p * a_ks)
-        comptime if BPF > 0:
-            comptime for v in range((NR + LPE - 1) // LPE):
-                prefetch[
-                    PrefetchOptions()
-                    .for_read()
-                    .high_locality()
-                    .to_data_cache()
-                ](bk.unsafe_offset((v + BPF) * LPE))
-        comptime if NV > 0:
-            comptime for v in range(NV):
-                bv[v] = (
-                    bk.unsafe_offset(v * W)
-                    .unsafe_load[width=W]()
-                    .cast[cdtype]()
-                )
-        comptime if NH == 1:
-            var bh = (
-                bk.unsafe_offset(NV * W)
-                .unsafe_load[width=HW]()
-                .cast[cdtype]()
-            )
-            comptime for r in range(MR):
-                var av_s = ak[unsafe_offset = r * a_rs].cast[cdtype]()
-                comptime if NV > 0:
-                    var av = SIMD[cdtype, W](av_s)
-                    comptime for v in range(NV):
-                        acc[r * NV + v] = av.fma(bv[v], acc[r * NV + v])
-                var avh = SIMD[cdtype, HW](av_s)
-                acc_h[r] = avh.fma(bh, acc_h[r])
-        else:
-            comptime if NV > 0:
-                comptime for r in range(MR):
-                    var av = SIMD[cdtype, W](
-                        ak[unsafe_offset = r * a_rs].cast[cdtype]()
-                    )
-                    comptime for v in range(NV):
-                        acc[r * NV + v] = av.fma(bv[v], acc[r * NV + v])
+        _tile_k_step[cdtype, sd_a, sd_b, MR, NV, NH, SETS, BPF, 0](
+            a.unsafe_offset(p * a_ks),
+            a_rs,
+            b.unsafe_offset(p * b_ks),
+            acc,
+            acc_h,
+            bv,
+        )
         p += 1
 
     comptime for u in range(1, SETS):
@@ -191,72 +243,14 @@ def tile_core[
             acc_h[0] += acc_h[u]
 
     comptime if FULL_N:
-        comptime if SETS == 1:
-            comptime for r in range(MR):
-                comptime if NV > 0:
-                    comptime for v in range(NV):
-                        c.unsafe_offset(r * c_rs + v * W).unsafe_store(
-                            acc[r * NV + v].cast[sd_c]()
-                        )
-                comptime if NH == 1:
-                    c.unsafe_offset(r * c_rs + NV * W).unsafe_store(
-                        acc_h[r].cast[sd_c]()
-                    )
-        else:
-            if accumulate:
-                comptime for r in range(MR):
-                    comptime if NV > 0:
-                        comptime for v in range(NV):
-                            var dst = c.unsafe_offset(r * c_rs + v * W)
-                            var cur = dst.unsafe_load[width=W]().cast[cdtype]()
-                            dst.unsafe_store(
-                                (cur + acc[r * NV + v]).cast[sd_c]()
-                            )
-                    comptime if NH == 1:
-                        var dst_h = c.unsafe_offset(r * c_rs + NV * W)
-                        var cur_h = (
-                            dst_h.unsafe_load[width=HW]().cast[cdtype]()
-                        )
-                        dst_h.unsafe_store((cur_h + acc_h[r]).cast[sd_c]())
-            else:
-                comptime for r in range(MR):
-                    comptime if NV > 0:
-                        comptime for v in range(NV):
-                            c.unsafe_offset(r * c_rs + v * W).unsafe_store(
-                                acc[r * NV + v].cast[sd_c]()
-                            )
-                    comptime if NH == 1:
-                        c.unsafe_offset(r * c_rs + NV * W).unsafe_store(
-                            acc_h[r].cast[sd_c]()
-                        )
+        _store_full_tile[cdtype, sd_c, MR, NV, NH, SETS, SETS != 1](
+            c, c_rs, acc, acc_h, accumulate
+        )
     else:
         if cols == NR:
-            if accumulate:
-                comptime for r in range(MR):
-                    comptime if NV > 0:
-                        comptime for v in range(NV):
-                            var dst = c.unsafe_offset(r * c_rs + v * W)
-                            var cur = dst.unsafe_load[width=W]().cast[cdtype]()
-                            dst.unsafe_store(
-                                (cur + acc[r * NV + v]).cast[sd_c]()
-                            )
-                    comptime if NH == 1:
-                        var dst_h = c.unsafe_offset(r * c_rs + NV * W)
-                        var cur_h = (
-                            dst_h.unsafe_load[width=HW]().cast[cdtype]()
-                        )
-                        dst_h.unsafe_store((cur_h + acc_h[r]).cast[sd_c]())
-            else:
-                comptime for r in range(MR):
-                    comptime if NV > 0:
-                        comptime for v in range(NV):
-                            c.unsafe_offset(r * c_rs + v * W).unsafe_store(
-                                acc[r * NV + v].cast[sd_c]()
-                            )
-                    comptime if NH == 1:
-                        c.unsafe_offset(r * c_rs + NV * W).unsafe_store(
-                            acc_h[r].cast[sd_c]()
-                        )
+            _store_full_tile[cdtype, sd_c, MR, NV, NH, SETS, True](
+                c, c_rs, acc, acc_h, accumulate
+            )
         else:
             var lane = SIMD[DType.int32, W]()
             comptime for e in range(W):
@@ -317,6 +311,8 @@ def tile_mul[
     NV: Int,
     NH: Int,
     KU: Int,
+    BPF: Int,
+    FULL_N: Bool,
     co: MutOrigin,
     ao: Origin,
     bo: Origin,
@@ -333,38 +329,7 @@ def tile_mul[
     accumulate: Bool,
 ):
     var none = Array[Scalar[sd_b], 1](fill=0)
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, 0, False](
-        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
-    )
-
-
-@always_inline
-def tile_mul_full[
-    cdtype: DType,
-    sd_c: DType,
-    sd_a: DType,
-    sd_b: DType,
-    MR: Int,
-    NV: Int,
-    NH: Int,
-    KU: Int,
-    co: MutOrigin,
-    ao: Origin,
-    bo: Origin,
-](
-    c: Pointer[Scalar[sd_c], co],
-    c_rs: Int,
-    a: Pointer[Scalar[sd_a], ao],
-    a_rs: Int,
-    a_ks: Int,
-    b: Pointer[Scalar[sd_b], bo],
-    b_ks: Int,
-    kc: Int,
-    cols: Int,
-    accumulate: Bool,
-):
-    var none = Array[Scalar[sd_b], 1](fill=0)
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, 0, True](
+    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, BPF, FULL_N](
         c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
     )
 
@@ -380,6 +345,7 @@ def tile_mul_pf[
     NH: Int,
     KU: Int,
     PFL: Int,
+    FULL_N: Bool,
     co: MutOrigin,
     ao: Origin,
     bo: Origin,
@@ -398,106 +364,8 @@ def tile_mul_pf[
     pf: Pointer[Scalar[sd_b], po],
     pf_stride: Int,
 ):
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, PFL, 0, False](
+    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, PFL, 0, FULL_N](
         c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, pf, pf_stride
-    )
-
-
-@always_inline
-def tile_mul_pf_full[
-    cdtype: DType,
-    sd_c: DType,
-    sd_a: DType,
-    sd_b: DType,
-    MR: Int,
-    NV: Int,
-    NH: Int,
-    KU: Int,
-    PFL: Int,
-    co: MutOrigin,
-    ao: Origin,
-    bo: Origin,
-    po: Origin,
-](
-    c: Pointer[Scalar[sd_c], co],
-    c_rs: Int,
-    a: Pointer[Scalar[sd_a], ao],
-    a_rs: Int,
-    a_ks: Int,
-    b: Pointer[Scalar[sd_b], bo],
-    b_ks: Int,
-    kc: Int,
-    cols: Int,
-    accumulate: Bool,
-    pf: Pointer[Scalar[sd_b], po],
-    pf_stride: Int,
-):
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, PFL, 0, True](
-        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, pf, pf_stride
-    )
-
-
-@always_inline
-def tile_mul_ahead[
-    cdtype: DType,
-    sd_c: DType,
-    sd_a: DType,
-    sd_b: DType,
-    MR: Int,
-    NV: Int,
-    NH: Int,
-    KU: Int,
-    BPF: Int,
-    co: MutOrigin,
-    ao: Origin,
-    bo: Origin,
-](
-    c: Pointer[Scalar[sd_c], co],
-    c_rs: Int,
-    a: Pointer[Scalar[sd_a], ao],
-    a_rs: Int,
-    a_ks: Int,
-    b: Pointer[Scalar[sd_b], bo],
-    b_ks: Int,
-    kc: Int,
-    cols: Int,
-    accumulate: Bool,
-):
-    var none = Array[Scalar[sd_b], 1](fill=0)
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, BPF, False](
-        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
-    )
-
-
-@always_inline
-def tile_mul_ahead_full[
-    cdtype: DType,
-    sd_c: DType,
-    sd_a: DType,
-    sd_b: DType,
-    MR: Int,
-    NV: Int,
-    NH: Int,
-    KU: Int,
-    BPF: Int,
-    co: MutOrigin,
-    ao: Origin,
-    bo: Origin,
-](
-    c: Pointer[Scalar[sd_c], co],
-    c_rs: Int,
-    a: Pointer[Scalar[sd_a], ao],
-    a_rs: Int,
-    a_ks: Int,
-    b: Pointer[Scalar[sd_b], bo],
-    b_ks: Int,
-    kc: Int,
-    cols: Int,
-    accumulate: Bool,
-):
-    var none = Array[Scalar[sd_b], 1](fill=0)
-    tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, BPF, True](
-        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
     )
 
 
@@ -529,9 +397,39 @@ def tile_rows[
     """Run an exact `rows`-row register tile (< MR) over packed or full B."""
     comptime for r in range(1, MR):
         if rows == r:
-            tile_mul[cdtype, sd_c, sd_a, sd_b, r, NV, NH, KU](
+            tile_mul[cdtype, sd_c, sd_a, sd_b, r, NV, NH, KU, 0, False](
                 c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate
             )
+
+
+@always_inline
+def _masked_k_step[
+    cdtype: DType,
+    sd_a: DType,
+    sd_b: DType,
+    R: Int,
+    NV: Int,
+    ao: Origin,
+    bo: Origin,
+](
+    ak: Pointer[Scalar[sd_a], ao],
+    a_rs: Int,
+    bk: Pointer[Scalar[sd_b], bo],
+    masks: Array[SIMD[DType.bool, simd_width_of[cdtype]()], NV],
+    mut acc: Array[SIMD[cdtype, simd_width_of[cdtype]()], R * NV],
+):
+    comptime W = simd_width_of[cdtype]()
+    var bv = Array[SIMD[cdtype, W], NV](uninitialized=True)
+    comptime for v in range(NV):
+        bv[v] = masked_load[W](
+            bk.unsafe_offset(v * W), masks[v], SIMD[sd_b, W](0)
+        ).cast[cdtype]()
+    comptime for r in range(R):
+        var av = SIMD[cdtype, W](
+            ak[unsafe_offset = r * a_rs].cast[cdtype]()
+        )
+        comptime for v in range(NV):
+            acc[r * NV + v] = av.fma(bv[v], acc[r * NV + v])
 
 
 @always_inline
@@ -574,34 +472,22 @@ def _masked_tile[
     var p = 0
     while p + KU <= kc:
         comptime for u in range(KU):
-            var bk = b.unsafe_offset((p + u) * b_ks)
-            var ak = a.unsafe_offset((p + u) * a_ks)
-            var bv = Array[SIMD[cdtype, W], NV](uninitialized=True)
-            comptime for v in range(NV):
-                bv[v] = masked_load[W](
-                    bk.unsafe_offset(v * W), masks[v], SIMD[sd_b, W](0)
-                ).cast[cdtype]()
-            comptime for r in range(R):
-                var av = SIMD[cdtype, W](
-                    ak[unsafe_offset = r * a_rs].cast[cdtype]()
-                )
-                comptime for v in range(NV):
-                    acc[r * NV + v] = av.fma(bv[v], acc[r * NV + v])
+            _masked_k_step[cdtype, sd_a, sd_b, R, NV](
+                a.unsafe_offset((p + u) * a_ks),
+                a_rs,
+                b.unsafe_offset((p + u) * b_ks),
+                masks,
+                acc,
+            )
         p += KU
     while p < kc:
-        var bk = b.unsafe_offset(p * b_ks)
-        var ak = a.unsafe_offset(p * a_ks)
-        var bv = Array[SIMD[cdtype, W], NV](uninitialized=True)
-        comptime for v in range(NV):
-            bv[v] = masked_load[W](
-                bk.unsafe_offset(v * W), masks[v], SIMD[sd_b, W](0)
-            ).cast[cdtype]()
-        comptime for r in range(R):
-            var av = SIMD[cdtype, W](
-                ak[unsafe_offset = r * a_rs].cast[cdtype]()
-            )
-            comptime for v in range(NV):
-                acc[r * NV + v] = av.fma(bv[v], acc[r * NV + v])
+        _masked_k_step[cdtype, sd_a, sd_b, R, NV](
+            a.unsafe_offset(p * a_ks),
+            a_rs,
+            b.unsafe_offset(p * b_ks),
+            masks,
+            acc,
+        )
         p += 1
 
     comptime for r in range(R):
@@ -788,6 +674,7 @@ def pack_b_slab[
     pdtype: DType,
     NV: Int,
     NH: Int,
+    PREFETCH: Bool,
     bo: Origin,
     po: MutOrigin,
 ](
@@ -807,9 +694,10 @@ def pack_b_slab[
 
     for p in range(kc):
         var src_row = b_top.unsafe_offset(p * b_rs)
-        prefetch[
-            PrefetchOptions().for_read().high_locality().to_data_cache()
-        ](b_top.unsafe_offset((p + 8) * b_rs))
+        comptime if PREFETCH:
+            prefetch[
+                PrefetchOptions().for_read().high_locality().to_data_cache()
+            ](b_top.unsafe_offset((p + 8) * b_rs))
         for jp in range(full_panels):
             var src = src_row.unsafe_offset(jp * NR)
             var dst = bp.unsafe_offset(jp * slab_kc_stride * NR + p * NR)
@@ -833,60 +721,6 @@ def pack_b_slab[
             var dst = bp.unsafe_offset(
                 full_panels * slab_kc_stride * NR + p * NR
             )
-            for j in range(NR):
-                if j < rem:
-                    dst[unsafe_offset=j] = src[unsafe_offset=j].cast[pdtype]()
-                else:
-                    dst[unsafe_offset=j] = Scalar[pdtype](0)
-
-
-@always_inline
-def pack_b_panel_all[
-    sdtype: DType,
-    pdtype: DType,
-    NV: Int,
-    NH: Int,
-    bo: Origin,
-    po: MutOrigin,
-](
-    b_row0: Pointer[Scalar[sdtype], bo],
-    b_rs: Int,
-    bp_all: Pointer[Scalar[pdtype], po],
-    k0: Int,
-    k_rows: Int,
-    n_total: Int,
-    slab_k: Int,
-):
-    """Pack rows [0, k_rows) relative to `b_row0` across all `n_total` columns for shared B."""
-    comptime W = simd_width_of[pdtype]()
-    comptime HW = W // 2 if W >= 2 else 1
-    comptime NR = NV * W + NH * (W // 2)
-    var full_panels = n_total // NR
-    var rem = n_total % NR
-    for local_p in range(k_rows):
-        var p = k0 + local_p
-        var src_row = b_row0.unsafe_offset(local_p * b_rs)
-        for jp in range(full_panels):
-            var src = src_row.unsafe_offset(jp * NR)
-            var dst = bp_all.unsafe_offset(jp * slab_k * NR + p * NR)
-            comptime if NV > 0:
-                comptime for v in range(NV):
-                    dst.unsafe_store[width=W](
-                        offset=v * W,
-                        val=src.unsafe_load[width=W](offset=v * W).cast[
-                            pdtype
-                        ](),
-                    )
-            comptime if NH == 1:
-                dst.unsafe_store[width=HW](
-                    offset=NV * W,
-                    val=src.unsafe_load[width=HW](offset=NV * W).cast[
-                        pdtype
-                    ](),
-                )
-        if rem > 0:
-            var src = src_row.unsafe_offset(full_panels * NR)
-            var dst = bp_all.unsafe_offset(full_panels * slab_k * NR + p * NR)
             for j in range(NR):
                 if j < rem:
                     dst[unsafe_offset=j] = src[unsafe_offset=j].cast[pdtype]()

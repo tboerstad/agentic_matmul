@@ -18,7 +18,7 @@ from solver.codegen import (
     emit_kernel_fn,
     emit_module_header,
 )
-from solver.hardware import DType, get_preset
+from solver.hardware import DType, HardwareSpec, get_preset
 from solver.optimize import generate_candidates, solve
 from solver.schedule import Problem
 from solver.verify import prove_register_tile_optimum, verify_lower_bound_soundness
@@ -31,11 +31,26 @@ def _parse_shape(spec: str) -> tuple[int, int, int]:
     return int(parts[0]), int(parts[1]), int(parts[2])
 
 
-def _cmd_solve(args: argparse.Namespace) -> int:
+def _load_problem(args: argparse.Namespace) -> tuple[HardwareSpec, Problem]:
     hw = get_preset(args.machine)
     m, n, k = _parse_shape(args.shape)
     dt = DType(args.dtype)
     prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    return hw, prob
+
+
+def _add_problem_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--machine", default="granite_rapids_4c")
+    parser.add_argument("--shape", required=True)
+    parser.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--no-amx", action="store_true")
+    parser.add_argument("--cold-pool", action="store_true")
+    parser.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
+
+
+def _cmd_solve(args: argparse.Namespace) -> int:
+    hw, prob = _load_problem(args)
     res = solve(
         hw,
         prob,
@@ -52,7 +67,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     ach = res.achievable_sol
     print(f"Machine: {hw.name} ({hw.cores} cores @ {hw.ghz:.3f} GHz, vec={hw.vec_regs}x{hw.vec_bytes}B)")
     print(f"Policy:  {res.policy_used} (fingerprint={hw.fingerprint()}, worst_case_regret={res.worst_case_regret_pct:.2f}%)")
-    print(f"Problem: {m}x{n}x{k} storage={dt.value} fast={args.fast}")
+    print(f"Problem: {prob.m}x{prob.n}x{prob.k} storage={prob.storage_dtype.value} fast={args.fast}")
     print(
         f"SOL LB:  {lb.sol_gflops:.1f} GFLOPS ({lb.total_ns:.1f} ns, bound={lb.bound_by}, "
         f"engine={lb.engine}/{lb.compute_dtype.value})"
@@ -148,10 +163,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
 
 
 def _cmd_codegen(args: argparse.Namespace) -> int:
-    hw = get_preset(args.machine)
-    m, n, k = _parse_shape(args.shape)
-    dt = DType(args.dtype)
-    prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    hw, prob = _load_problem(args)
     res = solve(
         hw,
         prob,
@@ -160,9 +172,9 @@ def _cmd_codegen(args: argparse.Namespace) -> int:
         filter_fn=can_emit,
         policy=args.policy,
     )
-    fn_name = f"gemm_{m}x{n}x{k}_{dt.value}"
+    fn_name = f"gemm_{prob.m}x{prob.n}x{prob.k}_{prob.storage_dtype.value}"
     if args.bench:
-        code = emit_bench_file([BenchSpec(name=f"{m}x{n}x{k}_{dt.value}", hw=hw, prob=prob, sched=res.best.schedule)])
+        code = emit_bench_file([BenchSpec(name=f"{prob.m}x{prob.n}x{prob.k}_{prob.storage_dtype.value}", hw=hw, prob=prob, sched=res.best.schedule)])
     elif args.adaptive:
         safe_s = res.contended_best.schedule if res.contended_best is not None else res.best.schedule
         fast_s = res.quiet_best.schedule if res.quiet_best is not None else res.best.schedule
@@ -178,10 +190,7 @@ def _cmd_codegen(args: argparse.Namespace) -> int:
 
 
 def _cmd_autotune(args: argparse.Namespace) -> int:
-    hw = get_preset(args.machine)
-    m, n, k = _parse_shape(args.shape)
-    dt = DType(args.dtype)
-    prob = Problem(m, n, k, dt, allow_fast=args.fast, warm_pool=not args.cold_pool)
+    hw, prob = _load_problem(args)
     cache = WisdomCache(args.cache) if args.cache is not None else None
     at = select_kernel(
         hw,
@@ -227,13 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_solve = sub.add_parser("solve", help="Find optimal Schedule for a shape and machine")
-    p_solve.add_argument("--machine", default="granite_rapids_4c")
-    p_solve.add_argument("--shape", required=True)
-    p_solve.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
-    p_solve.add_argument("--fast", action="store_true")
-    p_solve.add_argument("--no-amx", action="store_true")
-    p_solve.add_argument("--cold-pool", action="store_true")
-    p_solve.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
+    _add_problem_args(p_solve)
     p_solve.add_argument("--top", type=int, default=5)
     p_solve.set_defaults(func=_cmd_solve)
 
@@ -254,26 +257,14 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.set_defaults(func=_cmd_calibrate)
 
     p_cg = sub.add_parser("codegen", help="Emit standalone Mojo GEMM kernel or benchmark")
-    p_cg.add_argument("--machine", default="granite_rapids_4c")
-    p_cg.add_argument("--shape", required=True)
-    p_cg.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
-    p_cg.add_argument("--fast", action="store_true")
-    p_cg.add_argument("--no-amx", action="store_true")
-    p_cg.add_argument("--cold-pool", action="store_true")
-    p_cg.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
+    _add_problem_args(p_cg)
     p_cg.add_argument("--adaptive", action="store_true")
     p_cg.add_argument("--bench", action="store_true")
     p_cg.add_argument("--out", default=None)
     p_cg.set_defaults(func=_cmd_codegen)
 
     p_at = sub.add_parser("autotune", help="Run zero-shot or diverse-shortlist autotuning")
-    p_at.add_argument("--machine", default="granite_rapids_4c")
-    p_at.add_argument("--shape", required=True)
-    p_at.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
-    p_at.add_argument("--fast", action="store_true")
-    p_at.add_argument("--no-amx", action="store_true")
-    p_at.add_argument("--cold-pool", action="store_true")
-    p_at.add_argument("--policy", default="auto", choices=["auto", "bare_metal", "robust"])
+    _add_problem_args(p_at)
     p_at.add_argument("--mode", default="autotune", choices=["zero-shot", "autotune"])
     p_at.add_argument("--k", type=int, default=8)
     p_at.add_argument("--slack", type=float, default=0.15)

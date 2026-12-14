@@ -22,7 +22,7 @@ Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, 
    Analytical accuracy translates into live speed only when generated loops execute the modeled residency schedule verbatim. Three concrete codegen improvements closed the Haswell 2c performance gap:
    - `mc`-blocked B-panel-major sweep in `_emit_grid2d` (`rowblock=True`), sweeping `gr` across `mc` strips so each `kc * NR` B panel stays hot inside 32 KiB L1D.
    - Hoisting `while pc < k:` outside `for t:` in `_emit_packed` when `pack_a` is per-worker or widened per-worker, preventing redundant A repacking across column chunks.
-   - Comptime `FULL_N: Bool` specialization in `tile_core` (`tile_mul_full`, `tile_mul_pf_full`, `tile_mul_ahead_full`), emitting branchless unmasked stores, C write prefetches, and C register pre-loads when `SETS == 1` and `accumulate=True`.
+   - Comptime `FULL_N: Bool` specialization in `tile_core` (`tile_mul` and `tile_mul_pf`), emitting branchless unmasked stores, C write prefetches, and C register pre-loads when `SETS == 1` and `accumulate=True`.
    Additional codegen coverage includes unified `_emit_mc_kc_nc` supporting all 12 `(pack_a, pack_b)` combinations (`none`/`widen_per_worker`/`widen_shared` paired with `none`/`shared_all`/`widen_per_worker`/`widen_shared`), `_emit_kc_mc_nc`, fixed transpose worker slicing in `_emit_rowdot` (`(wid * k) // ph0_w`, guarded by `sched.nr_full_vecs == prob.n` in `can_emit`), guarded AMX emissions via `amx_usable`, and correctness-verified `emit_bench_file` / `emit_tournament_file`.
 
 5. **Bounded diverse-shortlist autotuning and `WisdomCache` (`solver/autotune.py`)**
@@ -38,7 +38,7 @@ Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, 
 
 ## 2. Verified Multi-Architecture Evidence
 
-All live Haswell experiments ran on a 2-core `Intel(R) Xeon(R) CPU @ 2.30GHz` VM (AVX2, FMA, 32 KiB L1d, 256 KiB L2, 45 MiB L3), calibrated via `hw_probe.c` (`calibrated_2c_avx2`, `2.239 GHz`, `vec_regs=16`, `vec_bytes=32`). Granite Rapids AVX-512/AMX evidence comes from 4-core and 2-core empirical measurement logs documented in `docs/MODEL_ITERATIONS.md`.
+All live Haswell experiments ran on a 2-core `Intel(R) Xeon(R) CPU @ 2.30GHz` VM (AVX2, FMA, 32 KiB L1d, 256 KiB L2, 45 MiB L3), calibrated via `hw_probe.c` (`calibrated_2c_avx2`, `2.239 GHz`, `vec_regs=16`, `vec_bytes=32`). Granite Rapids AVX-512/AMX evidence comes from 4-core and 2-core empirical measurement logs from live calibration runs.
 
 ### 2.1 Zero-Fit Analytical Coverage (`compare-doc --mode both` and Crossovers)
 
@@ -55,8 +55,8 @@ All live Haswell experiments ran on a 2-core `Intel(R) Xeon(R) CPU @ 2.30GHz` VM
 
 | Replay Dataset | Machine Profile | Train Summary | Heldout Summary |
 | :--- | :--- | :--- | :--- |
-| `fixed_run3` (`MODEL_ITERATIONS.md`) | 4-core Granite Rapids VM calibration | `n=29`, median `|err|=13.4%`, mean `20.9%`, bias `+2.2%`, regret `3.5%` | `n=15`, median `|err|=13.4%`, mean `13.6%`, bias `+8.6%`, regret `0.0%` |
-| `fixed_2c` (`MODEL_ITERATIONS.md`) | 2-core Granite Rapids VM calibration | `n=28`, median `|err|=15.8%`, mean `22.1%`, bias `+12.9%`, regret `1.6%` | `n=15`, median `|err|=11.3%`, mean `12.7%`, bias `+9.2%`, regret `0.0%` |
+| `fixed_run3` | 4-core Granite Rapids VM calibration | `n=29`, median `|err|=13.4%`, mean `20.9%`, bias `+2.2%`, regret `3.5%` | `n=15`, median `|err|=13.4%`, mean `13.6%`, bias `+8.6%`, regret `0.0%` |
+| `fixed_2c` | 2-core Granite Rapids VM calibration | `n=28`, median `|err|=15.8%`, mean `22.1%`, bias `+12.9%`, regret `1.6%` | `n=15`, median `|err|=11.3%`, mean `12.7%`, bias `+9.2%`, regret `0.0%` |
 | `heldshort_it5` (`LAUNCH=7611.7 ns`) | 4-core Granite Rapids VM calibration | (heldout multi-candidate pool) | `n=71`, score median `|err|=13.2%`, mean `18.8%`, bias `+4.7%`, `within15%=38/71` |
 
 On the 10 multi-candidate shapes in `heldshort_it5`, zero-shot unscaled `solver.evaluate` ranking achieves `2.40%` mean clock-invariant AB-ratio regret (`up-m512` `0.00%`, `dn-m512` `0.58%`, `sq1024` `0.00%`, `m512g-f32` `0.00%`, `up-m256-f32` `6.81%`, `thin-f32` `5.82%`, `deepk` `1.80%`, `fewrow` `6.40%`, `decode-f32` `2.55%`, `prefill-bf16` `0.00%`). When sorted with per-point turbo-peak scaling, the raw un-normalized GFLOPS ranking regret is `7.7%` (or `4.06%` clock-invariant AB-ratio regret across those same 10 shapes).

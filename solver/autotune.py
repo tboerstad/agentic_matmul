@@ -71,10 +71,10 @@ class AutotuneResult:
     picked: CandidateResult
     rank1: CandidateResult
     shortlist: tuple[CandidateResult, ...]
-    measured: tuple[MeasuredCandidate, ...]
-    regret_pct: float
-    surprise_pct: float | None
-    surprise_detail: str | None
+    measured: tuple[MeasuredCandidate, ...] = ()
+    regret_pct: float = 0.0
+    surprise_pct: float | None = None
+    surprise_detail: str | None = None
     policy_used: str = "bare_metal"
     confident: bool = True
     cached_written: bool = False
@@ -299,13 +299,7 @@ def select_kernel(
             picked=res.best,
             rank1=res.best,
             shortlist=(res.best,),
-            measured=(),
-            regret_pct=0.0,
-            surprise_pct=None,
-            surprise_detail=None,
             policy_used=eff_policy,
-            confident=True,
-            cached_written=False,
             worst_case_regret_pct=res.worst_case_regret_pct,
         )
 
@@ -326,13 +320,7 @@ def select_kernel(
                     picked=c_cand,
                     rank1=c_cand,
                     shortlist=(c_cand,),
-                    measured=(),
-                    regret_pct=0.0,
-                    surprise_pct=None,
-                    surprise_detail=None,
                     policy_used=eff_policy,
-                    confident=True,
-                    cached_written=False,
                 )
 
     shortlist = select_diverse_shortlist(
@@ -361,13 +349,8 @@ def select_kernel(
             picked=shortlist[0],
             rank1=shortlist[0],
             shortlist=tuple(shortlist),
-            measured=(),
-            regret_pct=0.0,
-            surprise_pct=None,
-            surprise_detail=None,
             policy_used=eff_policy,
             confident=False,
-            cached_written=False,
         )
 
     winner_m, confident = _pick_tournament_winner(
