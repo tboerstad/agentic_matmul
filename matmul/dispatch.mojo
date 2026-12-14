@@ -1040,13 +1040,20 @@ def matmul_dispatch[
             # rows (64x24x342 0.87x, 80x24x342 0.92x) or, for 21-24, under
             # 2^20 multiply-adds (96x24x342 0.93x), and from K = 1024
             # the K split routes win (128x24x1100 0.86x, 3000x24x5000 0.85x).
+            # The row and size floors are per core (measured on 4): on one
+            # core the widened tile ran 1.4-1.6x from 24 rows (229x24x167
+            # 1.46x, 64x24x342 1.48x, 96x22x300 1.54x, 40x40x500 1.63x).
+            var cores = num_physical_cores()
             if (
                 simd_width_of[DType.float32]() == 16
                 and k < 1024
                 and (
-                    (16 < n <= 20 and m >= 96)
-                    or (20 < n <= 24 and m >= 96 and m * n * k >= (1 << 20))
-                    or (32 < n <= 40 and m >= 64)
+                    (16 < n <= 20 and m >= 24 * cores)
+                    or (
+                        20 < n <= 24 and m >= 24 * cores
+                        and m * n * k >= (1 << 18) * cores
+                    )
+                    or (32 < n <= 40 and m >= 16 * cores)
                 )
             ):
                 if n <= 24:
@@ -1179,18 +1186,21 @@ def matmul_dispatch[
         comptime if dtype == DType.float32:
             var l2 = l2_cache_size()
             l2 = l2 if l2 > 0 else 2 * 1024 * 1024
-            # Up to three quarters of the summed L2s: near the full sum the
-            # slices crowd out the partials (300x192x10900, B 8.4 MB:
-            # 0.76x in review), where 6.1 MB still won 1.6x. With K from 6000
-            # it pays from three quarters of the L2: the thin-N tile streams
-            # a B that just fits the L2 past A's long rows (3188x69x7333,
+            # With K from 6000 it pays from three quarters of the L2: the
+            # thin-N tile streams a B that just fits the L2 past A's long
+            # rows (3188x69x7333,
             # B 2.0 MB, 1.31x, torch 1.5x ahead before; 1437x53x9715 1.52x,
             # 728x64x8052 1.3x, 1103x67x6602 1.13x). Shallower K at that B
-            # lost (3104x119x2768 0.82x, 3603x174x2101 0.72x).
+            # lost (3104x119x2768 0.82x, 3603x174x2101 0.72x). Past the
+            # summed L2s each core walks its slice in K pieces that fit its
+            # L2 (`_ksplit_slice`): 432x79x20000 1.94x, 700x144x12000 2.0x,
+            # 300x192x30000 2.25x, 3106x65x30000 1.87x, 1400x192x10000
+            # 1.38x, 1000x150x40000 (24 MB) 1.9x; on one core 3106x65x8172
+            # 2.3x, 432x79x7239 1.8x.
             if (
                 m > 256 and 48 <= n <= 192
                 and (l2 < thin_b or (k >= 6000 and 4 * thin_b > 3 * l2))
-                and thin_b <= _split_b_max()
+                and thin_b <= (64 << 20)
                 and ceildiv(k, 64) >= num_physical_cores()
             ):
                 ksplit_gemm[dtype, 6, 4](c, a, b)

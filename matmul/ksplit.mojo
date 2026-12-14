@@ -17,7 +17,42 @@ def _ksplit_slice[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
 ](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
-    """One worker's K slice: all of C over the slice's columns of A.
+    """One worker's K slice, in K pieces when the slice outgrows the L2.
+
+    With many row blocks and a slice past the L2, every block would stream
+    the slice from L3 again. Column chunks (below) keep the slice's columns
+    in the L2 but read A again per chunk; K pieces of at most half the L2
+    read and write C again per piece. Pieces are taken when that costs less:
+    on one core f32 3106x65x8172 has a 2.1 MB slice, and two column chunks
+    (64 + 1) read its 100 MB A twice from memory."""
+    comptime elem = size_of[Scalar[dtype]]()
+    comptime VW = NR_VECS * NELTS
+    var l2 = l2_cache_size()
+    var bytes = b.rows * b.cols * elem
+    if a.rows > MR and l2 > 0 and bytes > l2:
+        var cw = max(VW, (l2 // (2 * b.rows * elem)) // VW * VW)
+        var nc = ceildiv(b.cols, cw)
+        var kp = max(64, (l2 // (2 * b.cols * elem)) // 64 * 64)
+        var np = ceildiv(b.rows, kp)
+        if (np - 1) * 2 * b.cols < (nc - 1) * b.rows:
+            for p0 in range(0, b.rows, kp):
+                var kw = min(kp, b.rows - p0)
+                var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
+                var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
+                if p0 == 0:
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq)
+                else:
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq)
+            return
+    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b)
+
+
+@always_inline
+def _ksplit_piece[
+    dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
+](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
+    """All of C over a K range of A and B (added into C when ACC).
 
     Every MR-row block streams the slice of B. With more than one row block
     and a slice past the L2, the blocks would each fetch it again from L3
@@ -51,7 +86,7 @@ def _ksplit_slice[
         var bm = Tile[dtype, b_org](b.ptr, b.rows, nm, b.stride)
         for i in range(0, a.rows, MR):
             var r = min(MR, a.rows - i)
-            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS](cm, a, bm, i, r)
+            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](cm, a, bm, i, r)
             for ri in range(r):
                 var ar = a.addr(i + ri, 0)
                 for t in range(tail):
@@ -71,6 +106,8 @@ def _ksplit_slice[
                     while p < kw:
                         acc += ar[p].cast[cdtype]() * bp[p].cast[cdtype]()
                         p += 1
+                    comptime if ACC:
+                        acc += c.addr(i + ri, nm + t)[].cast[cdtype]()
                     c.addr(i + ri, nm + t)[] = acc.cast[dtype]()
         return
     var cw = b.cols
@@ -84,7 +121,7 @@ def _ksplit_slice[
         var cc = Tile[dtype, c_org](c.ptr + j0, c.rows, w, c.stride)
         var bc = Tile[dtype, b_org](b.ptr + j0, b.rows, w, b.stride)
         for i in range(0, a.rows, MR):
-            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS](
+            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](
                 cc, a, bc, i, min(MR, a.rows - i)
             )
 
