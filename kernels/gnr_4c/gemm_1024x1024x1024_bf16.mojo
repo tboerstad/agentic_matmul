@@ -144,8 +144,6 @@ def gemm_1024x1024x1024_bf16(mut c: Matrix[DType.bfloat16], a: Matrix[DType.bflo
                                 var bpan = slab.unsafe_offset((cp - g0) * TN * panel_elems)
                                 var st = stage_w.unsafe_offset(((rp - mbb) * grp_cur + (cp - g0)) * TM * TN * 256)
                                 var cbuf = ctmp.unsafe_offset(((cp - g0) & 1) * TM * TN * 256)
-                                if last_block:
-                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)
                                 if pc == 0:
                                     comptime for t in range(TM * TN):
                                         llvm_intrinsic['llvm.x86.tilezero', NoneType](Int8(t))
@@ -210,6 +208,7 @@ def gemm_1024x1024x1024_bf16(mut c: Matrix[DType.bfloat16], a: Matrix[DType.bflo
                                     comptime for t in range(TM * TN):
                                         llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), st.unsafe_offset(t * 256), Int64(64))
                                 else:
+                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)
                                     comptime for t in range(TM * TN):
                                         llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), cbuf.unsafe_offset(t * 256), Int64(64))
                                     comptime if TN == 2:

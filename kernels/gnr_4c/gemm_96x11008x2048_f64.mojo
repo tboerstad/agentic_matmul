@@ -66,7 +66,9 @@ def gemm_96x11008x2048_f64(mut c: Matrix[DType.float64], a: Matrix[DType.float64
     var nw = min(4, jt)
     var pan_per_chunk = (min(nc, n) + NR - 1) // NR
     var kc_eff = min(KC, k)
-    var ap_elems = 0
+    var n_mp = (m + MR - 1) // MR
+    var ap_per_w = (((n_mp * MR * kc_eff) * ES_CDT + 63) // 64) * 64 // ES_CDT
+    var ap_elems = nw * ap_per_w
     var slab_elems = (((pan_per_chunk * (kc_eff * NR + PANEL_PAD)) * ES_CDT + 63) // 64) * 64 // ES_CDT
     var b_total_bytes = (ap_elems + nw * slab_elems) * ES_CDT
     var total_bytes = b_total_bytes + 128
@@ -74,29 +76,34 @@ def gemm_96x11008x2048_f64(mut c: Matrix[DType.float64], a: Matrix[DType.float64
     var ap_base = scratch.unsafe_bitcast[Scalar[CDT]]()
     var bp_base = ap_base.unsafe_offset(ap_elems)
     var c_work = c_ptr
-    def run_phase(wid: Int) {mut c_work, mut ap_base, mut bp_base, imm a_ptr, imm b_ptr, imm m, imm n, imm k, imm nc, imm jt, imm nw, imm slab_elems}:
+    def run_phase(wid: Int) {mut c_work, mut ap_base, mut bp_base, imm a_ptr, imm b_ptr, imm m, imm n, imm k, imm nc, imm jt, imm nw, imm slab_elems, imm n_mp, imm ap_per_w}:
         var jt0 = wid * jt // nw
         var jt1 = (wid + 1) * jt // nw
         var bp = bp_base.unsafe_offset(wid * slab_elems)
-        for t in range(jt0, jt1):
-            var jc = t * nc
-            var ncur = min(nc, n - jc)
-            var npan = (ncur + NR - 1) // NR
-            var pc = 0
-            while pc < k:
-                var kcur = min(KC, k - pc)
+        var ap_w = ap_base.unsafe_offset(wid * ap_per_w)
+        var pc = 0
+        while pc < k:
+            var kcur = min(KC, k - pc)
+            for ip in range(n_mp):
+                var rows = min(MR, m - ip * MR)
+                pack_a_panel[SDT, CDT, MR](a_ptr.unsafe_offset(ip * MR * k + pc), k, ap_w.unsafe_offset(ip * kcur * MR), rows, kcur)
+            var acc = pc > 0
+            for t in range(jt0, jt1):
+                var jc = t * nc
+                var ncur = min(nc, n - jc)
+                var npan = (ncur + NR - 1) // NR
                 pack_b_slab[SDT, CDT, NV, NH, True](b_ptr.unsafe_offset(pc * n + jc), n, bp, kcur, ncur, kcur, PANEL_PAD)
                 var pf_src = b_ptr
                 var pf_groups = 1
                 var pf_need = 0
                 var steps = max(1, kcur // KU)
                 var full_calls = (m // MR) * npan
-                var pc_n = pc + KC
-                var t_n = t
-                if pc_n >= k:
-                    pc_n = 0
-                    t_n = t + 1
-                if t_n < jt1 and full_calls > 0:
+                var pc_n = pc
+                var t_n = t + 1
+                if t_n >= jt1:
+                    pc_n = pc + KC
+                    t_n = jt0
+                if pc_n < k and t_n < jt1 and full_calls > 0:
                     var jc_n = t_n * nc
                     pf_src = b_ptr.unsafe_offset(pc_n * n + jc_n)
                     var pf_kn = min(KC, k - pc_n)
@@ -106,7 +113,6 @@ def gemm_96x11008x2048_f64(mut c: Matrix[DType.float64], a: Matrix[DType.float64
                     var segs = (pf_kn + steps - 1) // steps
                     pf_need = min(full_calls, segs * pf_groups)
                 var call = 0
-                var acc = pc > 0
                 var ir = 0
                 while ir < m:
                     for jp in range(npan):
@@ -120,18 +126,18 @@ def gemm_96x11008x2048_f64(mut c: Matrix[DType.float64], a: Matrix[DType.float64
                             if qq >= 0:
                                 var pf_ptr = pf_src.unsafe_offset((qq // pf_groups) * steps * n + (qq % pf_groups) * PFL * (64 // size_of[Scalar[CDT]]()))
                                 if cols == NR:
-                                    tile_mul_pf[CDT, CT, SDT, CDT, MR, NV, NH, KU, PFL, True](dst, n, a_ptr.unsafe_offset(ir * k + pc), k, 1, bpan, NR, kcur, NR, acc, pf_ptr, n)
+                                    tile_mul_pf[CDT, CT, CDT, CDT, MR, NV, NH, KU, PFL, True](dst, n, ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR, bpan, NR, kcur, NR, acc, pf_ptr, n)
                                 else:
-                                    tile_mul_pf[CDT, CT, SDT, CDT, MR, NV, NH, KU, PFL, False](dst, n, a_ptr.unsafe_offset(ir * k + pc), k, 1, bpan, NR, kcur, cols, acc, pf_ptr, n)
+                                    tile_mul_pf[CDT, CT, CDT, CDT, MR, NV, NH, KU, PFL, False](dst, n, ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR, bpan, NR, kcur, cols, acc, pf_ptr, n)
                             else:
                                 if cols == NR:
-                                    tile_mul[CDT, CT, SDT, CDT, MR, NV, NH, KU, 0, True](dst, n, a_ptr.unsafe_offset(ir * k + pc), k, 1, bpan, NR, kcur, NR, acc)
+                                    tile_mul[CDT, CT, CDT, CDT, MR, NV, NH, KU, 0, True](dst, n, ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR, bpan, NR, kcur, NR, acc)
                                 else:
-                                    tile_mul[CDT, CT, SDT, CDT, MR, NV, NH, KU, 0, False](dst, n, a_ptr.unsafe_offset(ir * k + pc), k, 1, bpan, NR, kcur, cols, acc)
+                                    tile_mul[CDT, CT, CDT, CDT, MR, NV, NH, KU, 0, False](dst, n, ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR, bpan, NR, kcur, cols, acc)
                         else:
-                            tile_rows[CDT, CT, SDT, CDT, MR, NV, NH, KU](rows, dst, n, a_ptr.unsafe_offset(ir * k + pc), k, 1, bpan, NR, kcur, cols, acc)
+                            tile_rows[CDT, CT, CDT, CDT, MR, NV, NH, KU](rows, dst, n, ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR, bpan, NR, kcur, cols, acc)
                     ir += MR
-                pc += KC
+            pc += KC
     if nw <= 1:
         run_phase(0)
     else:
