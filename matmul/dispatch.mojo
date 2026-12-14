@@ -1231,6 +1231,23 @@ def matmul_dispatch[
                 # the packed one (3188x69x7333 1.29x, 1000x64x8000 1.47x,
                 # 3000x100x6000 1.2x); wider N or a bigger B lost on it
                 # (442x185x5733 0.66x, 2246x71x14508 0.79x).
+                #
+                # From 96 columns, and past that B from 320 rows, the
+                # row-split no-pack kernel over K panels of 512 rows (B's
+                # panel stays in L2 while the rows sweep it) ran ahead of
+                # both splits: 752x117x6144 1.62x, 309x127x5965 1.54x,
+                # 2000x128x5000 1.48x over the no-pack split; 2000x96x10000
+                # 1.29x, 3138x66x12564 1.21x, 883x85x17404 1.19x, 700x64x16000
+                # 1.34x over the packed one; on one core 1.1-1.38x. Under 96
+                # columns with a B in the split's bound it read level
+                # (1505x72x5994 1.05x, 300x65x8000 0.9x), and so did 160-241
+                # rows past it (201x103x14179 0.93x, 176x128x8517 0.98x).
+                if n <= 128 and (
+                    (n >= 96 and thin_b <= _split_b_max())
+                    or (m >= 320 and thin_b > _split_b_max())
+                ):
+                    nopack_gemm[dtype, 6, 4, FAST=FAST, KC=512](c, a, b)
+                    return
                 if n <= 128 and thin_b <= _split_b_max():
                     ksplit_gemm[dtype, 6, 4](c, a, b)
                     return
