@@ -461,6 +461,8 @@ def f16_routes[P: Precision]() raises:
         check[DType.bfloat16](6, 701, 8192, 0.005)
         check[DType.bfloat16](4, 2048, 4096, 0.005)
         check[DType.bfloat16](5, 300, 3001, 0.005)
+        check[DType.bfloat16](18, 85, 7562, 0.005)  # few rows, deep K: widened K split, 5-column tail
+        check[DType.bfloat16](2, 64, 8000, 0.005)   # two rows: widened K split
 
 
 def fast_f32() raises:

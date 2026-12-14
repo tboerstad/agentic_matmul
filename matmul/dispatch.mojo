@@ -968,6 +968,23 @@ def matmul_dispatch[
     # rows, tdpfp16ps for f16 inside the stricter amx_f16_shape_ok gate on
     # AMX-FP16 parts (partial tiles are zero-padded). Every other dtype,
     # machine, and shape falls through to the cascade unchanged.
+    # bf16 with at most 20 rows, a narrow N and a deep K: the tile kernel
+    # pads the rows to 32 and packs all of B for so few rows, and the K
+    # split that widens A per row block ran ahead: 18x40x7562 1.89x,
+    # 20x64x6000 1.5x, 18x16x7562 1.35x, 20x17x8000 1.23x, 18x85x7562
+    # 1.1x, and on two rows over the cascade's 2-row route, 2x64x8000 3.3x.
+    # From 24 rows, past 64 columns at K under 7000, or under K = 4000 the
+    # tile kernel held (24x128x5000 0.96x, 20x90x4096 0.92x, 18x85x2000
+    # 0.63x), and so did the cascade at 3-8 rows (4x85x7562 0.72x).
+    comptime if dtype == DType.bfloat16 and not FAST and not _IS_16_REG:
+        if (
+            ((m == 2 and n >= 32) or 9 <= m <= 20)
+            and k >= 4000
+            and (n <= 64 or (n <= 85 and k >= 7000))
+            and ceildiv(k, 64) >= num_physical_cores()
+        ):
+            widen_ksplit_gemm[dtype, 6, 4](c, a, b)
+            return
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
