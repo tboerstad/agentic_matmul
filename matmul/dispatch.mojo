@@ -1040,13 +1040,20 @@ def matmul_dispatch[
             # rows (64x24x342 0.87x, 80x24x342 0.92x) or, for 21-24, under
             # 2^20 multiply-adds (96x24x342 0.93x), and from K = 1024
             # the K split routes win (128x24x1100 0.86x, 3000x24x5000 0.85x).
+            # The row and size floors are per core (measured on 4): on one
+            # core the widened tile ran 1.4-1.6x from 24 rows (229x24x167
+            # 1.46x, 64x24x342 1.48x, 96x22x300 1.54x, 40x40x500 1.63x).
+            var cores = num_physical_cores()
             if (
                 simd_width_of[DType.float32]() == 16
                 and k < 1024
                 and (
-                    (16 < n <= 20 and m >= 96)
-                    or (20 < n <= 24 and m >= 96 and m * n * k >= (1 << 20))
-                    or (32 < n <= 40 and m >= 64)
+                    (16 < n <= 20 and m >= 24 * cores)
+                    or (
+                        20 < n <= 24 and m >= 24 * cores
+                        and m * n * k >= (1 << 18) * cores
+                    )
+                    or (32 < n <= 40 and m >= 16 * cores)
                 )
             ):
                 if n <= 24:
