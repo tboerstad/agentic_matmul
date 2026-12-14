@@ -471,8 +471,38 @@ def pack_b_only_2d[
                 rows, cols, True,
             )
 
-    var dynamic = not blocked and m * n * k >= (1 << 25)
-    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm total_units, imm ch, imm ctr, imm dynamic}:
+    var dynamic = m * n * k >= (1 << 25)
+    # Row blocked and dynamic: the columns go in groups of buf_cols, and a
+    # job is one group of MB_PANELS row blocks across one column group. A
+    # worker packs a column group when it first takes a job there.
+    var num_cg = ceildiv(num_cols, buf_cols)
+    var num_rg = ceildiv(num_i_panels, MB_PANELS)
+    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm total_units, imm ch, imm ctr, imm dynamic, imm num_cg, imm num_rg, imm num_cols}:
+        if dynamic and blocked:
+            var bp_g = bp_buf + worker_id * buf_cols * k * NR
+            var cur_g = -1
+            while True:
+                var u = Int(ctr[].fetch_add(1))
+                if u >= num_cg * num_rg:
+                    return
+                var g = u // num_rg
+                var g0 = (u % num_rg) * MB_PANELS
+                var c0 = g * buf_cols
+                var c1 = min(num_cols, c0 + buf_cols)
+                if g != cur_g:
+                    for col in range(c0, c1):
+                        var jr = col * NR
+                        _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                            b_view, bp_g + (col - c0) * k * NR, 0, jr, k,
+                            min(NR, n - jr),
+                        )
+                    cur_g = g
+                for col in range(c0, c1):
+                    var jr = col * NR
+                    var cols = min(NR, n - jr)
+                    var bp_panel = bp_g + (col - c0) * k * NR
+                    for ip in range(g0, min(g0 + MB_PANELS, num_i_panels)):
+                        run_tile(ip, jr, cols, bp_panel)
         if dynamic:
             var bp_w = bp_buf + worker_id * k * NR
             var cur = -1
