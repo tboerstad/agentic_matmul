@@ -18,6 +18,7 @@ from matmul.microkernel import (
 )
 from matmul.tile import Tile
 from matmul.workspace import Scratch
+from std.atomic import Atomic
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
@@ -233,8 +234,22 @@ def packed_gemm[
     var staged = STAGE_OK and k > KC
     var ap_bytes = (ap_elems * size_of[Scalar[CDT]]() + 63) & ~63
     var stage_bytes = m * n * size_of[Scalar[CDT]]() if staged else 0
-    var scratch = Scratch(bp_bytes + ap_bytes + stage_bytes)
+    var cur_off = (bp_bytes + ap_bytes + stage_bytes + 63) & ~63
+    var scratch = Scratch(cur_off + num_workers * 64)
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
+    # One K-panel with A read unpacked and C written in place: each j-tile is
+    # a whole job. Every worker takes its own static share in order, through
+    # a cursor of its own, and a worker that finishes takes the rest of the
+    # others' shares from their cursors: this VM's vCPUs ran identical shares
+    # 116-216 ms apart (f32 2048^3), and the call waited for the slowest.
+    # On evenly fast cores the order and the work are those of the static
+    # split (a shared counter there cost 5-15% on mid shapes).
+    var steal = not PACK_A and not staged and k <= KC and num_j_tiles > num_workers
+    var cur = (scratch.ptr + cur_off).unsafe_bitcast[Int64]()
+    var per_jt = ceildiv(num_j_tiles, num_workers)
+    for w in range(num_workers):
+        cur[w * 8] = Int64(w * per_jt)
+    var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
     var ap_buf = (scratch.ptr + bp_bytes).unsafe_bitcast[Scalar[CDT]]()
     var stage_view = Tile[CDT, MutUntrackedOrigin](
         (scratch.ptr + bp_bytes + ap_bytes).unsafe_bitcast[Scalar[CDT]](), m, n, n
@@ -254,7 +269,27 @@ def packed_gemm[
                     )
             fork_join(pack_shared, num_workers)
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, mut bp_buf, mut ap_buf, imm m, imm n, imm k, imm num_j_tiles, imm num_full_panels, imm num_workers, imm bp_per_worker, imm ap_per_worker, imm staged, imm stage_view}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, mut bp_buf, mut ap_buf, imm m, imm n, imm k, imm num_j_tiles, imm num_full_panels, imm num_workers, imm bp_per_worker, imm ap_per_worker, imm staged, imm stage_view, imm steal, imm cur_a, imm per_jt}:
+        comptime if not PACK_A:
+            if steal:
+                var bp_w = bp_buf + worker_id * bp_per_worker
+                for vv in range(num_workers):
+                    var v = (worker_id + vv) % num_workers
+                    var e = min((v + 1) * per_jt, num_j_tiles)
+                    while True:
+                        var jt = Int((cur_a + v * 8)[].fetch_add(1))
+                        if jt >= e:
+                            break
+                        var j0 = jt * TILE_N
+                        var tile_n = min(TILE_N, n - j0)
+                        _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                            b_view, bp_w, 0, j0, k, tile_n
+                        )
+                        _packed_jtile[MR, NR_VECS, NELTS, NR, KU, SHARED_A, PACK_A](
+                            c_view, a_view, ap_buf, ap_buf, bp_w, m, k, 0,
+                            k, j0, tile_n, num_full_panels, True,
+                        )
+                return
         var per = ceildiv(num_j_tiles, num_workers)
         var jt0 = worker_id * per
         var jt1 = min(jt0 + per, num_j_tiles)
@@ -401,8 +436,23 @@ def pack_b_only_2d[
     # One private [k][NR] column buffer per worker (B packed lazily as the
     # worker crosses into each column it owns), or buf_cols of them when
     # row blocking.
-    var scratch = Scratch(num_workers * buf_cols * k * NR * size_of[Scalar[CDT]]())
+    var bp_bytes = num_workers * buf_cols * k * NR * size_of[Scalar[CDT]]()
+    var cur_off = (bp_bytes + 63) & ~63
+    var scratch = Scratch(cur_off + num_workers * 64)
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
+    # Each worker walks its static share through a cursor of its own (runs
+    # of a quarter column of tiles, or one row group when row blocking), and
+    # a worker that finishes takes what is left of the others' shares from
+    # their cursors, packing the columns it lands in: this VM's vCPUs ran
+    # identical shares up to 1.7x apart, and the call waited for the
+    # slowest. On evenly fast cores the work and its order are the static
+    # split's.
+    var ch = max(4, num_i_panels // 4)
+    var num_rg = ceildiv(num_i_panels, MB_PANELS)
+    var cur = (scratch.ptr + cur_off).unsafe_bitcast[Int64]()
+    for w in range(num_workers):
+        cur[w * 8] = Int64(0 if blocked else tile_at(total_cost * w // num_workers))
+    var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
 
     @always_inline
     def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin]) {imm c_view, imm a_view, imm m, imm k}:
@@ -429,48 +479,65 @@ def pack_b_only_2d[
                 rows, cols, True,
             )
 
-    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols}:
-        var start = tile_at(total_cost * worker_id // num_workers)
-        var end = tile_at(total_cost * (worker_id + 1) // num_workers)
-        if start >= end:
-            return
+    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm ch, imm num_rg, imm cur_a}:
         var bp_base = bp_buf + worker_id * buf_cols * k * NR
-        if blocked:
-            var col_s = start // num_i_panels
-            var col_e = (end - 1) // num_i_panels
-            for col in range(col_s, col_e + 1):
-                var jr = col * NR
-                _pack_b_slab[dtype, NR, NR_VECS, NELTS](
-                    b_view, bp_base + (col - col_s) * k * NR, 0, jr, k,
-                    min(NR, n - jr),
-                )
-            for g0 in range(0, num_i_panels, MB_PANELS):
-                for col in range(col_s, col_e + 1):
-                    var lo = max(g0, start - col * num_i_panels)
-                    var hi = min(
-                        min(g0 + MB_PANELS, num_i_panels),
-                        end - col * num_i_panels,
-                    )
+        # The columns packed in this worker's buffer: [have_s, have_e].
+        var have_s = -1
+        var have_e = -2
+        for vv in range(num_workers):
+            var v = (worker_id + vv) % num_workers
+            var start = tile_at(total_cost * v // num_workers)
+            var end = tile_at(total_cost * (v + 1) // num_workers)
+            if start >= end:
+                continue
+            var cell = cur_a + v * 8
+            if blocked:
+                var col_s = start // num_i_panels
+                var col_e = (end - 1) // num_i_panels
+                while True:
+                    var g = Int(cell[].fetch_add(1))
+                    if g >= num_rg:
+                        break
+                    if have_s != col_s or have_e != col_e:
+                        for col in range(col_s, col_e + 1):
+                            var jr = col * NR
+                            _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                                b_view, bp_base + (col - col_s) * k * NR, 0, jr, k,
+                                min(NR, n - jr),
+                            )
+                        have_s = col_s
+                        have_e = col_e
+                    var g0 = g * MB_PANELS
+                    for col in range(col_s, col_e + 1):
+                        var lo = max(g0, start - col * num_i_panels)
+                        var hi = min(
+                            min(g0 + MB_PANELS, num_i_panels),
+                            end - col * num_i_panels,
+                        )
+                        var jr = col * NR
+                        var cols = min(NR, n - jr)
+                        var bp_panel = bp_base + (col - col_s) * k * NR
+                        for ip in range(lo, hi):
+                            run_tile(ip, jr, cols, bp_panel)
+                continue
+            # Column-major flat index so a run walks down a column: the
+            # worker packs a column once on entry and reuses it down the rows.
+            while True:
+                var u0 = Int(cell[].fetch_add(Int64(ch)))
+                if u0 >= end:
+                    break
+                for u in range(u0, min(u0 + ch, end)):
+                    var col = u // num_i_panels
+                    var ip = u % num_i_panels
                     var jr = col * NR
                     var cols = min(NR, n - jr)
-                    var bp_panel = bp_base + (col - col_s) * k * NR
-                    for ip in range(lo, hi):
-                        run_tile(ip, jr, cols, bp_panel)
-            return
-        var cur_col = -1
-        # Column-major flat index so the worker's contiguous slice walks whole
-        # columns: it packs a column once on entry and reuses it down the rows.
-        for u in range(start, end):
-            var col = u // num_i_panels
-            var ip = u % num_i_panels
-            var jr = col * NR
-            var cols = min(NR, n - jr)
-            if col != cur_col:
-                _pack_b_slab[dtype, NR, NR_VECS, NELTS](
-                    b_view, bp_base, 0, jr, k, cols
-                )
-                cur_col = col
-            run_tile(ip, jr, cols, bp_base)
+                    if col != have_s:
+                        _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                            b_view, bp_base, 0, jr, k, cols
+                        )
+                        have_s = col
+                        have_e = -2
+                    run_tile(ip, jr, cols, bp_base)
 
     fork_join(worker, num_workers)
     scratch.release()
