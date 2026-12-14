@@ -26,16 +26,18 @@ def _ksplit_slice[
     10x943x4156 1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x. Chunking slices
     between half and all of the L2 lost on N = 256 (32x256x8000 0.94x)."""
     comptime elem = size_of[Scalar[dtype]]()
-    # One or two columns past a whole vector (N = 65, 33, 129) would cost
+    # One to three columns past a whole vector (N = 65, 33, 129) would cost
     # the register tile a full masked vector per row and K step for them:
     # f32 3106x65x8172 ran at the speed of N = 80. They go instead through
     # dot products over K, each A row against a K-contiguous copy of the
     # tail column, right after the tile has brought that row block's A rows
-    # into the cache.
+    # into the cache. From four tail columns the dot products cost as much
+    # as the masked vector (f32 18x68x7562, 64x72x8000 level or 0.95x).
     var tail = b.cols % NELTS
     comptime TAIL_BYTES = 32768
+    comptime TMAX = 3
     if (
-        b.cols > NELTS and 1 <= tail <= 2
+        b.cols > NELTS and 1 <= tail <= TMAX
         and tail * b.rows * elem <= TAIL_BYTES
         and (l2_cache_size() <= 0 or b.rows * b.cols * elem <= l2_cache_size())
     ):
