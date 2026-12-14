@@ -19,6 +19,7 @@ from matmul.microkernel import (
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.memory import stack_allocation
+from std.atomic import Atomic
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of
 from std.sys.intrinsics import masked_load, masked_store
@@ -332,7 +333,32 @@ def nopack_gemm[
         scratch.release()
         return
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per}:
+    # Single panel and enough work: the workers claim runs of MR-row blocks
+    # (a quarter of an even share, so few C rows sit on a boundary two
+    # workers write) from a shared counter instead of an even band each, since this VM's vCPUs
+    # ran identical bands up to 2x apart and the call waited for the
+    # slowest.
+    var nblocks = ceildiv(m, MR)
+    var n = b_view.cols
+    var k = a_view.cols
+    var dynamic = KC == 0 and nblocks >= 4 * num_workers and m * n * k >= (1 << 24)
+    var cnt = stack_allocation[8, Int64, alignment=64]()
+    cnt[0] = 0
+    var ctr = cnt.unsafe_bitcast[Atomic[Int64]]()
+
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm dynamic, imm nblocks, imm ctr, imm num_workers}:
+        comptime if KC == 0:
+            if dynamic:
+                var chunk = max(1, nblocks // (4 * num_workers))
+                while True:
+                    var b0 = Int(ctr[].fetch_add(Int64(chunk)))
+                    if b0 >= nblocks:
+                        return
+                    for blk in range(b0, min(b0 + chunk, nblocks)):
+                        var i = blk * MR
+                        _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                            c_view, a_view, b_view, i, min(MR, m - i)
+                        )
         var i0 = worker_id * rows_per
         var i1 = min(m, i0 + rows_per)
         comptime if KC == 0:
