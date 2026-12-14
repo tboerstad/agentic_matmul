@@ -1388,8 +1388,6 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
         "                                var bpan = slab.unsafe_offset((cp - g0) * TN * panel_elems)",
         "                                var st = stage_w.unsafe_offset(((rp - mbb) * grp_cur + (cp - g0)) * TM * TN * 256)",
         "                                var cbuf = ctmp.unsafe_offset(((cp - g0) & 1) * TM * TN * 256)",
-        "                                if last_block:",
-        "                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)",
         "                                if pc == 0:",
         "                                    comptime for t in range(TM * TN):",
         "                                        llvm_intrinsic['llvm.x86.tilezero', NoneType](Int8(t))",
@@ -1437,6 +1435,9 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
         "                                    comptime for t in range(TM * TN):",
         "                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), st.unsafe_offset(t * 256), Int64(64))",
         "                                else:",
+        # Prefetch C after the K sweep. The sweep streams far more than L1
+        # through the tiles, so lines fetched before it are gone by the store.
+        "                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)",
         "                                    comptime for t in range(TM * TN):",
         "                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), cbuf.unsafe_offset(t * 256), Int64(64))",
         "                                    comptime if TN == 2:",
