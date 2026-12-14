@@ -9,3 +9,10 @@ dependencies = [
     "scipy",
     "mkl",  # provides libmkl_rt for the Intel MKL dgemm benchmark in bench/sota.py
 ]
+
+[project.optional-dependencies]
+solver = [
+    "z3-solver",
+    "pytest",
+]
+
