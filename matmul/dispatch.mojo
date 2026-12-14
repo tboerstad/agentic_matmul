@@ -975,10 +975,13 @@ def matmul_dispatch[
     # 1.1x, and on two rows over the cascade's 2-row route, 2x64x8000 3.3x.
     # From 24 rows, past 64 columns at K under 7000, or under K = 4000 the
     # tile kernel held (24x128x5000 0.96x, 20x90x4096 0.92x, 18x85x2000
-    # 0.63x), and so did the cascade at 3-8 rows (4x85x7562 0.72x).
+    # 0.63x), and so did the cascade at 3-8 rows (4x85x7562 0.72x). Two
+    # rows under 48 columns take it only once B reaches 512 KB, where the
+    # cascade drops to 5 GFLOPS (2x40x7000 9x, 2x36x9000 10x); below that
+    # it held (2x32x4000 0.65x, 2x40x6000 0.89x).
     comptime if dtype == DType.bfloat16 and not FAST and not _IS_16_REG:
         if (
-            ((m == 2 and n >= 32) or 9 <= m <= 20)
+            ((m == 2 and n >= 32 and (n >= 48 or k * n >= 256000)) or 9 <= m <= 20)
             and k >= 4000
             and (n <= 64 or (n <= 85 and k >= 7000))
             and ceildiv(k, 64) >= num_physical_cores()
