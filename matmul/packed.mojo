@@ -8,6 +8,7 @@ splits the cores unevenly: it packs only B and distributes a 2D
 `dispatch.mojo` decides which shapes run which driver.
 """
 
+from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import (
@@ -244,7 +245,14 @@ def packed_gemm[
     # 116-216 ms apart (f32 2048^3), and the call waited for the slowest.
     # On evenly fast cores the order and the work are those of the static
     # split (a shared counter there cost 5-15% on mid shapes).
-    var steal = not PACK_A and not staged and k <= KC and num_j_tiles > num_workers
+    #
+    # A shared packed A that fits half the L2 (few rows over a moderate K)
+    # takes the same steal path one j-tile at a time over every K-panel:
+    # f32 96x11008x2048 ran its static split per K-panel at 47% of SOL.
+    var steal = not staged and num_j_tiles > num_workers and (
+        (not PACK_A and k <= KC)
+        or (PACK_A and SHARED_A and m * k * size_of[Scalar[CDT]]() <= l2_cache_size() // 2)
+    )
     var cur = (scratch.ptr + cur_off).unsafe_bitcast[Int64]()
     var per_jt = ceildiv(num_j_tiles, num_workers)
     for w in range(num_workers):
@@ -270,7 +278,7 @@ def packed_gemm[
             fork_join(pack_shared, num_workers)
 
     def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, mut bp_buf, mut ap_buf, imm m, imm n, imm k, imm num_j_tiles, imm num_full_panels, imm num_workers, imm bp_per_worker, imm ap_per_worker, imm staged, imm stage_view, imm steal, imm cur_a, imm per_jt}:
-        comptime if not PACK_A:
+        comptime if not PACK_A or SHARED_A:
             if steal:
                 var bp_w = bp_buf + worker_id * bp_per_worker
                 for vv in range(num_workers):
@@ -282,13 +290,15 @@ def packed_gemm[
                             break
                         var j0 = jt * TILE_N
                         var tile_n = min(TILE_N, n - j0)
-                        _pack_b_slab[dtype, NR, NR_VECS, NELTS](
-                            b_view, bp_w, 0, j0, k, tile_n
-                        )
-                        _packed_jtile[MR, NR_VECS, NELTS, NR, KU, SHARED_A, PACK_A](
-                            c_view, a_view, ap_buf, ap_buf, bp_w, m, k, 0,
-                            k, j0, tile_n, num_full_panels, True,
-                        )
+                        for pc in range(0, k, KC):
+                            var kc = min(KC, k - pc)
+                            _pack_b_slab[dtype, NR, NR_VECS, NELTS](
+                                b_view, bp_w, pc, j0, kc, tile_n
+                            )
+                            _packed_jtile[MR, NR_VECS, NELTS, NR, KU, SHARED_A, PACK_A](
+                                c_view, a_view, ap_buf, ap_buf, bp_w, m, k, pc,
+                                kc, j0, tile_n, num_full_panels, pc == 0,
+                            )
                 return
         var per = ceildiv(num_j_tiles, num_workers)
         var jt0 = worker_id * per
