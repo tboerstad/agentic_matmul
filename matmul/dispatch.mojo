@@ -57,6 +57,13 @@ def _prefill[
     KC, TILE_N, SHARED_A and PACK_A are the only levers that vary across
     shapes, so naming the rest here keeps each dispatch branch a one-liner."""
     comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
+    # f64 over one K-panel unrolls K by 4: 1.02-1.08x on 1024^3-1500^3 (no
+    # spills at 6x4). Over two or more panels it lost (1500x1500x4100 0.88x,
+    # a 4096 panel and a 4-deep one), so those keep KU=2.
+    comptime if dtype == DType.float64:
+        if a.cols <= KC:
+            packed_gemm[dtype, 6, 4 * NELTS, KC, 4, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+            return
     packed_gemm[dtype, 6, 4 * NELTS, KC, 2, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
@@ -67,7 +74,20 @@ def _prefill_kc[
     """Run `_prefill` at the comptime KC rung nearest the runtime cache-aware
     `kc`. KC must be a compile-time constant for the micro-kernel, so the
     measured rungs {512, 1024, 2048, 4096} are spelled out here, snapping
-    down."""
+    down. A `kc` that covers all of K asks for one K-panel, so it snaps up
+    to the rung that holds K instead (the kernel runs kc = K at runtime):
+    snapped down, K = 1504 ran as two panels and lost 5-7% (f64)."""
+    var k = a.cols
+    if kc >= k and k <= 4096:
+        if k > 2048:
+            _prefill[dtype, 4096, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+        elif k > 1024:
+            _prefill[dtype, 2048, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+        elif k > 512:
+            _prefill[dtype, 1024, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+        else:
+            _prefill[dtype, 512, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+        return
     if kc >= 4096:
         _prefill[dtype, 4096, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
     elif kc >= 2048:
@@ -1211,6 +1231,23 @@ def matmul_dispatch[
                 # the packed one (3188x69x7333 1.29x, 1000x64x8000 1.47x,
                 # 3000x100x6000 1.2x); wider N or a bigger B lost on it
                 # (442x185x5733 0.66x, 2246x71x14508 0.79x).
+                #
+                # From 96 columns, and past that B from 320 rows, the
+                # row-split no-pack kernel over K panels of 512 rows (B's
+                # panel stays in L2 while the rows sweep it) ran ahead of
+                # both splits: 752x117x6144 1.62x, 309x127x5965 1.54x,
+                # 2000x128x5000 1.48x over the no-pack split; 2000x96x10000
+                # 1.29x, 3138x66x12564 1.21x, 883x85x17404 1.19x, 700x64x16000
+                # 1.34x over the packed one; on one core 1.1-1.38x. Under 96
+                # columns with a B in the split's bound it read level
+                # (1505x72x5994 1.05x, 300x65x8000 0.9x), and so did 160-241
+                # rows past it (201x103x14179 0.93x, 176x128x8517 0.98x).
+                if n <= 128 and (
+                    (n >= 96 and thin_b <= _split_b_max())
+                    or (m >= 320 and thin_b > _split_b_max())
+                ):
+                    nopack_gemm[dtype, 6, 4, FAST=FAST, KC=512](c, a, b)
+                    return
                 if n <= 128 and thin_b <= _split_b_max():
                     ksplit_gemm[dtype, 6, 4](c, a, b)
                     return
