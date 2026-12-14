@@ -307,7 +307,38 @@ def nopack_gemm[
         var aw = scratch.ptr.unsafe_bitcast[Float32]()
         var bw0 = aw + m * k
 
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len}:
+        # Claimed runs of row blocks, as in the plain path below; a run widens
+        # its own rows of A.
+        var wblocks = ceildiv(m, MR)
+        var wdyn = wblocks >= 4 * num_workers and m * n * k >= (1 << 24)
+        var wcnt = stack_allocation[8, Int64, alignment=64]()
+        wcnt[0] = 0
+        var wctr = wcnt.unsafe_bitcast[Atomic[Int64]]()
+
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm wblocks, imm wdyn, imm wctr, imm num_workers}:
+            if wdyn:
+                var at = Tile(aw.as_imm(), m, k, k)
+                var bp = bw0 + worker_id * b_len
+                comptime if WIDEN_B:
+                    _widen_a_into(b_view, 0, k, bp)
+                var chunk = max(1, wblocks // (4 * num_workers))
+                while True:
+                    var b0 = Int(wctr[].fetch_add(Int64(chunk)))
+                    if b0 >= wblocks:
+                        return
+                    var r0 = b0 * MR
+                    var r1 = min(m, (b0 + chunk) * MR)
+                    _widen_a_into(a_view, r0, r1 - r0, aw + r0 * k)
+                    for i in range(r0, r1, MR):
+                        comptime if WIDEN_B:
+                            _nopack_rows[
+                                dtype, CDT, MR, NR_VECS, NELTS,
+                                ADT=DType.float32, BDT=DType.float32,
+                            ](c_view, at, Tile(bp.as_imm(), k, n, n), i, min(MR, r1 - i))
+                        else:
+                            _nopack_rows[
+                                dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
+                            ](c_view, at, b_view, i, min(MR, r1 - i))
             var i0 = worker_id * rows_per
             var i1 = min(m, i0 + rows_per)
             if i1 <= i0:
