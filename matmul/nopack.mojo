@@ -294,6 +294,17 @@ def nopack_gemm[
     var m = a_view.rows
     var num_workers = num_physical_cores()
     var rows_per = ceildiv(m, num_workers)
+    # Every worker walks the MR-row blocks of its own band in order through a
+    # cursor of its own, and a worker that finishes takes the blocks left in
+    # the other bands from their cursors: this VM's vCPUs ran identical
+    # bands up to 2x apart, and the call waited for the slowest. On evenly
+    # fast cores the work and its order are the static split's.
+    var bblocks = ceildiv(rows_per, MR)
+    var steal = KC == 0 and num_workers <= 64 and bblocks >= 2
+    var cur = stack_allocation[64 * 8, Int64, alignment=64]()
+    for w in range(min(num_workers, 64)):
+        cur[w * 8] = 0
+    var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
     comptime if WIDEN:
         comptime assert KC == 0, "WIDEN runs the single-panel sweep"
         # Each worker widens its own band of A to f32 first, so the tile's
@@ -307,38 +318,34 @@ def nopack_gemm[
         var aw = scratch.ptr.unsafe_bitcast[Float32]()
         var bw0 = aw + m * k
 
-        # Claimed runs of row blocks, as in the plain path below; a run widens
-        # its own rows of A.
-        var wblocks = ceildiv(m, MR)
-        var wdyn = wblocks >= 4 * num_workers and m * n * k >= (1 << 24)
-        var wcnt = stack_allocation[8, Int64, alignment=64]()
-        wcnt[0] = 0
-        var wctr = wcnt.unsafe_bitcast[Atomic[Int64]]()
-
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm wblocks, imm wdyn, imm wctr, imm num_workers}:
-            if wdyn:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers}:
+            if steal:
+                # A widened one block at a time, by whoever runs the block.
                 var at = Tile(aw.as_imm(), m, k, k)
                 var bp = bw0 + worker_id * b_len
                 comptime if WIDEN_B:
                     _widen_a_into(b_view, 0, k, bp)
-                var chunk = max(1, wblocks // (4 * num_workers))
-                while True:
-                    var b0 = Int(wctr[].fetch_add(Int64(chunk)))
-                    if b0 >= wblocks:
-                        return
-                    var r0 = b0 * MR
-                    var r1 = min(m, (b0 + chunk) * MR)
-                    _widen_a_into(a_view, r0, r1 - r0, aw + r0 * k)
-                    for i in range(r0, r1, MR):
+                for vv in range(num_workers):
+                    var v = (worker_id + vv) % num_workers
+                    var v0 = v * rows_per
+                    var v1 = min(m, v0 + rows_per)
+                    while True:
+                        var blk = Int((cur_a + v * 8)[].fetch_add(1))
+                        var i = v0 + blk * MR
+                        if blk >= bblocks or i >= v1:
+                            break
+                        var r = min(MR, v1 - i)
+                        _widen_a_into(a_view, i, r, aw + i * k)
                         comptime if WIDEN_B:
                             _nopack_rows[
                                 dtype, CDT, MR, NR_VECS, NELTS,
                                 ADT=DType.float32, BDT=DType.float32,
-                            ](c_view, at, Tile(bp.as_imm(), k, n, n), i, min(MR, r1 - i))
+                            ](c_view, at, Tile(bp.as_imm(), k, n, n), i, r)
                         else:
                             _nopack_rows[
                                 dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
-                            ](c_view, at, b_view, i, min(MR, r1 - i))
+                            ](c_view, at, b_view, i, r)
+                return
             var i0 = worker_id * rows_per
             var i1 = min(m, i0 + rows_per)
             if i1 <= i0:
@@ -364,32 +371,22 @@ def nopack_gemm[
         scratch.release()
         return
 
-    # Single panel and enough work: the workers claim runs of MR-row blocks
-    # (a quarter of an even share, so few C rows sit on a boundary two
-    # workers write) from a shared counter instead of an even band each, since this VM's vCPUs
-    # ran identical bands up to 2x apart and the call waited for the
-    # slowest.
-    var nblocks = ceildiv(m, MR)
-    var n = b_view.cols
-    var k = a_view.cols
-    var dynamic = KC == 0 and nblocks >= 4 * num_workers and m * n * k >= (1 << 24)
-    var cnt = stack_allocation[8, Int64, alignment=64]()
-    cnt[0] = 0
-    var ctr = cnt.unsafe_bitcast[Atomic[Int64]]()
-
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm dynamic, imm nblocks, imm ctr, imm num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers}:
         comptime if KC == 0:
-            if dynamic:
-                var chunk = max(1, nblocks // (4 * num_workers))
-                while True:
-                    var b0 = Int(ctr[].fetch_add(Int64(chunk)))
-                    if b0 >= nblocks:
-                        return
-                    for blk in range(b0, min(b0 + chunk, nblocks)):
-                        var i = blk * MR
+            if steal:
+                for vv in range(num_workers):
+                    var v = (worker_id + vv) % num_workers
+                    var v0 = v * rows_per
+                    var v1 = min(m, v0 + rows_per)
+                    while True:
+                        var blk = Int((cur_a + v * 8)[].fetch_add(1))
+                        var i = v0 + blk * MR
+                        if blk >= bblocks or i >= v1:
+                            break
                         _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
-                            c_view, a_view, b_view, i, min(MR, m - i)
+                            c_view, a_view, b_view, i, min(MR, v1 - i)
                         )
+                return
         var i0 = worker_id * rows_per
         var i1 = min(m, i0 + rows_per)
         comptime if KC == 0:
