@@ -651,12 +651,50 @@ def pack_a_panel[
                         a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
                     )
                 p += 1
-        else:
-            for p in range(kc):
+        elif MR % 2 == 0:
+            var p = 0
+            while p + 4 <= kc:
+                comptime for g in range(MR // 2):
+                    var v0 = (
+                        a_row0.unsafe_offset((2 * g) * a_rs + p)
+                        .unsafe_load[width=4]()
+                        .cast[pdtype]()
+                    )
+                    var v1 = (
+                        a_row0.unsafe_offset((2 * g + 1) * a_rs + p)
+                        .unsafe_load[width=4]()
+                        .cast[pdtype]()
+                    )
+                    var iv = v0.interleave(v1)
+                    comptime for e in range(4):
+                        dst.unsafe_offset((p + e) * MR + 2 * g).unsafe_store(
+                            iv.slice[2, offset = 2 * e]()
+                        )
+                p += 4
+            while p < kc:
                 comptime for r in range(MR):
                     dst[unsafe_offset = p * MR + r] = (
                         a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
                     )
+                p += 1
+        else:
+            var p = 0
+            while p + 4 <= kc:
+                comptime for r in range(MR):
+                    var v = (
+                        a_row0.unsafe_offset(r * a_rs + p)
+                        .unsafe_load[width=4]()
+                        .cast[pdtype]()
+                    )
+                    comptime for e in range(4):
+                        dst[unsafe_offset = (p + e) * MR + r] = v[e]
+                p += 4
+            while p < kc:
+                comptime for r in range(MR):
+                    dst[unsafe_offset = p * MR + r] = (
+                        a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
+                    )
+                p += 1
     else:
         for p in range(kc):
             for r in range(MR):

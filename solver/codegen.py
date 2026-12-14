@@ -379,13 +379,16 @@ def _emit_packed(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
     stage_c = _needs_c_stage(prob, sched)
     ct_str = cdt if stage_c else sdt
     pfl = _compute_pfl(hw, prob, sched)
-    mc_blocked = (sched.mc < prob.m) and b_panel_major and (pfl <= 0)
+    mc_pack_a = pw_a and (sched.mc < prob.m)
+    mc_blocked = (sched.mc < prob.m) and b_panel_major and (pfl <= 0) and (not mc_pack_a)
     mc_blk = max(sched.mr, (sched.mc // sched.mr) * sched.mr)
     pn_cap = max(1, sched.pn)
 
     extra_ct: list[tuple[str, str | int]] = [("PFL", pfl), ("PANEL_PAD", "64 // ES_CDT")]
-    if mc_blocked:
+    if mc_blocked or mc_pack_a:
         extra_ct.append(("MC_BLK", mc_blk))
+    if mc_pack_a:
+        extra_ct.append(("MC_PANELS", mc_blk // sched.mr))
     lines = _emit_simd_prologue(prob, sched, fn_name, ct_str=ct_str, extra_comptimes=extra_ct)
     lines += [
         f"    var nc = max(NR, (({nc_val} + NR - 1) // NR) * NR)",
@@ -394,10 +397,16 @@ def _emit_packed(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
         "    var pan_per_chunk = (min(nc, n) + NR - 1) // NR",
         "    var kc_eff = min(KC, k)",
     ]
-    if shared_a or pw_a:
+    need_n_mp = shared_a or (pw_a and not mc_pack_a)
+    if need_n_mp:
         lines.append("    var n_mp = (m + MR - 1) // MR")
     if shared_a:
         lines.append(f"    var ap_elems = {_align64_elems('n_mp * MR * k')}")
+    elif mc_pack_a:
+        lines += [
+            f"    var ap_per_w = {_align64_elems('MC_PANELS * MR * kc_eff')}",
+            "    var ap_elems = nw * ap_per_w",
+        ]
     elif pw_a:
         lines += [
             f"    var ap_per_w = {_align64_elems('n_mp * MR * kc_eff')}",
@@ -435,7 +444,7 @@ def _emit_packed(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
     if shared_a:
         caps.append("imm phase")
     caps.extend(["imm m", "imm n", "imm k", "imm nc", "imm jt", "imm nw", "imm slab_elems"])
-    if shared_a or pw_a:
+    if need_n_mp:
         caps.append("imm n_mp")
     if pw_a:
         caps.append("imm ap_per_w")
@@ -468,7 +477,11 @@ def _emit_packed(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
     a_expr = (
         "ap_base.unsafe_offset(pc * n_mp * MR + (ir // MR) * kcur * MR), 1, MR"
         if shared_a
-        else ("ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR" if pw_a else "a_ptr.unsafe_offset(ir * k + pc), k, 1")
+        else (
+            "ap_w.unsafe_offset(((ir - ic) // MR) * kcur * MR), 1, MR"
+            if mc_pack_a
+            else ("ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR" if pw_a else "a_ptr.unsafe_offset(ir * k + pc), k, 1")
+        )
     )
     sd_a_t = "CDT" if pack_a_any else "SDT"
 
@@ -530,7 +543,51 @@ def _emit_packed(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
             f"{indent}    ir += MR",
         ]
 
-    if pw_a:
+    if mc_pack_a:
+        lines += [
+            "        for t in range(jt0, jt1):",
+            "            var jc = t * nc",
+            "            var ncur = min(nc, n - jc)",
+            "            var npan = (ncur + NR - 1) // NR",
+            "            var pc = 0",
+            "            while pc < k:",
+            "                var kcur = min(KC, k - pc)",
+            "                pack_b_slab[SDT, CDT, NV, NH, True](b_ptr.unsafe_offset(pc * n + jc), n, bp, kcur, ncur, kcur, PANEL_PAD)",
+        ]
+        if pfl > 0:
+            lines.extend(_emit_pfl_setup(False))
+        lines += [
+            "                var acc = pc > 0",
+            "                var ic = 0",
+            "                while ic < m:",
+            "                    var ic_hi = min(m, ic + MC_BLK)",
+            "                    var ip_lo = ic // MR",
+            "                    var ip_hi = (ic_hi + MR - 1) // MR",
+            "                    for ip in range(ip_lo, ip_hi):",
+            "                        var rows = min(MR, m - ip * MR)",
+            "                        pack_a_panel[SDT, CDT, MR](a_ptr.unsafe_offset(ip * MR * k + pc), k, ap_w.unsafe_offset((ip - ip_lo) * kcur * MR), rows, kcur)",
+        ]
+        if b_panel_major:
+            lines += [
+                "                    for jp in range(npan):",
+                "                        var ir = ic",
+                "                        while ir < ic_hi:",
+                *emit_tile_call("                            "),
+                "                            ir += MR",
+            ]
+        else:
+            lines += [
+                "                    var ir = ic",
+                "                    while ir < ic_hi:",
+                "                        for jp in range(npan):",
+                *emit_tile_call("                            "),
+                "                        ir += MR",
+            ]
+        lines += [
+            "                    ic += MC_BLK",
+            "                pc += KC",
+        ]
+    elif pw_a:
         lines += [
             "        var pc = 0",
             "        while pc < k:",
@@ -1190,21 +1247,23 @@ def _emit_kc_mc_nc(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: st
 
 def _amx_k_step_lines(
     indent: str,
-    s_expr: str,
+    a_cur_expr: str,
+    b_cur_expr: str,
     tdp_intr: str,
-    a_ptr_fn,
-    a_stride_expr: str,
+    load_a_intr: str = "llvm.x86.tileloadd64",
+    load_b_intr: str = "llvm.x86.tileloadd64",
+    tm_sym: str = "SUB_TM",
+    tn_sym: str = "SUB_TN",
 ) -> list[str]:
     """Emit A tile loads followed by interleaved B loads and tile dot products."""
-    out = [
-        f"{indent}comptime for tm_i in range(TM):",
-        f"{indent}    llvm_intrinsic['llvm.x86.tileloadd64', NoneType](Int8(4 + tm_i), {a_ptr_fn(s_expr)}, {a_stride_expr})",
-        f"{indent}comptime for tn_i in range(TN):",
-        f"{indent}    llvm_intrinsic['llvm.x86.tileloadd64', NoneType](Int8(6 + tn_i), bpan.unsafe_offset(tn_i * panel_elems + ({s_expr}) * 512), Int64(64))",
-        f"{indent}    comptime for tm_i in range(TM):",
+    return [
+        f"{indent}comptime for tm_i in range({tm_sym}):",
+        f"{indent}    llvm_intrinsic['{load_a_intr}', NoneType](Int8(4 + tm_i), {a_cur_expr}.unsafe_offset(tm_i * a_tile_off), a_stride)",
+        f"{indent}comptime for tn_i in range({tn_sym}):",
+        f"{indent}    llvm_intrinsic['{load_b_intr}', NoneType](Int8(6 + tn_i), {b_cur_expr}.unsafe_offset(tn_i * b_panel_off), b_stride)",
+        f"{indent}    comptime for tm_i in range({tm_sym}):",
         f"{indent}        llvm_intrinsic['{tdp_intr}', NoneType](Int8(tm_i * TN + tn_i), Int8(4 + tm_i), Int8(6 + tn_i))",
     ]
-    return out
 
 
 def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) -> str:
@@ -1231,6 +1290,9 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
     mode_n = sched.pn > 1 and sched.pm == 1 and not sched.grid_2d
     mode_grid2d = not mode_m and not mode_n
     grp_expr = "1" if sched.pack_b == "per_worker_panel" else f"max(1, {nc_val} // NR)"
+    b_stream_t1 = (sched.pack_b == "per_worker_group") and (nc_val > nr_val)
+    load_a_intr = "llvm.x86.tileloadd64" if b_stream_t1 else "llvm.x86.tileloaddt164"
+    load_b_intr = "llvm.x86.tileloaddt164" if b_stream_t1 else "llvm.x86.tileloadd64"
 
     lines = [
         f"def {fn_name}(mut c: Matrix[{sdt}], a: Matrix[{sdt}], b: Matrix[{sdt}], mut ws: Workspace):",
@@ -1267,21 +1329,44 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
         "        var kc_eff = max(32, min(((KC + 31) // 32) * 32, ((k + 31) // 32) * 32))",
         "        var steps_max = kc_eff // 32",
         "        var staged = k > kc_eff",
+        "        var pf_c = m * n * size_of[Scalar[SDT]]() >= (1 << 20)",
         "        var panel_elems = steps_max * 512 + 32",
         "        var slab_elems = grp * TN * panel_elems",
         "        var slab_bytes = ((slab_elems * 2 + 63) // 64) * 64",
-        "        var mb_panels = max(1, min(64, (512 * 1024) // max(1, grp * TM * TN * 1024))) if staged else num_mp",
+        "        var mb_panels = max(1, min(64, (2048 * 1024) // max(1, grp * TM * TN * 1024))) if staged else num_mp",
         "        var stage_bytes_w = (mb_panels * grp * TM * TN * 1024) if staged else 0",
         "        var a_tmp_bytes = (steps_max * TM * 1024)" if always_pack_a else "        var a_tmp_bytes = (steps_max * TM * 1024) if (m % MR) != 0 else 0",
         "        var per_w_bytes = slab_bytes + stage_bytes_w + a_tmp_bytes",
         "        var work_base = ws.reserve(nw * per_w_bytes + 64)",
+        "        @no_inline",
+        "        def _amx_k_sweep[SUB_TM: Int, SUB_TN: Int, ao: Origin, bo: Origin](",
+        "            a_base: Pointer[Scalar[CDT], ao],",
+        "            a_tile_off: Int,",
+        "            a_kstep: Int,",
+        "            a_stride: Int64,",
+        "            b_base: Pointer[Scalar[CDT], bo],",
+        "            b_panel_off: Int,",
+        "            nsteps: Int,",
+        "        ):",
+        "            var a_cur = a_base",
+        "            var b_cur = b_base",
+        "            var b_stride = Int64(64)",
+        "            var s = 0",
+        "            while s + 1 < nsteps:",
+        *_amx_k_step_lines("                ", "a_cur", "b_cur", tdp_intr, load_a_intr, load_b_intr),
+        *_amx_k_step_lines("                ", "a_cur.unsafe_offset(a_kstep)", "b_cur.unsafe_offset(512)", tdp_intr, load_a_intr, load_b_intr),
+        "                a_cur = a_cur.unsafe_offset(2 * a_kstep)",
+        "                b_cur = b_cur.unsafe_offset(1024)",
+        "                s += 2",
+        "            if s < nsteps:",
+        *_amx_k_step_lines("                ", "a_cur", "b_cur", tdp_intr, load_a_intr, load_b_intr),
     ]
     w_caps = [
         "mut c_ptr", "mut work_base", "imm a_ptr", "imm b_ptr",
         "imm m", "imm n", "imm k", "imm num_mp",
         "imm total" if mode_grid2d else "imm num_cp",
         "imm nw", "imm grp", "imm kc_eff", "imm panel_elems",
-        "imm mb_panels", "imm slab_bytes", "imm stage_bytes_w", "imm per_w_bytes",
+        "imm mb_panels", "imm slab_bytes", "imm stage_bytes_w", "imm per_w_bytes", "imm pf_c",
     ]
 
     lines.append(f"        def worker(wid: Int) {{{', '.join(w_caps)}}}:")
@@ -1352,6 +1437,7 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
         "                        for rp in range(mbb, mbb_hi):",
         "                            var ir = rp * MR",
         "                            var rows = min(MR, m - ir)",
+        "                            var sub_tm = 2 if (TM == 2 and rows > 16) else 1",
     ]
     if mode_grid2d:
         lines += [
@@ -1385,81 +1471,58 @@ def _emit_amx(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) ->
     lines += [
         "                                var jc = cp * NR",
         "                                var cols = min(NR, n - jc)",
+        "                                var sub_tn = 2 if (TN == 2 and cols > 16) else 1",
         "                                var bpan = slab.unsafe_offset((cp - g0) * TN * panel_elems)",
         "                                var st = stage_w.unsafe_offset(((rp - mbb) * grp_cur + (cp - g0)) * TM * TN * 256)",
         "                                var cbuf = ctmp.unsafe_offset(((cp - g0) & 1) * TM * TN * 256)",
-        "                                if pc == 0:",
-        "                                    comptime for t in range(TM * TN):",
-        "                                        llvm_intrinsic['llvm.x86.tilezero', NoneType](Int8(t))",
-        "                                else:",
-        "                                    comptime for t in range(TM * TN):",
-        "                                        llvm_intrinsic['llvm.x86.tileloadd64', NoneType](Int8(t), st.unsafe_offset(t * 256), Int64(64))",
+        "                                comptime for SUB_TM in range(1, TM + 1):",
+        "                                    comptime for SUB_TN in range(1, TN + 1):",
+        "                                        if sub_tm == SUB_TM and sub_tn == SUB_TN:",
+        "                                            if pc == 0:",
+        "                                                comptime for tm_i in range(SUB_TM):",
+        "                                                    comptime for tn_i in range(SUB_TN):",
+        "                                                        llvm_intrinsic['llvm.x86.tilezero', NoneType](Int8(tm_i * TN + tn_i))",
+        "                                            else:",
+        "                                                comptime for tm_i in range(SUB_TM):",
+        "                                                    comptime for tn_i in range(SUB_TN):",
+        "                                                        llvm_intrinsic['llvm.x86.tileloadd64', NoneType](Int8(tm_i * TN + tn_i), st.unsafe_offset((tm_i * TN + tn_i) * 256), Int64(64))",
     ]
-    a_buf_fn = lambda sx: f"a_buf.unsafe_offset((({sx}) * TM + tm_i) * 512)"
-    a_row_fn = lambda sx: f"arow.unsafe_offset(tm_i * 16 * k + 32 * ({sx}))"
-    a_pad_fn = lambda _sx: "apad.unsafe_offset(tm_i * 16 * 32)"
     if always_pack_a:
-        lines += [
-            "                                var s = 0",
-            "                                while s + 2 <= nsteps:",
-            *_amx_k_step_lines("                                    ", "s", tdp_intr, a_buf_fn, "Int64(64)"),
-            *_amx_k_step_lines("                                    ", "s + 1", tdp_intr, a_buf_fn, "Int64(64)"),
-            "                                    s += 2",
-            "                                if s < nsteps:",
-            *_amx_k_step_lines("                                    ", "s", tdp_intr, a_buf_fn, "Int64(64)"),
-        ]
+        lines.append("                                            _amx_k_sweep[SUB_TM, SUB_TN](a_buf, 512, TM * 512, Int64(64), bpan, panel_elems, nsteps)")
     else:
         lines += [
-            "                                if use_pack_a:",
-            "                                    var s = 0",
-            "                                    while s + 2 <= nsteps:",
-            *_amx_k_step_lines("                                        ", "s", tdp_intr, a_buf_fn, "Int64(64)"),
-            *_amx_k_step_lines("                                        ", "s + 1", tdp_intr, a_buf_fn, "Int64(64)"),
-            "                                        s += 2",
-            "                                    if s < nsteps:",
-            *_amx_k_step_lines("                                        ", "s", tdp_intr, a_buf_fn, "Int64(64)"),
-            "                                else:",
-            "                                    var arow = a_ptr.unsafe_offset(ir * k + pc)",
-            "                                    var s = 0",
-            "                                    while s + 2 <= direct_steps:",
-            *_amx_k_step_lines("                                        ", "s", tdp_intr, a_row_fn, "Int64(k * 2)"),
-            *_amx_k_step_lines("                                        ", "s + 1", tdp_intr, a_row_fn, "Int64(k * 2)"),
-            "                                        s += 2",
-            "                                    if s < direct_steps:",
-            *_amx_k_step_lines("                                        ", "s", tdp_intr, a_row_fn, "Int64(k * 2)"),
-            "                                    if direct_steps < nsteps:",
-            *_amx_k_step_lines("                                        ", "direct_steps", tdp_intr, a_pad_fn, "Int64(64)"),
+            "                                            if use_pack_a:",
+            "                                                _amx_k_sweep[SUB_TM, SUB_TN](a_buf, 512, TM * 512, Int64(64), bpan, panel_elems, nsteps)",
+            "                                            else:",
+            "                                                if direct_steps > 0:",
+            "                                                    _amx_k_sweep[SUB_TM, SUB_TN](a_ptr.unsafe_offset(ir * k + pc), 16 * k, 32, Int64(k * 2), bpan, panel_elems, direct_steps)",
+            "                                                if direct_steps < nsteps:",
+            "                                                    _amx_k_sweep[SUB_TM, SUB_TN](apad, 512, 0, Int64(64), bpan.unsafe_offset(direct_steps * 512), panel_elems, 1)",
         ]
     lines += [
-        "                                if not last_block:",
-        "                                    comptime for t in range(TM * TN):",
-        "                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), st.unsafe_offset(t * 256), Int64(64))",
-        "                                else:",
+        "                                            if not last_block:",
+        "                                                comptime for tm_i in range(SUB_TM):",
+        "                                                    comptime for tn_i in range(SUB_TN):",
+        "                                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(tm_i * TN + tn_i), st.unsafe_offset((tm_i * TN + tn_i) * 256), Int64(64))",
+        "                                            else:",
         # Prefetch C after the K sweep. The sweep streams far more than L1
         # through the tiles, so lines fetched before it are gone by the store.
-        "                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)",
-        "                                    comptime for t in range(TM * TN):",
-        "                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(t), cbuf.unsafe_offset(t * 256), Int64(64))",
-        "                                    comptime if TN == 2:",
-        "                                        if cols == 32:",
-        "                                            comptime for tm_i in range(TM):",
-        "                                                var r0 = 16 * tm_i",
-        "                                                if rows > r0:",
-        "                                                    amx_store_c_pair[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN) * 256), ir + r0, jc, n, min(16, rows - r0))",
-        "                                        else:",
-        "                                            comptime for tm_i in range(TM):",
-        "                                                comptime for tn_i in range(TN):",
-        "                                                    var r0 = 16 * tm_i",
-        "                                                    var c0 = 16 * tn_i",
-        "                                                    if rows > r0 and cols > c0:",
-        "                                                        amx_store_c_tile[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN + tn_i) * 256), ir + r0, jc + c0, n, min(16, rows - r0), min(16, cols - c0))",
-        "                                    else:",
-        "                                        comptime for tm_i in range(TM):",
-        "                                            comptime for tn_i in range(TN):",
-        "                                                var r0 = 16 * tm_i",
-        "                                                var c0 = 16 * tn_i",
-        "                                                if rows > r0 and cols > c0:",
-        "                                                    amx_store_c_tile[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN + tn_i) * 256), ir + r0, jc + c0, n, min(16, rows - r0), min(16, cols - c0))",
+        "                                                if pf_c:",
+        "                                                    amx_pf_c[SDT](c_ptr, ir, jc, n, rows, cols)",
+        "                                                comptime for tm_i in range(SUB_TM):",
+        "                                                    comptime for tn_i in range(SUB_TN):",
+        "                                                        llvm_intrinsic['llvm.x86.tilestored64', NoneType](Int8(tm_i * TN + tn_i), cbuf.unsafe_offset((tm_i * TN + tn_i) * 256), Int64(64))",
+        "                                                comptime if SUB_TN == 2:",
+        "                                                    if cols == 32:",
+        "                                                        comptime for tm_i in range(SUB_TM):",
+        "                                                            amx_store_c_pair[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN) * 256), ir + 16 * tm_i, jc, n, min(16, rows - 16 * tm_i))",
+        "                                                    else:",
+        "                                                        comptime for tm_i in range(SUB_TM):",
+        "                                                            amx_store_c_tile[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN) * 256), ir + 16 * tm_i, jc, n, min(16, rows - 16 * tm_i), 16)",
+        "                                                            amx_store_c_tile[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN + 1) * 256), ir + 16 * tm_i, jc + 16, n, min(16, rows - 16 * tm_i), cols - 16)",
+        "                                                else:",
+        "                                                    comptime for tm_i in range(SUB_TM):",
+        "                                                        amx_store_c_tile[SDT](c_ptr, cbuf.unsafe_offset((tm_i * TN) * 256), ir + 16 * tm_i, jc, n, min(16, rows - 16 * tm_i), cols)",
         "                        pc += kc_eff",
         "                    mbb = mbb_hi",
         "                g0 = g1",

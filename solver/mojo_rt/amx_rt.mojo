@@ -30,14 +30,30 @@ def amx_pack_vnni_pair[
     var full_panels = cols // 16
     var tail = cols - 16 * full_panels
     for p in range(full_panels):
-        var v0 = SIMD[sdtype, 16](0)
-        var v1 = SIMD[sdtype, 16](0)
-        comptime if ROWS >= 1:
-            v0 = r0.unsafe_offset(16 * p).unsafe_load[width=16]()
-        comptime if ROWS == 2:
-            v1 = r1.unsafe_offset(16 * p).unsafe_load[width=16]()
         var dst = row.unsafe_offset(p * panel_elems)
-        dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
+        comptime if (
+            ROWS == 2
+            and sdtype == DType.float32
+            and tdt == DType.bfloat16
+            and _HAS_AVX512_BF16
+        ):
+            var v0 = r0.unsafe_offset(16 * p).unsafe_load[width=16]()
+            var v1 = r1.unsafe_offset(16 * p).unsafe_load[width=16]()
+            var packed = llvm_intrinsic[
+                "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
+                SIMD[DType.bfloat16, 32],
+            ](v1, v0)
+            var p0 = packed.slice[16, offset=0]()
+            var p1 = packed.slice[16, offset=16]()
+            dst.unsafe_store(offset=0, val=p0.interleave(p1).cast[tdt]())
+        else:
+            var v0 = SIMD[sdtype, 16](0)
+            var v1 = SIMD[sdtype, 16](0)
+            comptime if ROWS >= 1:
+                v0 = r0.unsafe_offset(16 * p).unsafe_load[width=16]()
+            comptime if ROWS == 2:
+                v1 = r1.unsafe_offset(16 * p).unsafe_load[width=16]()
+            dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
     if tail > 0:
         var p = full_panels
         var dst = row.unsafe_offset(p * panel_elems)
@@ -252,8 +268,7 @@ def amx_pad_a_kstep[
             p += 1
     for r in range(rows, mr):
         var dst_r = apad.unsafe_offset(r * 32)
-        dst_r.unsafe_store(offset=0, val=SIMD[tdt, 16](0))
-        dst_r.unsafe_store(offset=16, val=SIMD[tdt, 16](0))
+        dst_r.unsafe_store(offset=0, val=SIMD[tdt, 32](0))
 
 
 @always_inline
@@ -274,33 +289,63 @@ def amx_pack_a_block[
     a_buf: Pointer[Scalar[tdt], po],
 ):
     """Pack `nsteps` 16x32 A tile steps for TM row tiles contiguously into `a_buf`."""
-    for s in range(nsteps):
-        var kk = min(32, kcur - 32 * s)
-        comptime for tm_i in range(TM):
-            var a_tile = a_buf.unsafe_offset((s * TM + tm_i) * 512)
-            var r_base = tm_i * 16
-            for r in range(16):
-                var dst_r = a_tile.unsafe_offset(r * 32)
-                if r_base + r < rows:
-                    var src_r = a_ptr.unsafe_offset(
-                        (ir + r_base + r) * a_rs + pc + 32 * s
+    var full_steps = min(nsteps, kcur // 32 if kcur > 0 else 0)
+    var tail_kk = max(0, kcur - 32 * full_steps)
+    comptime for tm_i in range(TM):
+        var r_base = tm_i * 16
+        for r in range(16):
+            if r_base + r < rows:
+                var src_row = a_ptr.unsafe_offset((ir + r_base + r) * a_rs + pc)
+                for s in range(full_steps):
+                    var dst_r = a_buf.unsafe_offset((s * TM + tm_i) * 512 + r * 32)
+                    comptime if (
+                        sdtype == DType.float32
+                        and tdt == DType.bfloat16
+                        and _HAS_AVX512_BF16
+                    ):
+                        var lo = src_row.unsafe_offset(32 * s).unsafe_load[width=16]()
+                        var hi = src_row.unsafe_offset(32 * s + 16).unsafe_load[width=16]()
+                        dst_r.unsafe_store(
+                            offset=0,
+                            val=llvm_intrinsic[
+                                "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
+                                SIMD[DType.bfloat16, 32],
+                            ](hi, lo).cast[tdt](),
+                        )
+                    else:
+                        dst_r.unsafe_store(
+                            offset=0,
+                            val=src_row.unsafe_offset(32 * s)
+                            .unsafe_load[width=32]()
+                            .cast[tdt](),
+                        )
+                if full_steps < nsteps:
+                    var src_tail = src_row.unsafe_offset(32 * full_steps)
+                    var dst_tail = a_buf.unsafe_offset(
+                        (full_steps * TM + tm_i) * 512 + r * 32
                     )
                     var p = 0
-                    while p + 16 <= kk:
-                        dst_r.unsafe_offset(p).unsafe_store(
-                            src_r.unsafe_offset(p).unsafe_load[width=16]().cast[
-                                tdt
-                            ]()
+                    while p + 16 <= tail_kk:
+                        dst_tail.unsafe_offset(p).unsafe_store(
+                            src_tail.unsafe_offset(p)
+                            .unsafe_load[width=16]()
+                            .cast[tdt]()
                         )
                         p += 16
-                    while p < kk:
-                        dst_r[unsafe_offset=p] = src_r[unsafe_offset=p].cast[
+                    while p < tail_kk:
+                        dst_tail[unsafe_offset=p] = src_tail[unsafe_offset=p].cast[
                             tdt
                         ]()
                         p += 1
                     while p < 32:
-                        dst_r[unsafe_offset=p] = Scalar[tdt](0)
+                        dst_tail[unsafe_offset=p] = Scalar[tdt](0)
                         p += 1
-                else:
-                    dst_r.unsafe_store(offset=0, val=SIMD[tdt, 16](0))
-                    dst_r.unsafe_store(offset=16, val=SIMD[tdt, 16](0))
+                for s in range(full_steps + 1, nsteps):
+                    a_buf.unsafe_offset((s * TM + tm_i) * 512 + r * 32).unsafe_store(
+                        offset=0, val=SIMD[tdt, 32](0)
+                    )
+            else:
+                for s in range(nsteps):
+                    a_buf.unsafe_offset((s * TM + tm_i) * 512 + r * 32).unsafe_store(
+                        offset=0, val=SIMD[tdt, 32](0)
+                    )

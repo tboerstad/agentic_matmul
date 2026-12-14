@@ -428,9 +428,11 @@ def _gen_simd_candidates(
             # 1) N-parallel / serial Goto packed BLIS family (nc_kc_mc).
             if not grid_2d and pm == 1 and pk == 1:
                 kcs = _kc_candidates(hw, k, nr_cols * cdt.bytes)
-                tn_opts = sorted(
-                    {nr_cols, min(n, 2 * nr_cols), min(n, 4 * nr_cols), min(n, 8 * nr_cols)}
-                )
+                n_w_single = min(n, ceildiv(ceildiv(n, pn), nr_cols) * nr_cols)
+                tn_set = {nr_cols, min(n, 2 * nr_cols), min(n, 4 * nr_cols), min(n, 8 * nr_cols)}
+                if nr_cols <= n_w_single <= min(n, 16 * nr_cols):
+                    tn_set.add(n_w_single)
+                tn_opts = sorted(tn_set)
                 pf_opts = (False,) if widen_needed else (False, True)
                 for kc in kcs:
                     for tn in tn_opts:
@@ -444,14 +446,24 @@ def _gen_simd_candidates(
                         for pa in ("none", "per_worker", "shared"):
                             for pf_b in pf_opts:
                                 for sw_ord in sweep_opts:
-                                    mc_opts: tuple[int, ...] = (m,)
-                                    if sw_ord == "b_panel_major" and (not pf_b) and m > 2 * mr:
+                                    mc_list = [m]
+                                    if pa in ("per_worker", "widen_per_worker") and m > 2 * mr:
+                                        b_slab_est = kc * min(tn, ceildiv(n, pn)) * cdt.bytes
+                                        a_budget = max(
+                                            4 * mr * kc * cdt.bytes,
+                                            min(hw.l2.capacity_bytes // 4, int(hw.l2.capacity_bytes * 0.65) - b_slab_est),
+                                        )
+                                        mc_blk_pa = max(4 * mr, (a_budget // max(1, kc * cdt.bytes * mr)) * mr)
+                                        if mr <= mc_blk_pa < m and mc_blk_pa not in mc_list:
+                                            mc_list.append(mc_blk_pa)
+                                    elif sw_ord == "b_panel_major" and (not pf_b) and m > 2 * mr:
                                         mc_blk = max(
                                             4 * mr,
                                             ((hw.l2.capacity_bytes // 3) // max(1, kc * cdt.bytes * mr)) * mr,
                                         )
-                                        if mr <= mc_blk < m:
-                                            mc_opts = (m, mc_blk)
+                                        if mr <= mc_blk < m and mc_blk not in mc_list:
+                                            mc_list.append(mc_blk)
+                                    mc_opts = tuple(mc_list)
                                     for mc_v in mc_opts:
                                         s = Schedule(
                                             engine="simd",
@@ -963,9 +975,17 @@ def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
             s.pack_b,
             s.launcher,
         )
+    uses_mc_blk = (
+        s.loop_order == "nc_kc_mc"
+        and s.pk <= 1
+        and (
+            (s.sweep_order == "b_panel_major" and not s.sw_prefetch_b)
+            or s.pack_a in ("per_worker", "widen_per_worker")
+        )
+    )
     eff_mc = (
-        s.mc
-        if (s.loop_order == "nc_kc_mc" and s.sweep_order == "b_panel_major" and not s.sw_prefetch_b)
+        (max(s.mr, (s.mc // s.mr) * s.mr) if s.mc < prob.m else prob.m)
+        if uses_mc_blk
         else prob.m
     )
     return (
