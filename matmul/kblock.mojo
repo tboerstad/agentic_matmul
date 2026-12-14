@@ -66,13 +66,19 @@ def _kb_block[
     var tile = RegisterTile[dtype, R, NR_VECS, NELTS]()
     comptime if ACC:
         tile.load(c.sub(i, 0))
-    for p in range(k):
+    # A `while` loop, not `for p in range(k)`: from Mojo 1.4 the range loop
+    # of the zero-started (ACC=False) R=9 tile spilled 4 of its 27
+    # accumulators and rotated the rest through vmovaps every K step (f32
+    # 33x722x512 1.58x slower on a core); the while loop compiles as before.
+    var p = 0
+    while p < k:
         comptime if PFD > 0:
             _pf_row[BDT, NR_VECS, NELTS](b, p + PFD)
         tile.rank1_update(
             load_a_col[R, dtype](a.addr(i, p), a.stride),
             load_b_row[NR_VECS, NELTS, dtype](b.addr(p, 0)),
         )
+        p += 1
     tile.store(c.sub(i, 0))
 
 
@@ -115,7 +121,8 @@ def _kb_tail_tile[
     var tile = RegisterTile[dtype, R, NV, NELTS]()
     comptime if ACC:
         tile.load_masked(c.sub(i, 0), R, cols)
-    for p in range(k):
+    var p = 0
+    while p < k:  # not a range loop: see _kb_block
         var bp = b.addr(p, 0)
         var bv = Array[SIMD[dtype, NELTS], NV](uninitialized=True)
         comptime for nr in range(NV):
@@ -123,6 +130,7 @@ def _kb_tail_tile[
                 bp + nr * NELTS, masks[nr], SIMD[BDT, NELTS](0)
             ).cast[dtype]()
         tile.rank1_update(load_a_col[R, dtype](a.addr(i, p), a.stride), bv)
+        p += 1
     tile.store_masked_vec(c.sub(i, 0), R, cols)
 
 
