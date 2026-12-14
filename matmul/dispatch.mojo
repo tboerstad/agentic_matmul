@@ -1182,6 +1182,26 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
+    # f64 on a narrow N (48-192 columns) over a deep K from 17 rows: the
+    # K groups over packed B pieces with stealing (`ksplit_packed_gemm`)
+    # ran ahead of every route here (the no-pack and packed K splits, the
+    # no-pack K panels, the thin-N tile): 432x79x6000 1.67x, 89x88x18833
+    # 1.58x, 520x169x8244 1.61x, 86x120x18093 1.47x, 69x93x14437 1.34x,
+    # 1369x151x12686 1.33x, 3106x65x8172 1.21x, 31x72x10847 1.39x. Under
+    # K = 4000 the grid routes held (2108x136x3429 0.86x, 39x123x4066 0.92x),
+    # and from 768 rows so they did under K = 5000 (2108x136x4100 0.90x,
+    # 1200x150x4500 0.82x), and under 33 rows (25x100x4000 0.93x). N = 64,
+    # two whole 4-vector tiles on the old routes, lost (17x64x6000 0.65x,
+    # 40x64x6000 0.86x).
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        if (
+            m >= 17 and 48 <= n <= 192 and n != 64
+            and (k >= 5000 or (k >= 4000 and 33 <= m < 768))
+            and ceildiv(k, 64) >= num_physical_cores()
+        ):
+            ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
+            return
+
     comptime if dtype == DType.float64 and not _IS_16_REG:
         # f64 6-16 rows, N 256-800, deep K: the few-row routes (column
         # split, no-pack K split) ran at 40-100 GFLOPS here (6x519x5912 was
