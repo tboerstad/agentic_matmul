@@ -263,6 +263,9 @@ def main() raises:
     check[DType.float64](703, 701, 699, 1e-9)   # f64 square-ish, uneven columns: 2D grid
     check[DType.float32](431, 401, 397, 1e-3)   # f32 near-square, no-pack M split, all tails
     check[DType.float32](448, 448, 448, 1e-3)   # f32 near-square at the top of the B cut
+    check[DType.float32](64, 65, 8000, 1e-3)    # f32 K split, one column past a vector: tail as dot products
+    check[DType.float64](500, 33, 8000, 1e-9)   # f64 K split, one tail column
+    check[DType.float32](40, 130, 6000, 1e-3)   # f32 K split, two tail columns
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](80, 31, 3001, 0.02)   # AMX: 3 row blocks split M, ragged panel masked pack
     check[DType.bfloat16](70, 47, 1000, 0.02)   # AMX: ragged second panel, odd K
