@@ -212,6 +212,77 @@ def _widen_rows[
             j += 1
 
 
+@always_inline
+def _widen_ksplit_piece[
+    MR: Int, NR_VECS: Int, ACC: Bool, dtype: DType, a_org: ImmOrigin, b_org: ImmOrigin,
+](
+    a_view: Tile[dtype, a_org],
+    b_view: Tile[dtype, b_org],
+    cp: Pointer[Float32, MutUntrackedOrigin],
+    bp: Pointer[Float32, MutUntrackedOrigin],
+    ap: Pointer[Float32, MutUntrackedOrigin],
+    m: Int,
+    n: Int,
+    k0: Int,
+    kw: Int,
+):
+    """`widen_ksplit_gemm`'s work over K rows [k0, k0+kw): the f32 partial
+    at cp (m x n) gets A's columns times B's rows there, added in when ACC."""
+    comptime CDT = DType.float32
+    comptime NELTS = simd_width_of[CDT]()
+    # The B slice, widened (kw x n, dense).
+    var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
+    _widen_rows(bsrc, 0, kw, bp)
+    var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
+    var ct = Tile(cp, m, n, n)
+    var bt = Tile(bp.as_imm(), kw, n, n)
+    # One or two columns past a whole vector (N = 65) would cost the
+    # tile a full masked vector per row and K step: they go through dot
+    # products of each widened A row against a K-contiguous copy of the
+    # tail column instead (f16 3106x65x8172 ran at the speed of N = 80).
+    var tail = n % NELTS
+    comptime TAIL_ELEMS = 8192
+    if not (n > NELTS and 1 <= tail <= 2 and tail * kw <= TAIL_ELEMS):
+        tail = 0
+    var nm = n - tail
+    var tc = stack_allocation[TAIL_ELEMS, Float32, alignment=64]()
+    for t in range(tail):
+        for p in range(kw):
+            tc[t * kw + p] = bp[p * n + nm + t]
+    var cm = Tile(cp, m, nm, n)
+    var bm = Tile(bp.as_imm(), kw, nm, n)
+    for i in range(0, m, MR):
+        var r = min(MR, m - i)
+        _widen_rows(asrc, i, r, ap)
+        var at = Tile(ap.as_imm().unsafe_offset(-i * kw), m, kw, kw)
+        if tail == 0:
+            _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS, ACC=ACC](ct, at, bt, i, r)
+            continue
+        _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS, ACC=ACC](cm, at, bm, i, r)
+        for ri in range(r):
+            var ar = ap + ri * kw
+            for t in range(tail):
+                var tb = tc + t * kw
+                var s0 = SIMD[CDT, NELTS](0)
+                var s1 = SIMD[CDT, NELTS](0)
+                var p = 0
+                while p + 2 * NELTS <= kw:
+                    s0 = (ar + p).unsafe_load[width=NELTS]().fma(
+                        (tb + p).unsafe_load[width=NELTS](), s0
+                    )
+                    s1 = (ar + p + NELTS).unsafe_load[width=NELTS]().fma(
+                        (tb + p + NELTS).unsafe_load[width=NELTS](), s1
+                    )
+                    p += 2 * NELTS
+                var acc = (s0 + s1).reduce_add()
+                while p < kw:
+                    acc += ar[p] * tb[p]
+                    p += 1
+                comptime if ACC:
+                    acc += cp[(i + ri) * n + nm + t]
+                cp[(i + ri) * n + nm + t] = acc
+
+
 def widen_ksplit_gemm[
     dtype: DType, MR: Int, NR_VECS: Int
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -236,72 +307,37 @@ def widen_ksplit_gemm[
     var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
     var steps = ceildiv(k, 64)
     var kmax = ceildiv(steps, nw) * 64
+    # A slice whose f32 copy outgrows three quarters of the L2 is widened and
+    # run in K pieces of half the L2, each added into the worker's partial.
+    var l2 = l2_cache_size()
+    l2 = l2 if l2 > 0 else 2 * 1024 * 1024
+    var kp = kmax
+    if 4 * kmax * n * 4 > 3 * l2:
+        kp = max(64, (l2 // (2 * n * 4)) // 64 * 64)
     var mn = m * n
     # Per worker: an f32 partial C (m x n), the f32 B slice (kmax x n), and
     # one f32 A block (MR x kmax), each rounded to a whole cache line.
     var c_len = (mn + 15) // 16 * 16
-    var b_len = (kmax * n + 15) // 16 * 16
-    var a_len = (MR * kmax + 15) // 16 * 16
+    var b_len = (kp * n + 15) // 16 * 16
+    var a_len = (MR * kp + 15) // 16 * 16
     var per = c_len + b_len + a_len
     var scratch = Scratch(nw * per * 4)
     var base = scratch.ptr.unsafe_bitcast[Float32]()
 
-    def worker(wid: Int) {imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm steps, imm per, imm c_len, imm b_len}:
+    def worker(wid: Int) {imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm steps, imm per, imm c_len, imm b_len, imm kp}:
         var k0 = min(k, ((wid * steps) // nw) * 64)
         var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
-        var kw = k1 - k0
         var cp = base + wid * per
         var bp = cp + c_len
         var ap = bp + b_len
-        # The B slice, widened (kw x n, dense).
-        var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
-        _widen_rows(bsrc, 0, kw, bp)
-        var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
-        var ct = Tile(cp, m, n, n)
-        var bt = Tile(bp.as_imm(), kw, n, n)
-        # One or two columns past a whole vector (N = 65) would cost the
-        # tile a full masked vector per row and K step: they go through dot
-        # products of each widened A row against a K-contiguous copy of the
-        # tail column instead (f16 3106x65x8172 ran at the speed of N = 80).
-        var tail = n % NELTS
-        comptime TAIL_ELEMS = 8192
-        if not (n > NELTS and 1 <= tail <= 2 and tail * kw <= TAIL_ELEMS):
-            tail = 0
-        var nm = n - tail
-        var tc = stack_allocation[TAIL_ELEMS, Float32, alignment=64]()
-        for t in range(tail):
-            for p in range(kw):
-                tc[t * kw + p] = bp[p * n + nm + t]
-        var cm = Tile(cp, m, nm, n)
-        var bm = Tile(bp.as_imm(), kw, nm, n)
-        for i in range(0, m, MR):
-            var r = min(MR, m - i)
-            _widen_rows(asrc, i, r, ap)
-            var at = Tile(ap.as_imm().unsafe_offset(-i * kw), m, kw, kw)
-            if tail == 0:
-                _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](ct, at, bt, i, r)
-                continue
-            _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](cm, at, bm, i, r)
-            for ri in range(r):
-                var ar = ap + ri * kw
-                for t in range(tail):
-                    var tb = tc + t * kw
-                    var s0 = SIMD[CDT, NELTS](0)
-                    var s1 = SIMD[CDT, NELTS](0)
-                    var p = 0
-                    while p + 2 * NELTS <= kw:
-                        s0 = (ar + p).unsafe_load[width=NELTS]().fma(
-                            (tb + p).unsafe_load[width=NELTS](), s0
-                        )
-                        s1 = (ar + p + NELTS).unsafe_load[width=NELTS]().fma(
-                            (tb + p + NELTS).unsafe_load[width=NELTS](), s1
-                        )
-                        p += 2 * NELTS
-                    var acc = (s0 + s1).reduce_add()
-                    while p < kw:
-                        acc += ar[p] * tb[p]
-                        p += 1
-                    cp[(i + ri) * n + nm + t] = acc
+        var p0 = k0
+        while p0 < k1:
+            var kw = min(kp, k1 - p0)
+            if p0 == k0:
+                _widen_ksplit_piece[MR, NR_VECS, False](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+            else:
+                _widen_ksplit_piece[MR, NR_VECS, True](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+            p0 += kw
 
     fork_join(worker, nw)
 

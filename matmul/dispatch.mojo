@@ -851,18 +851,18 @@ def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     3000x16x6000 1.35x. Past 256K elements of C, or 128K under K = 2048,
     the f32 partials weigh more than the split saves (4000x100x3000 0.93x,
     2000x150x2500 0.97x, 2000x128x1024 0.93x, 3000x80x1200 0.93x),
-    and a B slice past three quarters of the L2 streams from L3 for every
-    row block (334x384x6690 0.75x, 8x300x8000 level). Under 32 rows the
-    f16 cascade's few-row routes held (16x128x8000 0.90x)."""
-    var l2 = l2_cache_size()
-    l2 = l2 if l2 > 0 else 2 * 1024 * 1024
-    var slice_b = ceildiv(k, 64 * num_physical_cores()) * 64 * n * 4
+    A B slice past three quarters of the L2 used to stream from L3 for
+    every row block; it now runs in K pieces that fit the L2, up to a 64 MB
+    f32 B: 3106x65x30000 1.8x, 300x192x10000 1.96x, 3000x80x20000 2.2x,
+    64x256x16000 2.6x, 32x320x30000 1.9x, 250x320x8000 1.4x; on one core
+    3106x65x8172 2.3x, 400x100x8000 2.2x. Under 32 rows the f16 cascade's
+    few-row routes held (16x128x8000 0.90x)."""
     return (
         m >= 32
         and n <= 320
         and k >= 1024
         and (m * n <= (1 << 17) or (m * n <= (1 << 18) and k >= 2048))
-        and 4 * slice_b <= 3 * l2
+        and k * n * 4 <= (64 << 20)
         and ceildiv(k, 64) >= num_physical_cores()
     )
 
