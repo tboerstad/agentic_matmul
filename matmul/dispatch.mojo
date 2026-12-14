@@ -1057,7 +1057,14 @@ def matmul_dispatch[
             if (
                 8 <= m <= 64
                 and n >= (128 if m < 64 else 192)
-                and k * n * 2 <= ((3 << 20) if m <= 40 else (2 << 20))
+                # The B caps were measured on 4 cores: they bound each
+                # core's share of the columns (3/4 or 1/2 MB), which every
+                # row block re-reads. On one core the whole B is that share
+                # and streamed from L3 per row block (33x722x1907 ran at
+                # 40 GFLOPS); the prefetching column split below won there
+                # 2.2-2.9x, 40x700x1500 1.7-2.2x, 24x1000x1000 1.5-1.7x.
+                and 4 * k * n * 2
+                <= ((3 << 20) if m <= 40 else (2 << 20)) * num_physical_cores()
             ):
                 nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
                 return
