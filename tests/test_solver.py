@@ -320,18 +320,7 @@ def test_empirical_crossovers_all_pass() -> None:
     """All 24 empirical hardware crossover benchmarks agree with experiment."""
     results = run_crossovers()
     assert len(results) == 24
-    # Crossover 6 (prefill: per-worker packed A beats A read in place) is the
-    # one open disagreement. The model charges unpacked A rows a conflict
-    # penalty only when they overflow an L1 set, which six rows in a 12-way
-    # set do not, and it puts the two schedules about 1% apart. On the live
-    # Granite Rapids VM, the scratch kernels
-    # measured packed and in-place A within noise of each other on this shape.
-    known_open = {6}
-    failures = [
-        f"{r.idx}. {r.name}: {r.detail}"
-        for r in results
-        if not r.passed and r.idx not in known_open
-    ]
+    failures = [f"{r.idx}. {r.name}: {r.detail}" for r in results if not r.passed]
     assert failures == []
 
 
@@ -1507,6 +1496,104 @@ def test_batch_autotune_and_skip_sol_probe(tmp_path: Path) -> None:
     assert res2[0].measured == () and res2[1].measured == ()
 
 
+def test_gnr_live_cost_model_fixes() -> None:
+    """Verify calibrated GNR fixes for AMX prefill pack_a and prefill f64 kc=512 L2 cliff."""
+    from solver.cost_model import evaluate
+    from solver.hardware import AmxSpec, CacheLevel, HostProfile, SyncSpec, TlbSpec
+    from solver.schedule import Schedule
 
+    hw = HardwareSpec(
+        name="calibrated_gnr_4c",
+        cores=4,
+        ghz=3.485,
+        vec_regs=32,
+        vec_bytes=64,
+        fma_units=2.0,
+        fma_latency=3.878,
+        load_ports=3.0,
+        store_ports=2.0,
+        half_vec_fma_cost=0.5,
+        widen_scalar_alu_cost=1.0,
+        widen_vec_alu_cost=0.5,
+        has_avx512_fp16=True,
+        l1=CacheLevel("L1", 49152, 12, 64, False, 128.0, 512.0, 5.0, 1.5, 24, knee_frac=0.85),
+        l2=CacheLevel("L2", 2097152, 16, 64, False, 50.0, 200.0, 14.0, 1.5, 24, knee_frac=0.705),
+        l3=CacheLevel(
+            "L3", 334845907, 16, 64, True, 8.64, 30.3, 55.0, 2.0, 16,
+            hop_cycles=19.05, hop_line_cycles=10.56, hop_cycles_1t=37.61, hop_line_cycles_1t=4.64,
+        ),
+        dram=CacheLevel(
+            "DRAM", 68719476736, 1, 64, True, 5.0, 18.18, 210.0, 2.0, 12,
+            hop_cycles=20.53, hop_line_cycles=22.19, hop_cycles_1t=33.67, hop_line_cycles_1t=17.39,
+        ),
+        tlb=TlbSpec(4096, 64, 1536, 6.59, 31.98),
+        sync=SyncSpec(585.0, 55664.0, 438.75, 6500.0),
+        amx=AmxSpec(
+            8, 16, 16, 64, 17.87, 288.1, 89.0, 109.3, 200.0, 1.7, True, True,
+            store_narrow_cy=297.8, pack_b_cy_per_line=4.5, allcore_ghz=3.442,
+        ),
+        tile_efficiency=0.9266,
+        tile_efficiency_f32=0.9355,
+        tile_call_oh_cy=21.31,
+        coherency_handoff_bpc=8.01,
+        host=HostProfile(is_virtualized=True, cpu_vendor="GenuineIntel", cpu_signature=0xA06D1),
+    )
 
+    p_bf16 = Problem(96, 11008, 2048, DType.BF16)
+    res_bf16 = solve(hw, p_bf16, verify_with_z3=False)
+    assert res_bf16.best.schedule.engine == "amx"
+    assert res_bf16.best.schedule.pack_a == "none"
+    assert res_bf16.best.schedule.kc == 2048
 
+    for lo, g2d, kc, nc in (
+        ("nc_kc_mc", False, 2048, 192),
+        ("grid2d_rowblock", True, 2048, 192),
+        ("grid2d_rowblock", True, 1024, 384),
+    ):
+        s_none = Schedule(
+            engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, ku=1,
+            kc=kc, mc=32, nc=nc, loop_order=lo, pm=1, pn=4, pk=1, grid_2d=g2d,
+            pack_a="none", pack_b="per_worker_group", stage_c_f32=(kc < 2048),
+        )
+        s_pack = Schedule(
+            engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, ku=1,
+            kc=kc, mc=32, nc=nc, loop_order=lo, pm=1, pn=4, pk=1, grid_2d=g2d,
+            pack_a="per_worker", pack_b="per_worker_group", stage_c_f32=(kc < 2048),
+        )
+        assert evaluate(hw, p_bf16, s_none).gflops > evaluate(hw, p_bf16, s_pack).gflops
+
+    p_f64 = Problem(96, 11008, 2048, DType.F64)
+    s_256_pw = Schedule(
+        compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=256, mc=96, nc=256,
+        loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="per_worker",
+        pack_b="per_worker_panel", sw_prefetch_b=True,
+    )
+    s_256_np = Schedule(
+        compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=256, mc=96, nc=256,
+        loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none",
+        pack_b="per_worker_panel", sw_prefetch_b=True,
+    )
+    s_512_pf = Schedule(
+        compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=512, mc=96, nc=256,
+        loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none",
+        pack_b="per_worker_panel", sw_prefetch_b=True,
+    )
+    s_512_nopf = Schedule(
+        compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=512, mc=96, nc=256,
+        loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none",
+        pack_b="per_worker_panel", sw_prefetch_b=False,
+    )
+    gf_256_pw = evaluate(hw, p_f64, s_256_pw).gflops
+    gf_256_np = evaluate(hw, p_f64, s_256_np).gflops
+    gf_512_pf = evaluate(hw, p_f64, s_512_pf).gflops
+    gf_512_nopf = evaluate(hw, p_f64, s_512_nopf).gflops
+    assert gf_256_pw > gf_256_np
+    assert gf_512_pf < 0.7 * gf_256_np
+    assert gf_512_nopf < gf_256_np
+
+    s_sq1024 = Schedule(
+        compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=1024, mc=1024, nc=128,
+        loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none",
+        pack_b="per_worker_panel", sw_prefetch_b=True,
+    )
+    assert evaluate(hw, Problem(1024, 1024, 1024, DType.F64), s_sq1024).gflops > 330.0
