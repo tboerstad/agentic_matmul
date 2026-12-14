@@ -8,6 +8,7 @@ from matmul.nopack import _nopack_rows
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
+from std.memory import stack_allocation
 from std.sys import num_physical_cores, simd_width_of, size_of
 
 
@@ -174,11 +175,49 @@ def widen_ksplit_gemm[
         var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
         var ct = Tile(cp, m, n, n)
         var bt = Tile(bp.as_imm(), kw, n, n)
+        # One or two columns past a whole vector (N = 65) would cost the
+        # tile a full masked vector per row and K step: they go through dot
+        # products of each widened A row against a K-contiguous copy of the
+        # tail column instead (f16 3106x65x8172 ran at the speed of N = 80).
+        var tail = n % NELTS
+        comptime TAIL_ELEMS = 8192
+        if not (n > NELTS and 1 <= tail <= 2 and tail * kw <= TAIL_ELEMS):
+            tail = 0
+        var nm = n - tail
+        var tc = stack_allocation[TAIL_ELEMS, Float32, alignment=64]()
+        for t in range(tail):
+            for p in range(kw):
+                tc[t * kw + p] = bp[p * n + nm + t]
+        var cm = Tile(cp, m, nm, n)
+        var bm = Tile(bp.as_imm(), kw, nm, n)
         for i in range(0, m, MR):
             var r = min(MR, m - i)
             _widen_rows(asrc, i, r, ap)
             var at = Tile(ap.as_imm().unsafe_offset(-i * kw), m, kw, kw)
-            _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](ct, at, bt, i, r)
+            if tail == 0:
+                _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](ct, at, bt, i, r)
+                continue
+            _nopack_rows[CDT, CDT, MR, NR_VECS, NELTS](cm, at, bm, i, r)
+            for ri in range(r):
+                var ar = ap + ri * kw
+                for t in range(tail):
+                    var tb = tc + t * kw
+                    var s0 = SIMD[CDT, NELTS](0)
+                    var s1 = SIMD[CDT, NELTS](0)
+                    var p = 0
+                    while p + 2 * NELTS <= kw:
+                        s0 = (ar + p).unsafe_load[width=NELTS]().fma(
+                            (tb + p).unsafe_load[width=NELTS](), s0
+                        )
+                        s1 = (ar + p + NELTS).unsafe_load[width=NELTS]().fma(
+                            (tb + p + NELTS).unsafe_load[width=NELTS](), s1
+                        )
+                        p += 2 * NELTS
+                    var acc = (s0 + s1).reduce_add()
+                    while p < kw:
+                        acc += ar[p] * tb[p]
+                        p += 1
+                    cp[(i + ri) * n + nm + t] = acc
 
     fork_join(worker, nw)
 
