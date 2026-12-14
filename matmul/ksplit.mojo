@@ -17,19 +17,23 @@ def _ksplit_slice[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
 ](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
-    """One worker's K slice, in K pieces when the slice outgrows the L2.
+    """One worker's K slice, in K pieces when the slice outgrows half the L2.
 
     With many row blocks and a slice past the L2, every block would stream
     the slice from L3 again. Column chunks (below) keep the slice's columns
     in the L2 but read A again per chunk; K pieces of at most half the L2
     read and write C again per piece. Pieces are taken when that costs less:
     on one core f32 3106x65x8172 has a 2.1 MB slice, and two column chunks
-    (64 + 1) read its 100 MB A twice from memory."""
+    (64 + 1) read its 100 MB A twice from memory. A slice between half and
+    all of the L2 already thrashed it once A's rows and C joined it: f32
+    1000x176x10000 (1.76 MB per core) ran at 200 GFLOPS, 1.64-1.71x in
+    pieces, 1000x96x20000 1.78-1.86x, 577x98x19836 1.72-1.77x, 1000x120x12000
+    (1.44 MB) 1.33x, 1000x128x10000 (1.28 MB) 1.2x."""
     comptime elem = size_of[Scalar[dtype]]()
     comptime VW = NR_VECS * NELTS
     var l2 = l2_cache_size()
     var bytes = b.rows * b.cols * elem
-    if a.rows > MR and l2 > 0 and bytes > l2:
+    if a.rows > MR and l2 > 0 and 2 * bytes > l2:
         var cw = max(VW, (l2 // (2 * b.rows * elem)) // VW * VW)
         var nc = ceildiv(b.cols, cw)
         var kp = max(64, (l2 // (2 * b.cols * elem)) // 64 * 64)
