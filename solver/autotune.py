@@ -226,7 +226,12 @@ def measure_candidates(
             rel_sd=float(rel_sd_str) if rel_sd_str is not None else 0.0,
         )
 
-    return [by_name[f"s{i}"] for i in range(len(candidates)) if f"s{i}" in by_name]
+    missing = [f"s{i}" for i in range(len(candidates)) if f"s{i}" not in by_name]
+    if missing:
+        raise RuntimeError(
+            f"missing benchmark rows for candidates {missing}; stdout={run_proc.stdout!r}"
+        )
+    return [by_name[f"s{i}"] for i in range(len(candidates))]
 
 
 def _pick_tournament_winner(

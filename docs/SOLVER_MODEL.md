@@ -13,7 +13,7 @@ solver/
   schedule.py             Problem, Schedule IR, feasibility checks, map_to_repo_kernel
   lower_bound.py          compute_lower_bound and AchievableSOL roofline/achievable bounds
   cost_model.py           ECM + associativity + L1/L2/L3 working-set + TLB + epilogue evaluation
-  verify.py               Z3 SMT register-tile optimality proofs and schedule verification
+  verify.py               Z3 SMT register-tile optimization and runtime bound verification
   optimize.py             Compositional candidate generation and global schedule optimization
   codegen.py              Mojo kernel emitter across SIMD and AMX schedule families
   autotune.py             Bounded diverse-shortlist autotuner, benchmark runner, and WisdomCache
@@ -23,8 +23,7 @@ solver/
   benchmark_crossovers.py 24 empirical A/B crossover tests and docs/SOL.md comparison
   __main__.py             CLI entry point (`python -m solver`)
 tests/
-  test_solver.py          Pytest suite covering feasibility, Z3 proofs, crossovers, calibration, CLI
-  test_codegen.mojo       23-case SIMD schedule-family codegen verification suite
+  test_solver.py          Pytest suite covering feasibility, Z3 checks, dynamic codegen, calibration, CLI
 ```
 
 ## Hardware Spec and Schedule IR
@@ -66,14 +65,14 @@ The overall lower bound `total_ns` takes the maximum over compute and all memory
 5. **Packing, K-split, and AMX epilogue overhead**: models pack read/write bandwidth, transpose/widening ALU cost, K-split partial C reduction and barrier synchronization, and AMX costs including `pack_b_cy_per_line`, `store_narrow_cy`, and serialized `tileloadd`/`tilestored` L2/L3 pressure.
 6. **Parallel imbalance and synchronization**: computes exact busiest-worker tile assignment (`m_w`, `n_w`, `k_w`, and greedy 2D queue makespan), then adds `launcher` warmup/dispatch and phase barrier latencies.
 
-### How the terms combine (revised after the live-VM test)
+### How the terms combine (revised after live-VM calibration)
 
 The first version took the larger of compute time and each bandwidth time,
-which hides memory time under compute whenever the two are close. A test of
-solver schedules on a live VM (docs/SCRATCH_KERNELS.md) measured every case
-20% to 61% below its prediction. The rule now follows the
-Execution-Cache-Memory model, and the changes are documented with their
-evidence in docs/MODEL_ITERATIONS.md:
+which hides memory time under compute whenever the two are close. Measuring
+solver schedules on a live VM (recorded in `docs/MODEL_ITERATIONS.md`) showed
+every case 20% to 61% below that naive max prediction. The model now follows
+the Execution-Cache-Memory (ECM) structure, and the changes are documented
+with their evidence in `docs/MODEL_ITERATIONS.md`:
 
 - **ECM sum.** The compute phase is `max(T_OL, T_nOL + T_data)`. `T_OL` is the
   FMA work. `T_nOL` is the load uops of the tile at the L1 load rate. `T_data`
@@ -99,7 +98,7 @@ evidence in docs/MODEL_ITERATIONS.md:
 
 ## Mojo Codegen and Bounded Shortlist Autotuning
 
-`solver/codegen.py` (`can_emit`, `_emit_rowdot`, `_emit_packed`, `_emit_mc_kc_nc`, `_emit_kc_mc_nc`, `_emit_grid2d`, `emit_bench_file`) generates standalone Mojo kernels directly from a verified `Schedule`:
+`solver/codegen.py` (`can_emit`, `_emit_rowdot`, `_emit_packed`, `_emit_mc_kc_nc`, `_emit_kc_mc_nc`, `_emit_grid2d`, `_emit_amx`, `emit_test_file`, `emit_bench_file`, `emit_tournament_file`, `emit_adaptive_kernel`) generates standalone Mojo kernels directly from a verified `Schedule`:
 - Unified `_emit_mc_kc_nc` supports all 12 `(pack_a, pack_b)` combinations (`none`/`widen_per_worker`/`widen_shared` paired with `none`/`shared_all`/`widen_per_worker`/`widen_shared`).
 - `_emit_packed` hoists `while pc < k:` outside the column-chunk loop for per-worker packed A so A panels stay packed across column tiles.
 - `_emit_grid2d` (`rowblock=True`) uses an `mc`-blocked B-panel-major sweep matching L1/L2 residency assumptions.
@@ -107,26 +106,26 @@ evidence in docs/MODEL_ITERATIONS.md:
 
 `solver/autotune.py` pairs zero-shot analytical ranking with bounded diverse-shortlist autotuning (`k` top diverse candidates benchmarked across interleaved multi-epoch runs against `matmul_dispatch`) and saves winning schedules per machine, shape, and dtype in `WisdomCache`.
 
-## Z3 SMT Formal Verification
+## Z3 SMT Verification and Register-Tile Optimization
 
-`solver/verify.py` translates hardware and schedule constraints into Z3 SMT queries:
-- `prove_register_tile_optimum(hw, compute_dtype, m, n, k, widen_in_loop=False, ku=1)`: uses `z3.Optimize` over integer register tile dimensions (`mr`, `nr_full`, `nr_half`) subject to exact SIMD vector register pressure and scalar GPR limits, maximizing useful MACs per micro-kernel cycle step. It also explicitly checks that unbounded-tile relaxation (`vec_regs` constraint removed and capped only by matrix dimensions when finite) returns `unsat` when constrained below `cost`, proving physical register exhaustion limits tile growth.
-- `verify_schedule(hw, prob, sched)`: checks every hardware and schedule constraint in Z3 and verifies `cost.total_ns >= lb.total_ns` against the provable SOL lower bound.
-- `verify_lower_bound_soundness(hw, prob, schedules)`: checks all candidate schedules across warm and cold input assumptions.
+`solver/verify.py` uses Z3 for discrete register-tile selection and schedule constraint checking:
+- `prove_register_tile_optimum(hw, compute_dtype, m, n, k, widen_in_loop=False, ku=1)`: encodes symbolic SIMD vector register capacity and scalar GPR limits in `z3.Optimize`, evaluates an integer-scaled micro-kernel objective over discrete candidate tuples `(mr, nr_full, nr_half)`, and checks in a separate solver that an unbounded tile exceeding `vec_regs` is `unsat`.
+- `verify_schedule(hw, prob, sched)`: checks architectural constraints (tile register budgets, unroll/parallel splits, grid constraints) in Z3 and confirms that the evaluated runtime satisfies `cost.total_ns + 1e-9 >= lb.total_ns`, exporting an SMT-LIB2 certificate.
+- `verify_lower_bound_soundness(hw, prob, schedules)`: checks all feasible candidate schedules against the SOL lower bound and certifies the tightest margins in Z3.
 
 ## Live Calibration and CLI Usage
 
-`solver/hw_probe.c` measures actual CPU topology and memory subsystem metrics directly in pure C + pthreads without hardcoded CPU tables:
-- `cpuid` leaf inspection for physical cache sizes, associativity, line size, AVX2/AVX-512F/AVX-512-FP16/AMX flags, and virtual/physical core topology.
-- Multi-threaded dependent and independent FMA microbenchmarks for sustained turbo clock, FMA pipeline latency, and dual-FMA throughput.
+`solver/hw_probe.c` measures CPU topology and memory subsystem metrics directly in C + pthreads and `solver/calibrate.py` maps them into `HardwareSpec`:
+- `cpuid` leaf inspection for physical cache sizes, associativity, line size, AVX2/AVX-512F/AVX-512-FP16/AMX flags, and thread topology.
+- Multi-threaded dependent and independent FMA microbenchmarks assuming dual-FMA x86 execution pipelines (`fma_units`) to measure sustained turbo clock and FMA pipeline latency.
 - Read/stream sweeps over L1, L2, L3, and DRAM arrays for per-core and aggregate bytes/cycle bandwidths.
-- Random pointer-chasing page strides for L1 DTLB and L2 STLB miss latencies.
-- Warm spin-pool vs cold pthread fork latency measurement.
-- A footprint sweep of all-core read rate against total size, which gives the L3 capacity a shared VM actually keeps resident (often far below the cpuid figure).
-- Row hops: reads of 2 and 8 lines at a page-crossing stride, out of L3 and out of DRAM, with all cores and with one core.
-- AMX: the `tdpbf16ps` step alone, and with tile loads from L1, from L2 and from page-strided rows.
-- Tile efficiency: a packed register tile over L1-resident operands, timed against the FMA chains before and after it.
-- The probe counts the cores its affinity mask allows, so `taskset -c 0,1 python -m solver calibrate` describes a 2-core machine.
+- Deterministic Fisher-Yates single-cycle pointer chasing over staggered 4 KiB pages (`chase_pages`) to measure L1 DTLB (256-page vs 16-page delta) and L2 STLB (4096-page vs 256-page delta) miss latencies; `calibrate.py` pairs these probes with standard x86 page geometry (`page_bytes=4096`, `l1_entries=64`, `l2_entries=1536`) and AVX2/AVX-512 load/store port counts.
+- Warm spin-pool vs cold pthread fork latency measurement (`fork_warm_ns` and `fork_cold_ns`, mapped with `phase_barrier_ns` and `parallelize_ns`).
+- Footprint sweep of all-core read rate against buffer size to measure usable L3 capacity under VM/host pressure.
+- Row hops: reads of 2 and 8 lines at a page-crossing stride from L3 and DRAM across all cores and single core.
+- AMX: `tdpbf16ps` step alone, plus tile loads from L1, L2 (with L2 B-traffic subtracted for strided A), and page-strided rows.
+- Tile efficiency: packed register tile over L1-resident operands timed against adjacent FMA chains.
+- The probe counts cores allowed by the process affinity mask, so `taskset -c 0,1 python -m solver calibrate` characterizes a 2-core slice.
 
 Run commands from the repository root with `.venv/bin/python`:
 
@@ -139,7 +138,7 @@ Run commands from the repository root with `.venv/bin/python`:
 .venv/bin/python -m solver solve --machine granite_rapids_4c --shape 2048x2048x2048 --dtype bf16
 .venv/bin/python -m solver solve --machine /tmp/haswell_live.json --shape 1024x1024x1024 --dtype f64
 
-# Run formal Z3 register-tile optimality proofs and candidate soundness checks
+# Run Z3 register-tile optimization and runtime bound verification
 .venv/bin/python -m solver verify --machine granite_rapids_4c
 .venv/bin/python -m solver verify --machine haswell_2c
 
@@ -150,39 +149,22 @@ Run commands from the repository root with `.venv/bin/python`:
 .venv/bin/python -m solver compare-doc --mode both
 
 # Multi-sample live hardware calibration with HostProfile telemetry
-.venv/bin/python -m solver calibrate --samples 2 --out scratch/machine/live_hw.json
+.venv/bin/python -m solver calibrate --samples 2 --out /tmp/live_hw.json
 
 # Emit a standalone Mojo kernel (or hysteresis-guarded adaptive selector with --adaptive)
 .venv/bin/python -m solver codegen --machine granite_rapids_4c --shape 96x512x2048 --dtype f64 --policy auto --adaptive
 
 # Autotune a bounded diverse shortlist in round-robin tournament mode with fingerprinted WisdomCache
-.venv/bin/python -m solver autotune --machine granite_rapids_4c --policy auto --shape 256x256x256 --dtype f64 --mode autotune --k 6 --epochs 8 --runs 10 --cache scratch/wisdom.json
+.venv/bin/python -m solver autotune --machine granite_rapids_4c --policy auto --shape 256x256x256 --dtype f64 --mode autotune --k 6 --epochs 8 --runs 10 --cache /tmp/wisdom.json
 
-# Run the solver pytest suite
-.venv/bin/pytest -q tests/test_solver.py
-
-# Compile and run the 23-case Mojo codegen verification suite
-.venv/bin/mojo build -I . tests/test_codegen.mojo -o /tmp/test_codegen && /tmp/test_codegen
+# Run the solver pytest suite (including dynamic Mojo execution across all schedule families)
+.venv/bin/pytest -v tests/test_solver.py
 ```
 
 ## Validation Summary
 
-Current verified state after the ECM, associativity, two-level L2, codegen, autotuner, and dual-mode bare-metal/VM updates (iteration history in `docs/MODEL_ITERATIONS.md`; framework synthesis in `docs/SOL_FRAMEWORK.md`):
-- **Crossovers**: `23 / 24` empirical A/B crossover tests pass (Crossover 6, `Prefill PACK_A`, remains open at `238.5 vs 241.3`).
-- **`compare-doc --mode both`** (zero-fit solver vs `docs/SOL.md`): `granite_rapids_4c` f64 median `8.0%` (`mean=7.5%`), bf16 AMX median `19.9%` (`mean=33.8%`), and `haswell_2c` AVX2 median `7.1%` (`mean=8.7%`).
-- **Granite Rapids replay**: multi-candidate `heldshort_it5.txt` (`vm_cal5_1.json`) reaches `2.40%` mean clock-invariant regret across 10 shapes (raw un-normalized `harness.py score`: heldout median `|err|=13.2%`, `mean|err|=18.8%`, `bias=+4.7%`); `fixed_run3.txt` (`vm_cal5_1.json`) reaches `3.5%` train regret (`n=29`) and `0.0%` heldout regret (`n=15`); `fixed_2c.txt` (`vm_2c.json`) reaches `1.6%` train regret (`n=28`) and `0.0%` heldout regret (`n=15`).
-- **Test gates**: `.venv/bin/pytest -q tests/test_solver.py` passes `36` tests (including dual-mode minimax policy, `HostProfile` fingerprinting, round-robin tournament variance gating, multi-sample calibration, and compiled adaptive Mojo execution), `.venv/bin/mojo build -I . tests/test_codegen.mojo` passes all `23` SIMD schedule-family cases (`err=0.0`), Z3 `verify` proves `unbounded_unsat=True` and `soundness=True` on both `granite_rapids_4c` and calibrated `haswell_2c_live.json`, and `tests/test_dispatch.mojo` and `tests/test_dtypes.mojo` pass.
-
-The list below is the record of the first version.
-
-
-- **Empirical crossovers**: 24 / 24 pass via `.venv/bin/python -m solver crossovers` (covering register-tile optimality on AVX-512 and AVX2, thin-N half-vector `12x(1Z+1Y)`, M=6 AVX2 `6x2`, pre-widening f16 vs in-loop widening, `PACK_A` tradeoffs across aspect ratios, half-L2 `KC` cliff at `2048x2048x4096`, `nopack` vs `packed` L2 transitions and 4 KiB aliasing, serial cutoffs, 2D grids on uneven N, `ksplit` deep-K, software-prefetched `9x5454x400`, `rowdot` `k`-vectorization, decode GEMV, and AMX group packing vs AVX-512 fallback).
-- **Z3 formal verification**:
-  - `granite_rapids_4c`: proves `1x(15+0)` on `1x11008x2048 f64`, `6x(4+0)` at `ku=2` on `96x11008x2048 f64` and `2048x2048x2048 f64` and `2048x2048x2048 bf16`, `6x(4+0)` on `6x2048x512 f64`, and `12x(1+1)` on `3000x24x640 f32`. All unbounded checks return `unsat` and all 12,846 candidate checks verify sound against SOL (`T_model >= T_SOL_LB`).
-  - `haswell_2c`: proves `1x(7+0)` on `1x11008x2048 f64`, `4x(3+0)` on `96x11008x2048 f64` and `2048x2048x2048 f64` and `3000x24x640 f32`, and `6x(2+0)` on `6x2048x512 f64` and `2048x2048x2048 bf16`, with all 4,428 candidate checks verifying sound against SOL.
-- **Zero-fit `docs/SOL.md` comparison (`compare-doc`)**:
-  - `granite_rapids_4c` `f64` (16 shapes): median absolute error `7.1%` (`mean = 7.6%`), all schedules within `<= 98%` SOL.
-  - `haswell_2c` AVX2 `f64`/`f32` (14 shapes): median absolute error `9.5%` (`mean = 12.7%`), all schedules within `78%` to `96%` SOL (`sq2048 f64` at `77.6` GFLOPS / `96%` SOL, `up-m512 f64` at `75.6` GFLOPS / `93%` SOL, `sq2048 f32` at `155.2` GFLOPS / `96%` SOL).
-  - `granite_rapids_4c` `bf16` AMX (12 shapes): solver optimal schedules reach `24%` to `58%` SOL (`2399` to `5748` GFLOPS), above current empirical AMX numbers (`1614` to `3342` GFLOPS).
-- **Live host calibration (`calibrate`)**: compiles and runs `hw_probe.c` on the 2-core AVX2 VM (`2.261 GHz`, 32 KiB L1, 256 KiB L2, 45 MiB L3, 5.58 B/cy aggregate DRAM bandwidth) and feeds directly into `solve` with Z3 verification.
-- **Test suite**: `.venv/bin/pytest -v tests/test_solver.py` passes all 18 tests in 33.54s.
+Current verified state after the ECM, associativity, two-level L2, codegen, autotuner, and dual-mode bare-metal/VM updates (historical measurement logs summarized in `docs/MODEL_ITERATIONS.md`; framework synthesis in `docs/SOL_FRAMEWORK.md`):
+- **Crossovers**: `23 / 24` empirical A/B crossover tests pass (Crossover 6, `Prefill PACK_A`, remains open at `229.2 vs 241.3`).
+- **`compare-doc --mode both`** (zero-fit solver vs `docs/SOL.md`): `granite_rapids_4c` f64 median `8.0%` (`mean=7.5%`), bf16 AMX median `19.9%` (`mean=33.8%`), and `haswell_2c` AVX2 median `7.2%` (`mean=8.9%`).
+- **Granite Rapids replay**: multi-candidate replay logs summarized in `docs/MODEL_ITERATIONS.md` reach `2.40%` mean clock-invariant regret across 10 shapes (`heldshort_it5` `n=71` median `|err|=13.2%`), `3.5%` train regret / `0.0%` heldout regret on 4c (`n=29`/`n=15`), and `1.6%` train regret / `0.0%` heldout regret on 2c (`n=28`/`n=15`).
+- **Test gates**: `.venv/bin/pytest -v tests/test_solver.py` covers `40` tests (including dual-mode minimax policy, `HostProfile` fingerprinting, round-robin tournament variance gating, multi-sample calibration, compiled adaptive Mojo execution, and dynamic Mojo correctness across `31` SIMD/half-vec/AMX-fallback schedule configurations), Z3 `verify` passes on both `granite_rapids_4c` and `haswell_2c`, `gcc -Wall -Wextra -Werror` compiles `solver/hw_probe.c` cleanly, and `tests/test_dispatch.mojo`, `tests/test_dtypes.mojo`, and `examples/demo.mojo` pass on Mojo 1.4.0.

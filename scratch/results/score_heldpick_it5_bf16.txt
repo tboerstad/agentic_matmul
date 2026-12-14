@@ -1,8 +1,0 @@
-machine calibrated_4c_avx512 | 2 points | err = predicted / measured - 1
-point                                           meas    pred    err%    raw%  peak  bottleneck
--- train
-prefill-bf16:pick                             2025.8  2153.6    +6.3   +16.9   432  pack_b
-sq1024-bf16:pick                              4269.4  5394.7   +26.4   +33.9   445  L2_bw
-   A/B prefill-bf16:pick        scratch  2041.6 dispatch  2200.6 ratio 0.928 +/- 0.011 LOSE
-   A/B sq1024-bf16:pick         scratch  4234.2 dispatch  4391.6 ratio 0.964 +/- 0.016 LOSE
-   train: n=2 median|err|=16.3% mean|err|=16.3% bias=+16.3% max|err|=26.4% within15%=1/2

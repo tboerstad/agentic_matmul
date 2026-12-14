@@ -1,6 +1,0 @@
-prefill: engine=simd tile=6x(4Z+0Y) ku=4 kc=1024 mc=96 nc=128 order=nc_kc_mc par=(1,4,1,2d=False) packA=shared packB=per_worker_panel -> 325.4 GF (solver overall best: packed_ksplit_gemm 328.5 GF)
-decode: engine=simd tile=1x(1Z+0Y) ku=8 kc=24 mc=1 nc=256 order=kc_mc_nc par=(1,1,4,2d=False) packA=none packB=none -> 17.6 GF (solver overall best: decode_gemv 17.7 GF)
-sq2048: engine=simd tile=6x(4Z+0Y) ku=2 kc=2048 mc=2048 nc=64 order=nc_kc_mc par=(1,4,1,2d=False) packA=none packB=per_worker_panel -> 352.1 GF (solver overall best: pack_b_all_msplit 424.9 GF)
-sq512-f32: engine=simd tile=6x(4Z+0Y) ku=4 kc=512 mc=512 nc=64 order=nc_kc_mc par=(1,4,1,2d=False) packA=none packB=per_worker_panel -> 923.3 GF (solver overall best: prefetch_ncols_gemm 939.6 GF)
-sq2048-bf16: engine=amx tile=32x(2Z+0Y) ku=1 kc=2048 mc=32 nc=192 order=grid2d_rowblock par=(1,4,1,2d=True) packA=none packB=per_worker_group -> 4698.1 GF (solver overall best: amx_bf16_gemm 4698.1 GF)
-wrote scratch/cases.mojo

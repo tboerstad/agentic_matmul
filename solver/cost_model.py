@@ -636,12 +636,21 @@ def evaluate(
             ws_a_l2 = a_panel_bytes + b_reuse_bytes
             ws_b_l1 = b_reuse_bytes + a_panel_bytes
             ws_b_l2 = b_reuse_bytes + a_panel_bytes + c_panel_bytes
-        ws_c_l2 = (
-            m_w * min(eff_nc, n_w) * float(c_elem)
-            + m_w * eff_kc * float(a_elem)
-            + b_slab_bytes
-            + b_src_stream
-        )
+        if sched.pack_a in ("per_worker", "widen_per_worker"):
+            b_all_stream = eff_kc * n_w * float(se) if b_is_packed else 0.0
+            ws_c_l2 = (
+                m_w * n_w * float(c_elem)
+                + m_w * eff_kc * float(a_elem)
+                + b_slab_bytes
+                + b_all_stream
+            )
+        else:
+            ws_c_l2 = (
+                m_w * min(eff_nc, n_w) * float(c_elem)
+                + m_w * eff_kc * float(a_elem)
+                + b_slab_bytes
+                + b_src_stream
+            )
         a_unique_bytes = m_w * k_w * float(a_elem)
         b_unique_bytes = k_w * n_w * float(b_elem)
 
@@ -757,7 +766,15 @@ def evaluate(
     if sched.loop_order == "nc_kc_mc" and sched.engine == "simd":
         a_pass_bytes = float(m_w) * k_w * float(a_elem)
         chunk_passes = max(1.0, n_w / max(1.0, eff_nc))
-        ws_a_pass = a_pass_bytes + k_w * eff_nc * float(se) + float(m_w) * eff_nc * float(c_elem)
+        if sched.pack_a in ("per_worker", "widen_per_worker"):
+            ws_a_pass = (
+                float(m_w) * eff_kc * float(a_elem)
+                + b_slab_bytes
+                + b_src_stream
+                + float(m_w) * min(eff_nc, n_w) * float(c_elem)
+            )
+        else:
+            ws_a_pass = a_pass_bytes + k_w * eff_nc * float(se) + float(m_w) * eff_nc * float(c_elem)
         miss_a_pass = _miss_fraction(ws_a_pass, float(eff_l2_a), l2_knee)
         # Inside a chunk the MR rows of one A panel meet the column panels
         # back to back, so only the first panel fetches them from beyond L2

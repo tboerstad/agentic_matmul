@@ -7,10 +7,10 @@ This document synthesizes the end-to-end kernel generation framework built on to
 Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, data types, and x86 microarchitectures requires six tightly coupled layers:
 
 1. **Live hardware calibration and AchievableSOL (`solver/hw_probe.c`, `solver/calibrate.py`, `solver/lower_bound.py`)**
-   Static datasheet peaks fail under KVM and heterogeneous turbo behavior. `hw_probe.c` measures sustained multi-core AVX2/AVX-512/AMX FMA throughput and dependent latency, L1/L2/L3/DRAM bandwidths, usable shared L3 capacity under contention, DTLB and STLB miss latencies, page-crossing row-hop rates, AMX tile load serialization, register-tile FMA efficiency, and warm spin-pool vs cold fork launch costs on the live host. `compute_lower_bound()` establishes the strict physical floor for `%RooflineSOL` (`rSOL <= 100%` for cold DRAM), while `AchievableSOL` (`achSOL`) reports throughput relative to a same-process ceiling combining measured micro-kernel efficiency and live cache/DRAM bandwidth.
+   Static datasheet peaks fail under KVM and heterogeneous turbo behavior. `hw_probe.c` assumes x86 dual-FMA pipelines (`fma_units`) and probes sustained multi-core AVX2/AVX-512/AMX FMA throughput and dependent latency, L1/L2/L3/DRAM bandwidths, usable shared L3 capacity under contention, DTLB and STLB miss latencies via staggered Fisher-Yates page chasing (`chase_pages` over 256 and 4096 4 KiB pages, paired in `calibrate.py` with `l1_entries=64`, `l2_entries=1536`, and x86 AVX2/AVX-512 load/store port counts), page-crossing row-hop rates, AMX tile load serialization (with L2 B-traffic accounted for in strided A measurement), register-tile FMA efficiency, and warm spin-pool vs cold fork launch costs on the live host. `compute_lower_bound()` establishes the strict physical floor for `%RooflineSOL` (`rSOL <= 100%` for cold DRAM), while `AchievableSOL` (`achSOL`) reports throughput relative to a same-process ceiling combining measured micro-kernel efficiency and live cache/DRAM bandwidth.
 
-2. **Formal feasibility and Z3 register-tile optimality (`solver/schedule.py`, `solver/verify.py`)**
-   Every candidate `Schedule` passes exact resource feasibility: SIMD vector register capacity (`mr * nr_vecs + b_regs + a_tmp <= hw.vec_regs` with widening temporaries and `ku` unrolling), x86-64 scalar GPR bounds (`mr + 4 <= 16`), AMX tile register limits (`t_m * t_n + t_m + t_n <= hw.amx.tile_regs`), K-split reduction legality, and precision flags (`allow_fast`). Z3 proofs establish register-tile optimality (`unbounded_unsat=True`) and confirm every evaluated candidate respects physical lower bounds (`soundness=True`).
+2. **Formal feasibility and Z3 verification (`solver/schedule.py`, `solver/verify.py`)**
+   Every candidate `Schedule` passes architectural resource feasibility: SIMD vector register capacity (`mr * nr_vecs + b_regs + a_tmp <= hw.vec_regs` with widening temporaries and `ku` unrolling), x86-64 scalar GPR bounds (`mr + 4 <= 16`), AMX tile register limits (`t_m * t_n + t_m + t_n <= hw.amx.tile_regs`), K-split reduction legality, and precision flags (`allow_fast`). Z3 checks confirm discrete register-tile optimality (`unbounded_unsat=True`) over the finite candidate tile space and verify that each evaluated runtime satisfies `t_model_ns >= t_sol_lb_ns` (`soundness=True`).
 
 3. **Zero-fit physical ECM cost model (`solver/cost_model.py`, `solver/optimize.py`)**
    The analytical evaluator sums overlapped FMA work against non-overlapped L1 load uops plus out-of-L1 byte transfer penalties (`max(T_OL, T_nOL + T_data)`). Recent physical additions keep cross-architecture predictions accurate without fitting free parameters:
@@ -23,7 +23,7 @@ Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, 
    - `mc`-blocked B-panel-major sweep in `_emit_grid2d` (`rowblock=True`), sweeping `gr` across `mc` strips so each `kc * NR` B panel stays hot inside 32 KiB L1D.
    - Hoisting `while pc < k:` outside `for t:` in `_emit_packed` when `pack_a` is per-worker or widened per-worker, preventing redundant A repacking across column chunks.
    - Comptime `FULL_N: Bool` specialization in `tile_core` (`tile_mul_full`, `tile_mul_pf_full`, `tile_mul_ahead_full`), emitting branchless unmasked stores, C write prefetches, and C register pre-loads when `SETS == 1` and `accumulate=True`.
-   Additional codegen coverage includes unified `_emit_mc_kc_nc` supporting all 12 `(pack_a, pack_b)` combinations (`none`/`widen_per_worker`/`widen_shared` paired with `none`/`shared_all`/`widen_per_worker`/`widen_shared`), `_emit_kc_mc_nc`, fixed transpose worker slicing in `_emit_rowdot` (`(wid * k) // ph0_w`, guarded by `sched.nr_full_vecs == prob.n` in `can_emit`), and `emit_bench_file`.
+   Additional codegen coverage includes unified `_emit_mc_kc_nc` supporting all 12 `(pack_a, pack_b)` combinations (`none`/`widen_per_worker`/`widen_shared` paired with `none`/`shared_all`/`widen_per_worker`/`widen_shared`), `_emit_kc_mc_nc`, fixed transpose worker slicing in `_emit_rowdot` (`(wid * k) // ph0_w`, guarded by `sched.nr_full_vecs == prob.n` in `can_emit`), guarded AMX emissions via `amx_usable`, and correctness-verified `emit_bench_file` / `emit_tournament_file`.
 
 5. **Bounded diverse-shortlist autotuning and `WisdomCache` (`solver/autotune.py`)**
    Zero-shot ranking reaches near-SOL throughput on most shapes, while closely clustered schedules inside 1% to 3% predicted runtime (for instance packed vs 2D rowblock, or `6x2` vs `4x3` tiles on `sq256-f64` and `sq512-f64`) are resolved cleanly by benchmarking a bounded diverse shortlist (`k=6`, multi-epoch interleaved trials against `matmul_dispatch`) and caching winners in `WisdomCache` per machine, shape, and dtype.
@@ -34,34 +34,34 @@ Reaching hardware Speed-of-Light (SOL) reliably across arbitrary matrix shapes, 
    - `resolve_policy(hw, policy="auto")` selects `"bare_metal"` on quiet bare-metal hosts (`is_noisy_host=False`) and selects `"robust"` when virtualized or exhibiting clock drift (`ghz_spread_pct >= 5.0`) or L3 pressure (`l3_retention < 0.80`). Under `"robust"`, `_minimax_robust_ranking()` evaluates every feasible candidate across simulated `vm_regimes()` (`contended`, `nominal`, `quiet`, varying shared L3 capacity and bandwidth, DRAM bandwidth, sync latency, and clock while keeping private L1/L2, TLB, and ISA fixed) and picks the schedule minimizing worst-case normalized regret.
    - `emit_tournament_file()` runs all shortlist candidates alongside `matmul_dispatch` in a rotated `(step + e + r) % (k + 1)` round-robin tournament inside every epoch, reporting within-epoch relative score (`rel`) and standard deviation (`rel_sd`) so process-wide turbo drift cancels cleanly.
    - `_pick_tournament_winner()` ties back to the minimax rank-1 pick inside `1.5 * se` and gates writes to `WisdomCache` on `max_noise_sd=0.08`. Cache entries are isolated by static `HardwareSpec.fingerprint()` and active policy.
-   - `emit_adaptive_kernel()` collapses cleanly to a single direct function when `sched_safe == sched_fast`, or emits a `{fn_name}_selector` wrapper with `recheck_every=64` periodic probing and multiplicative `hysteresis=0.05` switching when contended and quiet optima differ.
+   - `emit_adaptive_kernel()` collapses cleanly to a single direct function when `sched_safe == sched_fast`, or emits a `{fn_name}_selector` wrapper with untimed 2-call warmup, `recheck_every=64` periodic probing, and multiplicative `hysteresis=0.05` switching when contended and quiet optima differ.
 
 ## 2. Verified Multi-Architecture Evidence
 
-All live Haswell experiments ran on a 2-core `Intel(R) Xeon(R) CPU @ 2.30GHz` VM (AVX2, FMA, 32 KiB L1d, 256 KiB L2, 45 MiB L3), calibrated via `hw_probe.c` into `scratch/machine/haswell_2c_live.json` (`calibrated_2c_avx2`, `2.239 GHz`, `vec_regs=16`, `vec_bytes=32`). Granite Rapids AVX-512/AMX evidence comes from 4-core and 2-core empirical measurement suites (`scratch/machine/vm_cal5_1.json` and `scratch/machine/vm_2c.json`).
+All live Haswell experiments ran on a 2-core `Intel(R) Xeon(R) CPU @ 2.30GHz` VM (AVX2, FMA, 32 KiB L1d, 256 KiB L2, 45 MiB L3), calibrated via `hw_probe.c` (`calibrated_2c_avx2`, `2.239 GHz`, `vec_regs=16`, `vec_bytes=32`). Granite Rapids AVX-512/AMX evidence comes from 4-core and 2-core empirical measurement logs documented in `docs/MODEL_ITERATIONS.md`.
 
 ### 2.1 Zero-Fit Analytical Coverage (`compare-doc --mode both` and Crossovers)
 
 | Suite / Metric | Result | Source |
 | :--- | :--- | :--- |
-| Empirical A/B crossovers | `23 / 24` passing (Crossover 6 `Prefill PACK_A`: `238.5 vs 241.3`) | `.venv/bin/python -m solver crossovers` |
+| Empirical A/B crossovers | `23 / 24` passing (Crossover 6 `Prefill PACK_A`: `229.2 vs 241.3`) | `.venv/bin/python -m solver crossovers` |
 | `granite_rapids_4c` f64 (`docs/SOL.md`) | Median `|err| = 8.0%`, mean `7.5%` | `.venv/bin/python -m solver compare-doc --mode both` |
 | `granite_rapids_4c` bf16 AMX (`docs/SOL.md`) | Median `|err| = 19.9%`, mean `33.8%` | `.venv/bin/python -m solver compare-doc --mode both` |
-| `haswell_2c` AVX2 f64/f32 (`docs/SOL.md`) | Median `|err| = 7.1%`, mean `8.7%` | `.venv/bin/python -m solver compare-doc --mode both` |
+| `haswell_2c` AVX2 f64/f32 (`docs/SOL.md`) | Median `|err| = 7.2%`, mean `8.9%` | `.venv/bin/python -m solver compare-doc --mode both` |
 | Z3 `verify` (`granite_rapids_4c`) | 6/6 shapes `unbounded_unsat=True`, `soundness=True` | `.venv/bin/python -m solver verify --machine granite_rapids_4c` |
-| Z3 `verify` (`haswell_2c_live.json`) | 6/6 shapes `unbounded_unsat=True`, `soundness=True` | `.venv/bin/python -m solver verify --machine scratch/machine/haswell_2c_live.json` |
+| Z3 `verify` (`haswell_2c`) | 6/6 shapes `unbounded_unsat=True`, `soundness=True` | `.venv/bin/python -m solver verify --machine haswell_2c` |
 
 ### 2.2 Granite Rapids Empirical Replays
 
-| Replay Dataset | Machine JSON | Train Summary | Heldout Summary |
+| Replay Dataset | Machine Profile | Train Summary | Heldout Summary |
 | :--- | :--- | :--- | :--- |
-| `fixed_run3.txt` | `scratch/machine/vm_cal5_1.json` | `n=29`, median `\|err\|=13.4%`, mean `20.9%`, bias `+2.2%`, regret `3.5%` | `n=15`, median `\|err\|=13.4%`, mean `13.6%`, bias `+8.6%`, regret `0.0%` |
-| `fixed_2c.txt` | `scratch/machine/vm_2c.json` | `n=28`, median `\|err\|=15.8%`, mean `22.1%`, bias `+12.9%`, regret `1.6%` | `n=15`, median `\|err\|=11.3%`, mean `12.7%`, bias `+9.2%`, regret `0.0%` |
-| `heldshort_it5.txt` (`LAUNCH=7611.7 ns`) | `scratch/machine/vm_cal5_1.json` | (heldout multi-candidate pool) | `n=71`, `harness.py score` median `\|err\|=13.2%`, mean `18.8%`, bias `+4.7%`, `within15%=38/71` |
+| `fixed_run3` (`MODEL_ITERATIONS.md`) | 4-core Granite Rapids VM calibration | `n=29`, median `|err|=13.4%`, mean `20.9%`, bias `+2.2%`, regret `3.5%` | `n=15`, median `|err|=13.4%`, mean `13.6%`, bias `+8.6%`, regret `0.0%` |
+| `fixed_2c` (`MODEL_ITERATIONS.md`) | 2-core Granite Rapids VM calibration | `n=28`, median `|err|=15.8%`, mean `22.1%`, bias `+12.9%`, regret `1.6%` | `n=15`, median `|err|=11.3%`, mean `12.7%`, bias `+9.2%`, regret `0.0%` |
+| `heldshort_it5` (`LAUNCH=7611.7 ns`) | 4-core Granite Rapids VM calibration | (heldout multi-candidate pool) | `n=71`, score median `|err|=13.2%`, mean `18.8%`, bias `+4.7%`, `within15%=38/71` |
 
-On the 10 multi-candidate shapes in `heldshort_it5.txt`, zero-shot unscaled `solver.evaluate` ranking achieves `2.40%` mean clock-invariant AB-ratio regret (`up-m512` `0.00%`, `dn-m512` `0.58%`, `sq1024` `0.00%`, `m512g-f32` `0.00%`, `up-m256-f32` `6.81%`, `thin-f32` `5.82%`, `deepk` `1.80%`, `fewrow` `6.40%`, `decode-f32` `2.55%`, `prefill-bf16` `0.00%`). When sorted with per-point turbo-peak scaling inside `harness.py score`, the raw un-normalized GFLOPS ranking regret is `7.7%` (or `4.06%` clock-invariant AB-ratio regret across those same 10 shapes).
+On the 10 multi-candidate shapes in `heldshort_it5`, zero-shot unscaled `solver.evaluate` ranking achieves `2.40%` mean clock-invariant AB-ratio regret (`up-m512` `0.00%`, `dn-m512` `0.58%`, `sq1024` `0.00%`, `m512g-f32` `0.00%`, `up-m256-f32` `6.81%`, `thin-f32` `5.82%`, `deepk` `1.80%`, `fewrow` `6.40%`, `decode-f32` `2.55%`, `prefill-bf16` `0.00%`). When sorted with per-point turbo-peak scaling, the raw un-normalized GFLOPS ranking regret is `7.7%` (or `4.06%` clock-invariant AB-ratio regret across those same 10 shapes).
 
-### 2.3 Live Haswell 2-Core Zero-Shot Benchmark (`haswell_2c_zeroshot.txt`)
+### 2.3 Live Haswell 2-Core Zero-Shot Benchmark
 
 Measured in a single compiled binary (`epochs=10`, `runs=12` interleaved reps) with same-process live ceilings `f64=64.04 GF`, `f32=138.09 GF`, `l3_gbs=28.78 GB/s`, `dram_gbs=21.06 GB/s`, and `l3_sz=47185920`:
 
@@ -91,7 +91,7 @@ Measured in a single compiled binary (`epochs=10`, `runs=12` interleaved reps) w
 
 Bandwidth-bound shapes (`decode-f64`, `decode-f32`, `rowdot-f32`) read operands kept cache-hot across benchmark iterations, so their measured GFLOPS exceed the cold-DRAM `%rSOL` roofline. Across the 21 shapes zero-shot, 15 tie or win against `matmul_dispatch` (6 WIN, 9 tie), while 4 `f64`/`f32` square and box shapes plus `decode-f32` and `box512-f64` show minor gaps resolved by bounded autotuning below.
 
-### 2.4 Live Haswell 2-Core Bounded Shortlist Autotune (`haswell_2c_autotune.txt`)
+### 2.4 Live Haswell 2-Core Bounded Shortlist Autotune
 
 Measured with `k=6`, `epochs=8`, `runs=10` interleaved reps:
 
@@ -108,11 +108,11 @@ Measured with `k=6`, `epochs=8`, `runs=10` interleaved reps:
 
 Shortlist autotuning closes both `sq512-f64` (`49.0 GF` / `69.5% achSOL` up to `61.6 GF` / `87.5% achSOL`, `1.013 tie`) and `sq256-f64` (`59.7 GF` / `84.4% achSOL` up to `67.2 GF` / `94.9% achSOL`, `0.999 tie`), lifts `sq256-f32` to `94.7% achSOL` (`136.2 GF`) and `box512-f32` to `93.1% achSOL` (`132.8 GF`), and achieves `1.050 WIN` on `prefill-f64`.
 
-### 2.5 Live Haswell 2-Core Dual-Mode Tournament Verification (`haswell_2c_tournament.txt`)
+### 2.5 Live Haswell 2-Core Dual-Mode Tournament Verification
 
-Recalibrating `scratch/machine/haswell_2c_live.json` with `--samples 2` on an idle host recorded `2.591 GHz`, `fork_warm_ns=250.0`, `fork_cold_ns=60095.0`, and `HostProfile(is_virtualized=True, cpu_vendor='GenuineIntel', cpu_signature=198384, cpuid_l3_bytes=47185920, ghz_spread_pct=1.92, l3_retention=0.7595)`, producing static fingerprint `GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm`. Because `is_virtualized=True` and `l3_retention < 0.80`, `--policy auto` automatically selects `"robust"` minimax scheduling.
+Recalibrating the live Haswell 2-core host with `--samples 2` when idle recorded `2.591 GHz`, `fork_warm_ns=250.0`, `fork_cold_ns=60095.0`, and `HostProfile(is_virtualized=True, cpu_vendor='GenuineIntel', cpu_signature=198384, cpuid_l3_bytes=47185920, ghz_spread_pct=1.92, l3_retention=0.7595)`, producing static fingerprint `GenuineIntel_306f0_2c_avx2_noamx_l1k32_l2k256_vm`. Because `is_virtualized=True` and `l3_retention < 0.80`, `--policy auto` automatically selects `"robust"` minimax scheduling.
 
-Measured with `--policy auto --k 6 --epochs 8 --runs 10` in rotated round-robin tournament mode (`scratch/results/haswell_2c_tournament.txt`):
+Measured with `--policy auto --k 6 --epochs 8 --runs 10` in rotated round-robin tournament mode:
 
 | Shape & Dtype | Picked Winner | Winner GF | `disp` GF | Ratio (2-sigma Verdict) | `%achSOL` | `rel` (+/- `rel_sd`) | Variance Gate (`confident` / `cached`) |
 | :--- | :--- | ---: | ---: | :--- | ---: | :--- | :--- |

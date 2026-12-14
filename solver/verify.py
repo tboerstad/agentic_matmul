@@ -1,12 +1,13 @@
-"""Formal verification and exact Z3 SMT optimization for GEMM schedules.
+"""Z3 SMT verification and register-tile selection for GEMM schedules.
 
 Provides three verification capabilities backed by Z3:
-  1. `prove_register_tile_optimum`: exact SMT optimization of SIMD register
-     tile dimensions `(mr, nr_full_vecs, nr_half_vecs)` subject to the
-     symbolic hardware register-file constraint, proving both the global
-     optimum and that unbounded `(M, N)` tiles are unsatisfiable.
-  2. `verify_schedule`: checks all architectural constraints and Speed-of-Light
-     lower-bound soundness in Z3 and exports an SMT-LIB2 certificate.
+  1. `prove_register_tile_optimum`: optimizes discrete SIMD register tile
+     dimensions `(mr, nr_full_vecs, nr_half_vecs)` under symbolic vector and
+     scalar GPR register bounds using an integer-scaled micro-kernel objective
+     over feasible candidates, proving unbounded `(M, N)` tiles are unsat.
+  2. `verify_schedule`: checks architectural constraints and confirms in Z3
+     that the evaluated schedule satisfies `t_model_ns >= t_sol_lb_ns`,
+     exporting an SMT-LIB2 certificate.
   3. `verify_lower_bound_soundness`: batch soundness verification across a
      candidate schedule set.
 """
@@ -143,7 +144,7 @@ def prove_register_tile_optimum(
     widen_in_loop: bool = False,
     ku: int = 1,
 ) -> TileOptResult:
-    """Prove the globally optimal SIMD register tile `(mr, nr_full_vecs, nr_half_vecs)` in Z3."""
+    """Optimize discrete SIMD register tile `(mr, nr_full_vecs, nr_half_vecs)` in Z3."""
     lanes = hw.lanes(compute_dtype)
     half_lanes = lanes // 2
 
@@ -268,7 +269,7 @@ def verify_schedule(
     cost: CostBreakdown | None = None,
     warm_inputs: bool = True,
 ) -> VerificationReport:
-    """Verify architectural constraints and SOL lower-bound soundness in Z3."""
+    """Check architectural constraints and confirm `t_model_ns >= t_sol_lb_ns` in Z3."""
     if cost is None:
         cost = evaluate(hw, prob, sched, warm_inputs=warm_inputs)
 

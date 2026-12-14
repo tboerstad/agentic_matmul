@@ -245,6 +245,7 @@ def generate_candidates(
     prob: Problem,
     allow_amx: bool = True,
     use_z3_tiles: bool = True,
+    warm_inputs: bool = True,
 ) -> Iterable[tuple[float, Schedule]]:
     """Yield `(admissible_lb_ns, schedule)` pairs across the unified schedule space."""
     m, n, k = prob.m, prob.n, prob.k
@@ -256,7 +257,9 @@ def generate_candidates(
     seen: set[Schedule] = set()
 
     for engine, cdt in modes:
-        lb = compute_lower_bound(hw, prob, engine=engine, compute_dtype=cdt)
+        lb = compute_lower_bound(
+            hw, prob, engine=engine, compute_dtype=cdt, warm_inputs=warm_inputs
+        )
         if engine == "amx" and hw.amx is not None:
             amx_tiles = [(32, 2), (32, 1), (16, 2), (16, 1)]
             for mr, tn in amx_tiles:
@@ -822,7 +825,11 @@ def select_diverse_shortlist(
 ) -> list[CandidateResult]:
     """Select up to `k` fast, structurally diverse schedules near the optimum."""
     eff_policy = resolve_policy(hw, policy)
-    raw = list(generate_candidates(hw, prob, allow_amx=allow_amx, use_z3_tiles=True))
+    raw = list(
+        generate_candidates(
+            hw, prob, allow_amx=allow_amx, use_z3_tiles=True, warm_inputs=warm_inputs
+        )
+    )
     raw.sort(key=lambda item: item[0])
 
     evaluated_cands: list[CandidateResult] = []
@@ -945,7 +952,13 @@ def solve(
 
     # Sort candidates by admissible lower bound first so branch-and-bound prunes aggressively.
     raw = list(
-        generate_candidates(hw, prob, allow_amx=allow_amx, use_z3_tiles=verify_with_z3)
+        generate_candidates(
+            hw,
+            prob,
+            allow_amx=allow_amx,
+            use_z3_tiles=verify_with_z3,
+            warm_inputs=warm_inputs,
+        )
     )
     raw.sort(key=lambda item: item[0])
 

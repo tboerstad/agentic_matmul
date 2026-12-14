@@ -530,17 +530,39 @@ static double measure_fma_latency(void) {
 }
 
 static double chase_pages(int num_pages, int stride_bytes, long steps) {
+    if (num_pages <= 0 || stride_bytes < 64) return 0.0;
     size_t total = (size_t)num_pages * (size_t)stride_bytes;
     uintptr_t *buf = (uintptr_t *)aligned_alloc(4096, total);
     if (!buf) return 0.0;
-    size_t stride_words = (size_t)stride_bytes / sizeof(uintptr_t);
-    for (int p = 0; p < num_pages; p++) {
-        int next_p = (p + 17) % num_pages;
-        // Pick a coprime-ish step when num_pages is a power of two.
-        if ((num_pages & (num_pages - 1)) == 0) next_p = (p + 1) % num_pages;
-        buf[(size_t)p * stride_words] = (uintptr_t)&buf[(size_t)next_p * stride_words];
+    int *order = (int *)malloc((size_t)num_pages * sizeof(int));
+    if (!order) {
+        free(buf);
+        return 0.0;
     }
-    uintptr_t *cur = buf;
+    for (int i = 0; i < num_pages; i++) order[i] = i;
+    uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)num_pages;
+    for (int i = num_pages - 1; i > 0; i--) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t j = (rng * 0x2545F4914F6CDD1DULL) % (uint64_t)(i + 1);
+        int tmp = order[i];
+        order[i] = order[(int)j];
+        order[(int)j] = tmp;
+    }
+    size_t stride_words = (size_t)stride_bytes / sizeof(uintptr_t);
+    size_t line_span = (size_t)stride_bytes & ~(size_t)63;
+    if (line_span == 0) line_span = 64;
+    for (int idx = 0; idx < num_pages; idx++) {
+        int p = order[idx];
+        int next_p = order[(idx + 1) % num_pages];
+        size_t off_p = (((size_t)((p * 7) & 63) * 64) % line_span) / sizeof(uintptr_t);
+        size_t off_n = (((size_t)((next_p * 7) & 63) * 64) % line_span) / sizeof(uintptr_t);
+        buf[(size_t)p * stride_words + off_p] = (uintptr_t)&buf[(size_t)next_p * stride_words + off_n];
+    }
+    size_t off0 = (((size_t)((order[0] * 7) & 63) * 64) % line_span) / sizeof(uintptr_t);
+    uintptr_t *cur = &buf[(size_t)order[0] * stride_words + off0];
+    free(order);
     for (int p = 0; p < num_pages * 2; p++) cur = (uintptr_t *)(*cur);
     double c0 = fma_burst_ghz(200000L);
     double t0 = now_ns();
@@ -1173,9 +1195,8 @@ static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes) {
     if (d2 < d1) d2 = d1;
     r.load_l1_bpc = 4096.0 / d1;
     r.load_l2_bpc = 4096.0 / d2;
-    // The strided run reads B exactly as the contiguous L1 run does (65 steps
-    // of B fit in L1), so the rest of its extra time belongs to A's 2 KiB.
-    double ds = (t_st - t_dp) - 0.5 * d1;
+    // 65 steps of B touch 130 KiB, overflowing L1d into L2, so subtract half of d2 for B's 2 KiB L2 traffic.
+    double ds = (t_st - t_dp) - 0.5 * d2;
     if (ds < 0.5 * d1) ds = 0.5 * d1;
     r.load_l2_strided_bpc = 2048.0 / ds;
     r.store_narrow_cy = median_of(sn_vals, 7);
