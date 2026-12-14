@@ -5,6 +5,7 @@
 # orientations. Run from the repo root: mojo -I . tests/test_dispatch.mojo
 from matmul import Matrix, matmul_dispatch
 from matmul.ksplit import ksplit_gemm
+from matmul.kpack import ksplit_packed_gemm
 from std.math import abs
 from std.utils.numerics import isnan
 
@@ -48,6 +49,38 @@ def check(m: Int, n: Int, k: Int) raises:
         raise Error("mismatch")
 
 
+def check_kpack(m: Int, n: Int, k: Int, kc: Int) raises:
+    """`ksplit_packed_gemm` called directly, C full of junk first, and run
+    twice: every part of C is overwritten and both runs agree bit for bit."""
+    var a = Matrix(m, k)
+    var b = Matrix(k, n)
+    var c = Matrix(m, n)
+    var c2 = Matrix(m, n)
+    var c_ref = Matrix(m, n)
+    fill(a, 17)
+    fill(b, 13)
+    for i in range(m):
+        for j in range(n):
+            c[i, j] = 1e30
+    ksplit_packed_gemm[DType.float64, 6, 4, 4](c, a, b, kc)
+    ksplit_packed_gemm[DType.float64, 6, 4, 4](c2, a, b, kc)
+    naive(c_ref, a, b)
+    var max_err = Float64(0)
+    var same = True
+    for i in range(m):
+        for j in range(n):
+            var e = abs(c[i, j] - c_ref[i, j])
+            if isnan(e) or e > max_err:  # NaN-aware, see `check`
+                max_err = e
+            if c[i, j] != c2[i, j]:
+                same = False
+    var ok = max_err < 1e-7 and same
+    print("  kpack M=", m, "N=", n, "K=", k, "| max_err=", max_err,
+          "| repeat identical", same, "|", "OK" if ok else "FAIL")
+    if not ok:
+        raise Error("mismatch")
+
+
 def check_ksplit(m: Int, n: Int, k: Int) raises:
     """`ksplit_gemm` called directly, with C full of junk first: every part
     of C must be overwritten, whatever K and the core count."""
@@ -86,6 +119,9 @@ def main() raises:
     check_ksplit(13, 1001, 3001)  # same, row tail block
     check_ksplit(13, 33, 40000)  # slice past the L2 on few columns: K pieces, tail column
     check_ksplit(13, 40, 40000)  # K pieces, whole vectors
+    check_kpack(37, 74, 3001, 384)  # row tail, ragged last vector, 3+2 panels
+    check_kpack(30, 72, 5000, 128)  # many pieces per group
+    check_kpack(7, 9, 200, 384)  # fewer K steps than groups, one panel
     # Exercise full MR panels, NR remainders, and M tails for both orientations.
     # M>256 hits the new wide-N 6x32 branch; 257/300 also stress its M-tail.
     var ms = [2, 3, 4, 5, 6, 7, 13, 64, 65, 70, 96, 128, 130, 256, 257, 300, 384, 512]
