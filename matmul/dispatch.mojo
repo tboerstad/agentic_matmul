@@ -57,9 +57,14 @@ def _prefill[
     KC, TILE_N, SHARED_A and PACK_A are the only levers that vary across
     shapes, so naming the rest here keeps each dispatch branch a one-liner."""
     comptime NELTS = simd_width_of[compute_dtype[dtype, FAST]()]()
-    # f64 unrolls K by 4: 1.02-1.08x on 1024^3-1500^3 (no spills at 6x4).
-    comptime KU = 4 if dtype == DType.float64 else 2
-    packed_gemm[dtype, 6, 4 * NELTS, KC, KU, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+    # f64 over one K-panel unrolls K by 4: 1.02-1.08x on 1024^3-1500^3 (no
+    # spills at 6x4). Over two or more panels it lost (1500x1500x4100 0.88x,
+    # a 4096 panel and a 4-deep one), so those keep KU=2.
+    comptime if dtype == DType.float64:
+        if a.cols <= KC:
+            packed_gemm[dtype, 6, 4 * NELTS, KC, 4, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
+            return
+    packed_gemm[dtype, 6, 4 * NELTS, KC, 2, TILE_N, SHARED_A, PACK_A, FAST=FAST](c, a, b)
 
 
 @always_inline
