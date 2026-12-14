@@ -194,7 +194,10 @@ def compute_achievable_sol(
         ("DRAM", lb.dram_cycles),
     ]
     bound_by, total_cycles = max(candidates, key=lambda kv: kv[1])
-    total_ns = total_cycles / hw.ghz
+    eff_ghz = hw.ghz
+    if engine == "amx" and hw.amx is not None and hw.amx.allcore_ghz > 0.0 and hw.cores > 1:
+        eff_ghz = min(hw.ghz, hw.amx.allcore_ghz)
+    total_ns = total_cycles / eff_ghz
     ach_gf = flops / total_ns if total_ns > 0.0 else float("inf")
     return AchievableSOL(
         roofline=lb,

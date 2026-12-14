@@ -7,7 +7,7 @@ import sys
 
 from pathlib import Path
 
-from solver.autotune import WisdomCache, select_kernel
+from solver.autotune import AutotuneResult, WisdomCache, select_kernel, select_kernels_batch
 from solver.benchmark_crossovers import compare_documented_tables, run_crossovers
 from solver.calibrate import calibrate_machine
 from solver.codegen import (
@@ -39,9 +39,9 @@ def _load_problem(args: argparse.Namespace) -> tuple[HardwareSpec, Problem]:
     return hw, prob
 
 
-def _add_problem_args(parser: argparse.ArgumentParser) -> None:
+def _add_problem_args(parser: argparse.ArgumentParser, *, shape_required: bool = True) -> None:
     parser.add_argument("--machine", default="granite_rapids_4c")
-    parser.add_argument("--shape", required=True)
+    parser.add_argument("--shape", required=shape_required, default=None)
     parser.add_argument("--dtype", default="f64", choices=["f64", "f32", "bf16", "f16"])
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--no-amx", action="store_true")
@@ -189,22 +189,33 @@ def _cmd_codegen(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_autotune(args: argparse.Namespace) -> int:
-    hw, prob = _load_problem(args)
-    cache = WisdomCache(args.cache) if args.cache is not None else None
-    at = select_kernel(
-        hw,
-        prob,
-        mode=args.mode,
-        k=args.k,
-        slack=args.slack,
-        cache=cache,
-        epochs=args.epochs,
-        runs=args.runs,
-        allow_amx=not args.no_amx,
-        policy=args.policy,
-    )
+def _parse_batch_shapes(
+    spec: str,
+    default_dt: DType,
+    allow_fast: bool,
+    warm_pool: bool,
+) -> list[Problem]:
+    probs: list[Problem] = []
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            shape_s, dt_s = tok.split(":", 1)
+            dt = DType(dt_s.strip())
+        else:
+            shape_s = tok
+            dt = default_dt
+        m, n, k = _parse_shape(shape_s)
+        probs.append(Problem(m, n, k, dt, allow_fast=allow_fast, warm_pool=warm_pool))
+    return probs
+
+
+def _print_autotune_result(hw: HardwareSpec, at: AutotuneResult, *, show_shape: bool = False) -> None:
     ps = at.picked.schedule
+    if show_shape:
+        p = at.problem
+        print(f"=== {p.m}x{p.n}x{p.k} ({p.storage_dtype.value}) ===")
     print(
         f"Policy: {at.policy_used} (fingerprint={hw.fingerprint()}, "
         f"confident={at.confident}, cached={at.cached_written})"
@@ -221,13 +232,61 @@ def _cmd_autotune(args: argparse.Namespace) -> int:
         for mc in at.measured:
             rel_txt = f" rel={mc.rel_score:.3f}+/-{mc.rel_sd:.3f}" if mc.rel_score > 0.0 else ""
             print(
-                f"  {mc.name:4s} gen={mc.gen_gflops:7.1f} disp={mc.disp_gflops:7.1f} "
+                f"  {mc.name:7s} gen={mc.gen_gflops:7.1f} disp={mc.disp_gflops:7.1f} "
                 f"ratio={mc.ratio:.3f}+/-{mc.ratio_sd:.3f} {mc.verdict:4s} "
                 f"rSOL={mc.pct_roofline_sol:5.1f}% achSOL={mc.pct_achievable_sol:5.1f}% "
                 f"pred={mc.pred_gflops:7.1f} ({mc.model_err_pct:+.1f}%){rel_txt}"
             )
     if at.surprise_detail is not None:
         print(f"SURPRISE: {at.surprise_detail}")
+
+
+def _cmd_autotune(args: argparse.Namespace) -> int:
+    hw = get_preset(args.machine)
+    cache = WisdomCache(args.cache) if args.cache is not None else None
+    if args.shapes:
+        probs = _parse_batch_shapes(
+            args.shapes,
+            DType(args.dtype),
+            allow_fast=args.fast,
+            warm_pool=not args.cold_pool,
+        )
+        if not probs:
+            raise SystemExit("--shapes must contain at least one MxNxK entry")
+        results = select_kernels_batch(
+            hw,
+            probs,
+            mode=args.mode,
+            k=args.k,
+            slack=args.slack,
+            cache=cache,
+            epochs=args.epochs,
+            runs=args.runs,
+            allow_amx=not args.no_amx,
+            policy=args.policy,
+            skip_sol_probe=args.skip_sol_probe,
+        )
+        for at in results:
+            _print_autotune_result(hw, at, show_shape=True)
+        return 0
+
+    if not args.shape:
+        raise SystemExit("autotune requires either --shape or --shapes")
+    _, prob = _load_problem(args)
+    at = select_kernel(
+        hw,
+        prob,
+        mode=args.mode,
+        k=args.k,
+        slack=args.slack,
+        cache=cache,
+        epochs=args.epochs,
+        runs=args.runs,
+        allow_amx=not args.no_amx,
+        policy=args.policy,
+        skip_sol_probe=args.skip_sol_probe,
+    )
+    _print_autotune_result(hw, at, show_shape=False)
     return 0
 
 
@@ -264,7 +323,9 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.set_defaults(func=_cmd_codegen)
 
     p_at = sub.add_parser("autotune", help="Run zero-shot or diverse-shortlist autotuning")
-    _add_problem_args(p_at)
+    _add_problem_args(p_at, shape_required=False)
+    p_at.add_argument("--shapes", default=None, help="Comma-separated MxNxK[:dtype] batch list")
+    p_at.add_argument("--skip-sol-probe", action="store_true", help="Reuse calibrated SOL ceilings instead of live probing")
     p_at.add_argument("--mode", default="autotune", choices=["zero-shot", "autotune"])
     p_at.add_argument("--k", type=int, default=8)
     p_at.add_argument("--slack", type=float, default=0.15)

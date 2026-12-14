@@ -1096,5 +1096,417 @@ def test_autotune_raises_on_missing_candidate_row(monkeypatch: pytest.MonkeyPatc
         measure_candidates(hw, prob, cands, epochs=1, runs=1, mojo_bin="mojo")
 
 
+def test_f64_cost_model_regressions() -> None:
+    """Verify AVX-512 spill penalty, slab L2 eviction, emitted dedup, and clean baseline anchoring."""
+    from dataclasses import replace
+
+    from solver.codegen import can_emit
+    from solver.cost_model import _simd_step_cycles, evaluate
+    from solver.optimize import _emitted_equiv_key, select_diverse_shortlist, solve
+
+    gnr = granite_rapids_4c()
+    gnr_vm = replace(gnr, host=replace(gnr.host, is_virtualized=True))
+    sq512 = Problem(512, 512, 512, DType.F64)
+
+    s_ku2 = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=256,
+        mc=512,
+        nc=32,
+        loop_order="nc_kc_mc",
+        pn=4,
+        pack_a="none",
+        pack_b="per_worker_panel",
+    )
+    s_ku4 = replace(s_ku2, ku=4)
+    assert _simd_step_cycles(gnr, sq512, s_ku4, 6, 4, 0, False, False) > _simd_step_cycles(
+        gnr, sq512, s_ku2, 6, 4, 0, False, False
+    )
+    assert evaluate(gnr, sq512, s_ku4).gflops < evaluate(gnr, sq512, s_ku2).gflops
+
+    dn_prob = Problem(512, 2048, 11008, DType.F64)
+    s_giant_slab = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=4096,
+        mc=512,
+        nc=256,
+        loop_order="nc_kc_mc",
+        pn=4,
+        pack_a="none",
+        pack_b="per_worker_panel",
+        sweep_order="b_panel_major",
+    )
+    s_l2_slab = replace(s_giant_slab, kc=2048, nc=64, sweep_order="a_panel_major")
+    c_giant = evaluate(gnr, dn_prob, s_giant_slab)
+    c_l2 = evaluate(gnr, dn_prob, s_l2_slab)
+    assert c_giant.q_l3_bytes > c_l2.q_l3_bytes
+    assert c_giant.gflops < c_l2.gflops
+
+    up_prob = Problem(512, 11008, 2048, DType.F64)
+    sl = select_diverse_shortlist(gnr_vm, up_prob, k=6, allow_amx=False, filter_fn=can_emit)
+    best_res = solve(gnr_vm, up_prob, allow_amx=False, filter_fn=can_emit)
+    assert len(sl) == 6
+    assert sl[0].schedule == best_res.best.schedule
+    assert len({_emitted_equiv_key(up_prob, c.schedule) for c in sl}) == len(sl)
+    assert any(
+        c.schedule.engine == "simd"
+        and c.schedule.loop_order == "nc_kc_mc"
+        and c.schedule.pack_a == "none"
+        and not c.schedule.sw_prefetch_b
+        for c in sl
+    )
+
+
+def test_simd_5x5_4x6_and_mc_blocking_mojo_execution(tmp_path: Path) -> None:
+    """Verify 5x5/4x6 AVX-512 canonical tiles and execute MC-blocked b_panel_major kernels."""
+    from solver.codegen import emit_kernel_fn, emit_test_file
+    from solver.optimize import _simd_tiles
+
+    gnr = granite_rapids_4c()
+    tiles = _simd_tiles(gnr, Problem(512, 512, 512, DType.F64), DType.F64, False)
+    assert ("n", 5, 5, 0, 2) in tiles
+    assert ("n", 4, 6, 0, 2) in tiles
+    assert ("n", 6, 4, 0, 4) not in tiles
+
+    mc_gnr_src = emit_kernel_fn(
+        gnr,
+        Problem(512, 512, 512, DType.F64),
+        Schedule(
+            engine="simd",
+            compute_dtype=DType.F64,
+            mr=5,
+            nr_full_vecs=5,
+            ku=2,
+            kc=256,
+            mc=120,
+            nc=80,
+            loop_order="nc_kc_mc",
+            pn=4,
+            pack_a="none",
+            pack_b="per_worker_panel",
+            sweep_order="b_panel_major",
+        ),
+        "k_5x5_mc",
+    )
+    assert "comptime MR = 5" in mc_gnr_src
+    assert "comptime NV = 5" in mc_gnr_src
+    assert "comptime PANEL_PAD = 64 // ES_CDT" in mc_gnr_src
+    assert "comptime MC_BLK = 120" in mc_gnr_src
+
+    hsw = haswell_2c()
+    cases = [
+        (
+            "mc_blk_a_none",
+            hsw,
+            Problem(69, 77, 131, DType.F64),
+            Schedule(
+                engine="simd",
+                compute_dtype=DType.F64,
+                mr=4,
+                nr_full_vecs=3,
+                ku=2,
+                kc=64,
+                mc=16,
+                nc=48,
+                loop_order="nc_kc_mc",
+                pm=1,
+                pn=2,
+                pk=1,
+                pack_a="none",
+                pack_b="per_worker_panel",
+                sweep_order="b_panel_major",
+            ),
+        ),
+        (
+            "mc_blk_a_pw",
+            hsw,
+            Problem(65, 73, 130, DType.F64),
+            Schedule(
+                engine="simd",
+                compute_dtype=DType.F64,
+                mr=4,
+                nr_full_vecs=3,
+                ku=2,
+                kc=64,
+                mc=16,
+                nc=48,
+                loop_order="nc_kc_mc",
+                pm=1,
+                pn=2,
+                pk=1,
+                pack_a="per_worker",
+                pack_b="per_worker_panel",
+                sweep_order="b_panel_major",
+            ),
+        ),
+    ]
+    src_path = tmp_path / "mc_blk_test.mojo"
+    bin_path = tmp_path / "mc_blk_test"
+    src_path.write_text(emit_test_file(cases), encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
+    assert "PASS mc_blk_a_none" in proc.stdout
+    assert "PASS mc_blk_a_pw" in proc.stdout
+
+
+def test_amx_rt_helpers_mojo_execution(tmp_path: Path) -> None:
+    """Compile and execute vectorized amx_rt helpers on bf16 and f32 tensors."""
+    mojo_src = """from matmul import Matrix
+from solver.mojo_rt import (
+    Workspace,
+    amx_pack_a_block,
+    amx_pack_vnni_group,
+    amx_pad_a_kstep,
+    amx_store_c_pair,
+    amx_store_c_tile,
+)
+from std.memory import stack_allocation
+
+
+def test_vnni_group() raises:
+    var b = Matrix[DType.bfloat16](35, 23)
+    for k in range(35):
+        for j in range(23):
+            b[k, j] = Float32((k * 17 + j) % 29 - 14).cast[DType.bfloat16]()
+    var bp = stack_allocation[2 * 1056, BFloat16, alignment=64]()
+    for i in range(2 * 1056):
+        bp[unsafe_offset=i] = Float32(-1.0).cast[DType.bfloat16]()
+    amx_pack_vnni_group[DType.bfloat16, DType.bfloat16](
+        b.data.unsafe_ptr().as_imm(), 23, 35, bp, 0, 23, 0, 64, 1056, 2
+    )
+    for k2 in range(32):
+        for col in range(32):
+            var p = col // 16
+            var jloc = col % 16
+            var got_ev = Float32(bp[unsafe_offset = p * 1056 + k2 * 32 + 2 * jloc])
+            var got_od = Float32(bp[unsafe_offset = p * 1056 + k2 * 32 + 2 * jloc + 1])
+            var exp_ev = Float32(b[2 * k2, col]) if (2 * k2 < 35 and col < 23) else Float32(0)
+            var exp_od = Float32(b[2 * k2 + 1, col]) if (2 * k2 + 1 < 35 and col < 23) else Float32(0)
+            if got_ev != exp_ev or got_od != exp_od:
+                raise Error("vnni mismatch at k2=" + String(k2) + " col=" + String(col))
+
+
+def test_c_stores() raises:
+    var c = Matrix[DType.bfloat16](20, 40)
+    for i in range(20):
+        for j in range(40):
+            c[i, j] = Float32(-9.0).cast[DType.bfloat16]()
+    var pair_buf = stack_allocation[512, Float32, alignment=64]()
+    for r in range(16):
+        for j in range(16):
+            pair_buf[unsafe_offset = r * 16 + j] = Float32(r * 10 + j) * Float32(0.125)
+            pair_buf[unsafe_offset = 256 + r * 16 + j] = Float32(r * 10 + 16 + j) * Float32(0.125)
+    amx_store_c_pair[DType.bfloat16](c.data.unsafe_ptr(), pair_buf, 1, 2, 40, 10)
+    for r in range(10):
+        for j in range(32):
+            var exp = (Float32(r * 10 + j) * Float32(0.125)).cast[DType.bfloat16]()
+            if c[1 + r, 2 + j] != exp:
+                raise Error("store pair mismatch")
+    if Float32(c[1, 34]) != Float32(-9.0):
+        raise Error("store pair overwrote neighbor")
+
+    var tile_buf = stack_allocation[256, Float32, alignment=64]()
+    for r in range(16):
+        for j in range(16):
+            tile_buf[unsafe_offset = r * 16 + j] = Float32(r * 20 + j + 1)
+    for cols in [16, 11, 6, 3]:
+        var cf = Matrix[DType.float32](6, 20)
+        for i in range(6):
+            for j in range(20):
+                cf[i, j] = Float32(-77.0)
+        amx_store_c_tile[DType.float32](cf.data.unsafe_ptr(), tile_buf, 1, 1, 20, 4, cols)
+        for r in range(4):
+            for j in range(cols):
+                if cf[1 + r, 1 + j] != Float32(r * 20 + j + 1):
+                    raise Error("tile store mismatch cols=" + String(cols))
+            if cf[1 + r, 1 + cols] != Float32(-77.0):
+                raise Error("tile store clobbered cols=" + String(cols))
+
+
+def test_a_pack_and_pad() raises:
+    var a = Matrix[DType.bfloat16](19, 40)
+    for i in range(19):
+        for p in range(40):
+            a[i, p] = Float32((i * 11 + p) % 19 - 9).cast[DType.bfloat16]()
+    var apad = stack_allocation[32 * 32, BFloat16, alignment=64]()
+    amx_pad_a_kstep[DType.bfloat16, DType.bfloat16](a.data.unsafe_ptr().as_imm(), 40, 2, 19, 7, 21, 32, apad)
+    for r in range(32):
+        for p in range(32):
+            var exp = a[2 + r, 19 + p] if (r < 7 and p < 21) else BFloat16(0)
+            if apad[unsafe_offset = r * 32 + p] != exp:
+                raise Error("pad_a mismatch")
+
+    var a_buf = stack_allocation[2 * 2 * 512, BFloat16, alignment=64]()
+    amx_pack_a_block[DType.bfloat16, DType.bfloat16, TM=2](
+        a.data.unsafe_ptr().as_imm(), 40, 0, 0, 19, 40, 2, a_buf
+    )
+    for s in range(2):
+        for tm_i in range(2):
+            for r in range(16):
+                for p in range(32):
+                    var ar = tm_i * 16 + r
+                    var ap = s * 32 + p
+                    var exp = a[ar, ap] if (ar < 19 and ap < 40) else BFloat16(0)
+                    var got = a_buf[unsafe_offset = (s * 2 + tm_i) * 512 + r * 32 + p]
+                    if got != exp:
+                        raise Error("pack_a_block mismatch")
+
+
+def main() raises:
+    test_vnni_group()
+    test_c_stores()
+    test_a_pack_and_pad()
+    print("AMX_RT_OK")
+"""
+    src_path = tmp_path / "amx_rt_test.mojo"
+    bin_path = tmp_path / "amx_rt_test"
+    src_path.write_text(mojo_src, encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
+    assert "AMX_RT_OK" in proc.stdout
+
+
+def test_amx_codegen_and_cost_model_improvements() -> None:
+    """Verify AMX allcore clock scaling, sub-page L1 conflicts, sub-tile pruning, and vectorized codegen."""
+    from dataclasses import replace
+
+    from solver.codegen import emit_kernel_fn
+    from solver.cost_model import evaluate
+    from solver.lower_bound import compute_achievable_sol, compute_lower_bound
+    from solver.optimize import _amx_kc_candidates, _gen_amx_candidates
+
+    gnr = granite_rapids_4c()
+    assert gnr.amx is not None
+    gnr_throttled = replace(gnr, amx=replace(gnr.amx, allcore_ghz=1.65))
+    prob_amx = Problem(1024, 1024, 1024, DType.BF16)
+    s_amx = Schedule(
+        engine="amx",
+        compute_dtype=DType.BF16,
+        mr=32,
+        nr_full_vecs=2,
+        ku=1,
+        kc=1024,
+        mc=32,
+        nc=256,
+        loop_order="grid2d_rowblock",
+        pn=4,
+        grid_2d=True,
+        pack_a="none",
+        pack_b="per_worker_group",
+        sw_prefetch_a=False,
+    )
+    c_base = evaluate(gnr, prob_amx, s_amx)
+    c_throt = evaluate(gnr_throttled, prob_amx, s_amx)
+    assert c_throt.total_ns > c_base.total_ns
+    lb = compute_lower_bound(gnr_throttled, prob_amx, engine="amx", compute_dtype=DType.BF16)
+    ach = compute_achievable_sol(gnr_throttled, prob_amx, engine="amx", compute_dtype=DType.BF16)
+    assert ach.achievable_gflops <= lb.sol_gflops
+
+    c_pfa = evaluate(gnr, prob_amx, replace(s_amx, sw_prefetch_a=True))
+    assert c_pfa.total_ns > c_base.total_ns
+
+    c_pow2 = evaluate(gnr, Problem(1024, 1024, 1024, DType.BF16), replace(s_amx, kc=1024))
+    c_nonpow2 = evaluate(gnr, Problem(1024, 1024, 1056, DType.BF16), replace(s_amx, kc=1056))
+    assert c_pow2.gflops < c_nonpow2.gflops
+
+    assert 256 in _amx_kc_candidates(gnr, 2048, 64)
+
+    lb_512 = compute_lower_bound(gnr, Problem(512, 512, 512, DType.BF16), engine="amx")
+    cands_512 = [s for _, s in _gen_amx_candidates(gnr, Problem(512, 512, 512, DType.BF16), DType.BF16, lb_512, [(1, 4, 1, False)], set())]
+    assert all((s.mr, s.nr_full_vecs) == (32, 2) for s in cands_512)
+    assert all(not s.sw_prefetch_a for s in cands_512)
+
+    lb_edge = compute_lower_bound(gnr, Problem(490, 490, 512, DType.BF16), engine="amx")
+    cands_edge = [s for _, s in _gen_amx_candidates(gnr, Problem(490, 490, 512, DType.BF16), DType.BF16, lb_edge, [(1, 4, 1, False)], set())]
+    assert any((s.mr, s.nr_full_vecs) == (32, 1) for s in cands_edge)
+    assert any((s.mr, s.nr_full_vecs) == (16, 2) for s in cands_edge)
+
+    amx_src = emit_kernel_fn(
+        gnr,
+        Problem(1024, 1024, 4096, DType.BF16),
+        replace(s_amx, kc=1024, nc=64),
+        "k_amx_opt",
+    )
+    for token in ("amx_pack_vnni_group", "amx_store_c_pair", "amx_pf_c", "panel_elems", "s + 1", "stage_w"):
+        assert token in amx_src
+    assert "to_data_cache()](arow" not in amx_src
+    assert "dst_c[unsafe_offset = r * n + j]" not in amx_src
+
+
+def test_batch_autotune_and_skip_sol_probe(tmp_path: Path) -> None:
+    """Verify calibrated SOL bypasses runtime probe and select_kernels_batch tunes multiple shapes."""
+    from solver.autotune import WisdomCache, select_kernels_batch
+    from solver.codegen import BenchSpec, calibrated_sol_tuple, emit_tournament_file
+    from solver.optimize import select_diverse_shortlist
+
+    hsw = haswell_2c()
+    p0 = Problem(32, 32, 32, DType.F64)
+    p1 = Problem(48, 48, 48, DType.F64)
+    sl0 = select_diverse_shortlist(hsw, p0, k=2)
+    tour_src = emit_tournament_file(
+        hsw,
+        p0,
+        [BenchSpec(name=f"s{i}", hw=hsw, prob=p0, sched=c.schedule) for i, c in enumerate(sl0)],
+        epochs=1,
+        runs=1,
+        calibrated_sol=calibrated_sol_tuple(hsw),
+    )
+    assert "fma_peak_gflops[" not in tour_src
+    assert "l3_read_bw_gbs()" not in tour_src
+
+    cache_path = tmp_path / "batch_wisdom.json"
+    cache = WisdomCache(cache_path)
+    mojo_bin = _resolve_mojo_bin()
+    res1 = select_kernels_batch(
+        hsw,
+        [p0, p1],
+        k=2,
+        epochs=1,
+        runs=1,
+        cache=cache,
+        mojo_bin=mojo_bin,
+        skip_sol_probe=True,
+    )
+    assert len(res1) == 2
+    assert len(res1[0].measured) >= 1 and len(res1[1].measured) >= 1
+    assert cache_path.exists()
+
+    res2 = select_kernels_batch(
+        hsw,
+        [p0, p1],
+        k=2,
+        epochs=1,
+        runs=1,
+        cache=WisdomCache(cache_path),
+        mojo_bin=mojo_bin,
+        skip_sol_probe=True,
+    )
+    assert len(res2) == 2
+    assert res2[0].picked.schedule == res1[0].picked.schedule
+    assert res2[1].picked.schedule == res1[1].picked.schedule
+    assert res2[0].measured == () and res2[1].measured == ()
+
+
+
 
 

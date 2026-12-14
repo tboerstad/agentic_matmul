@@ -1,5 +1,14 @@
 """Runtime primitives for schedule-generated Mojo GEMM kernels."""
 
+from solver.mojo_rt.amx_rt import (
+    amx_pack_a_block,
+    amx_pack_vnni_group,
+    amx_pack_vnni_pair,
+    amx_pad_a_kstep,
+    amx_pf_c,
+    amx_store_c_pair,
+    amx_store_c_tile,
+)
 from solver.mojo_rt.tile import (
     pack_a_panel,
     pack_b_slab,

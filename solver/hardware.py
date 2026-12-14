@@ -111,6 +111,8 @@ class AmxSpec:
     # Measured cycles per 32x32 tile store+narrow and per 64B line VNNI B-pack (0 = derive from core widths).
     store_narrow_cy: float = 0.0
     pack_b_cy_per_line: float = 0.0
+    # Sustained all-core AMX clock in GHz (0 falls back to hw.ghz).
+    allcore_ghz: float = 0.0
 
     @property
     def k_elems(self) -> int:

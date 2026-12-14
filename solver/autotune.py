@@ -9,9 +9,16 @@ import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from solver.codegen import BenchSpec, can_emit, emit_bench_file, emit_tournament_file
+from solver.codegen import (
+    BenchSpec,
+    calibrated_sol_tuple,
+    can_emit,
+    emit_batch_tournament_file,
+    emit_bench_file,
+    emit_tournament_file,
+)
 from solver.cost_model import CostBreakdown, evaluate
 from solver.hardware import DType, HardwareSpec
 from solver.optimize import CandidateResult, resolve_policy, select_diverse_shortlist, solve
@@ -160,6 +167,39 @@ def _format_surprise(
     return max_s, detail
 
 
+def _parse_measured_rows(
+    stdout: str,
+    cand_map: dict[str, CandidateResult],
+) -> dict[str, MeasuredCandidate]:
+    by_name: dict[str, MeasuredCandidate] = {}
+    for line in stdout.splitlines():
+        m = _BENCH_RE.match(line.strip())
+        if not m:
+            continue
+        nm = m.group("name")
+        if nm not in cand_map:
+            continue
+        cand = cand_map[nm]
+        rel_str = m.group("rel")
+        rel_sd_str = m.group("rel_sd")
+        by_name[nm] = MeasuredCandidate(
+            name=nm,
+            candidate=cand,
+            gen_gflops=float(m.group("gen")),
+            disp_gflops=float(m.group("disp")),
+            ratio=float(m.group("ratio")),
+            ratio_sd=float(m.group("sd")),
+            verdict=m.group("verdict"),
+            pct_roofline_sol=float(m.group("rsol")),
+            pct_achievable_sol=float(m.group("achsol")),
+            pred_gflops=float(m.group("pred")),
+            model_err_pct=float(m.group("err")),
+            rel_score=float(rel_str) if rel_str is not None else 0.0,
+            rel_sd=float(rel_sd_str) if rel_sd_str is not None else 0.0,
+        )
+    return by_name
+
+
 def measure_candidates(
     hw: HardwareSpec,
     prob: Problem,
@@ -168,18 +208,24 @@ def measure_candidates(
     runs: int = 8,
     mojo_bin: str | Path | None = None,
     tournament: bool = True,
+    skip_sol_probe: bool = False,
 ) -> list[MeasuredCandidate]:
     """Compile and run an interleaved round-robin tournament or sequential benchmark."""
     repo_root = Path(__file__).resolve().parent.parent
     mojo = str(mojo_bin) if mojo_bin is not None else _default_mojo_bin()
+    cal_sol = calibrated_sol_tuple(hw) if skip_sol_probe else None
     specs = [
         BenchSpec(name=f"s{i}", hw=hw, prob=prob, sched=cand.schedule)
         for i, cand in enumerate(candidates)
     ]
     if tournament:
-        src = emit_tournament_file(hw, prob, specs, epochs=epochs, runs=runs)
+        src = emit_tournament_file(
+            hw, prob, specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
+        )
     else:
-        src = emit_bench_file(specs, epochs=epochs, runs=runs)
+        src = emit_bench_file(
+            specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
+        )
 
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "autotune_bench.mojo"
@@ -200,31 +246,8 @@ def measure_candidates(
             text=True,
         )
 
-    by_name: dict[str, MeasuredCandidate] = {}
     cand_map = {f"s{i}": cand for i, cand in enumerate(candidates)}
-    for line in run_proc.stdout.splitlines():
-        m = _BENCH_RE.match(line.strip())
-        if not m:
-            continue
-        nm = m.group("name")
-        cand = cand_map[nm]
-        rel_str = m.group("rel")
-        rel_sd_str = m.group("rel_sd")
-        by_name[nm] = MeasuredCandidate(
-            name=nm,
-            candidate=cand,
-            gen_gflops=float(m.group("gen")),
-            disp_gflops=float(m.group("disp")),
-            ratio=float(m.group("ratio")),
-            ratio_sd=float(m.group("sd")),
-            verdict=m.group("verdict"),
-            pct_roofline_sol=float(m.group("rsol")),
-            pct_achievable_sol=float(m.group("achsol")),
-            pred_gflops=float(m.group("pred")),
-            model_err_pct=float(m.group("err")),
-            rel_score=float(rel_str) if rel_str is not None else 0.0,
-            rel_sd=float(rel_sd_str) if rel_sd_str is not None else 0.0,
-        )
+    by_name = _parse_measured_rows(run_proc.stdout, cand_map)
 
     missing = [f"s{i}" for i in range(len(candidates)) if f"s{i}" not in by_name]
     if missing:
@@ -263,84 +286,17 @@ def _pick_tournament_winner(
     return winner_m, confident
 
 
-def select_kernel(
+def _finalize_autotune_result(
     hw: HardwareSpec,
     prob: Problem,
-    mode: str = "zero-shot",
-    k: int = 8,
-    slack: float = 0.15,
-    cache: WisdomCache | None = None,
-    epochs: int = 5,
-    runs: int = 8,
-    allow_amx: bool = True,
-    mojo_bin: str | Path | None = None,
-    policy: str = "auto",
-    tournament: bool = True,
-    max_noise_sd: float = 0.08,
+    shortlist: list[CandidateResult],
+    measured: list[MeasuredCandidate],
+    eff_policy: str,
+    epochs: int,
+    runs: int,
+    max_noise_sd: float,
+    cache: WisdomCache | None,
 ) -> AutotuneResult:
-    """Choose the best schedule zero-shot or by variance-gated shortlist autotuning."""
-    if mode not in ("zero-shot", "autotune"):
-        raise ValueError(f"unsupported mode: {mode!r}")
-    eff_policy = resolve_policy(hw, policy)
-
-    if mode == "zero-shot":
-        res = solve(
-            hw,
-            prob,
-            allow_amx=allow_amx,
-            verify_with_z3=True,
-            filter_fn=can_emit,
-            policy=eff_policy,
-        )
-        return AutotuneResult(
-            problem=prob,
-            hardware=hw,
-            mode="zero-shot",
-            picked=res.best,
-            rank1=res.best,
-            shortlist=(res.best,),
-            policy_used=eff_policy,
-            worst_case_regret_pct=res.worst_case_regret_pct,
-        )
-
-    if cache is not None:
-        cached_sched = cache.get(hw, prob, policy=eff_policy)
-        if cached_sched is not None and can_emit(hw, prob, cached_sched):
-            c_cost = evaluate(hw, prob, cached_sched)
-            if c_cost.feasible:
-                c_cand = CandidateResult(
-                    schedule=cached_sched,
-                    cost=c_cost,
-                    kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
-                )
-                return AutotuneResult(
-                    problem=prob,
-                    hardware=hw,
-                    mode="autotune",
-                    picked=c_cand,
-                    rank1=c_cand,
-                    shortlist=(c_cand,),
-                    policy_used=eff_policy,
-                )
-
-    shortlist = select_diverse_shortlist(
-        hw,
-        prob,
-        k=k,
-        slack=slack,
-        allow_amx=allow_amx,
-        filter_fn=can_emit,
-        policy=eff_policy,
-    )
-    measured = measure_candidates(
-        hw,
-        prob,
-        shortlist,
-        epochs=epochs,
-        runs=runs,
-        mojo_bin=mojo_bin,
-        tournament=tournament,
-    )
     if not measured:
         return AutotuneResult(
             problem=prob,
@@ -406,3 +362,201 @@ def select_kernel(
         confident=confident,
         cached_written=cached_written,
     )
+
+
+def select_kernel(
+    hw: HardwareSpec,
+    prob: Problem,
+    mode: str = "zero-shot",
+    k: int = 8,
+    slack: float = 0.15,
+    cache: WisdomCache | None = None,
+    epochs: int = 5,
+    runs: int = 8,
+    allow_amx: bool = True,
+    mojo_bin: str | Path | None = None,
+    policy: str = "auto",
+    tournament: bool = True,
+    max_noise_sd: float = 0.08,
+    skip_sol_probe: bool = False,
+) -> AutotuneResult:
+    """Choose the best schedule zero-shot or by variance-gated shortlist autotuning."""
+    if mode not in ("zero-shot", "autotune"):
+        raise ValueError(f"unsupported mode: {mode!r}")
+    eff_policy = resolve_policy(hw, policy)
+
+    if mode == "zero-shot":
+        res = solve(
+            hw,
+            prob,
+            allow_amx=allow_amx,
+            verify_with_z3=True,
+            filter_fn=can_emit,
+            policy=eff_policy,
+        )
+        return AutotuneResult(
+            problem=prob,
+            hardware=hw,
+            mode="zero-shot",
+            picked=res.best,
+            rank1=res.best,
+            shortlist=(res.best,),
+            policy_used=eff_policy,
+            worst_case_regret_pct=res.worst_case_regret_pct,
+        )
+
+    if cache is not None:
+        cached_sched = cache.get(hw, prob, policy=eff_policy)
+        if cached_sched is not None and can_emit(hw, prob, cached_sched):
+            c_cost = evaluate(hw, prob, cached_sched)
+            if c_cost.feasible:
+                c_cand = CandidateResult(
+                    schedule=cached_sched,
+                    cost=c_cost,
+                    kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
+                )
+                return AutotuneResult(
+                    problem=prob,
+                    hardware=hw,
+                    mode="autotune",
+                    picked=c_cand,
+                    rank1=c_cand,
+                    shortlist=(c_cand,),
+                    policy_used=eff_policy,
+                )
+
+    shortlist = select_diverse_shortlist(
+        hw,
+        prob,
+        k=k,
+        slack=slack,
+        allow_amx=allow_amx,
+        filter_fn=can_emit,
+        policy=eff_policy,
+    )
+    measured = measure_candidates(
+        hw,
+        prob,
+        shortlist,
+        epochs=epochs,
+        runs=runs,
+        mojo_bin=mojo_bin,
+        tournament=tournament,
+        skip_sol_probe=skip_sol_probe,
+    )
+    return _finalize_autotune_result(
+        hw, prob, shortlist, measured, eff_policy, epochs, runs, max_noise_sd, cache
+    )
+
+
+def select_kernels_batch(
+    hw: HardwareSpec,
+    probs: Sequence[Problem],
+    mode: str = "autotune",
+    k: int = 8,
+    slack: float = 0.15,
+    cache: WisdomCache | None = None,
+    epochs: int = 5,
+    runs: int = 8,
+    allow_amx: bool = True,
+    mojo_bin: str | Path | None = None,
+    policy: str = "auto",
+    max_noise_sd: float = 0.08,
+    skip_sol_probe: bool = False,
+) -> list[AutotuneResult]:
+    """Autotune a batch of problems in one compiled Mojo tournament binary."""
+    if mode not in ("zero-shot", "autotune"):
+        raise ValueError(f"unsupported mode: {mode!r}")
+    if not probs:
+        return []
+    eff_policy = resolve_policy(hw, policy)
+
+    results: list[AutotuneResult | None] = [None] * len(probs)
+    pending: list[tuple[int, Problem, list[CandidateResult]]] = []
+
+    for idx, prob in enumerate(probs):
+        if mode == "zero-shot":
+            results[idx] = select_kernel(
+                hw, prob, mode="zero-shot", allow_amx=allow_amx, policy=eff_policy
+            )
+            continue
+        if cache is not None:
+            cached_sched = cache.get(hw, prob, policy=eff_policy)
+            if cached_sched is not None and can_emit(hw, prob, cached_sched):
+                c_cost = evaluate(hw, prob, cached_sched)
+                if c_cost.feasible:
+                    c_cand = CandidateResult(
+                        schedule=cached_sched,
+                        cost=c_cost,
+                        kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
+                    )
+                    results[idx] = AutotuneResult(
+                        problem=prob,
+                        hardware=hw,
+                        mode="autotune",
+                        picked=c_cand,
+                        rank1=c_cand,
+                        shortlist=(c_cand,),
+                        policy_used=eff_policy,
+                    )
+                    continue
+        sl = select_diverse_shortlist(
+            hw,
+            prob,
+            k=k,
+            slack=slack,
+            allow_amx=allow_amx,
+            filter_fn=can_emit,
+            policy=eff_policy,
+        )
+        pending.append((idx, prob, sl))
+
+    if pending:
+        repo_root = Path(__file__).resolve().parent.parent
+        mojo = str(mojo_bin) if mojo_bin is not None else _default_mojo_bin()
+        cal_sol = calibrated_sol_tuple(hw) if skip_sol_probe else None
+        cand_map: dict[str, CandidateResult] = {}
+        shape_groups: list[tuple[str, Problem, list[BenchSpec]]] = []
+        for g_pos, (_p_idx, prob, sl) in enumerate(pending):
+            specs: list[BenchSpec] = []
+            for s_i, cand in enumerate(sl):
+                nm = f"g{g_pos}_s{s_i}"
+                cand_map[nm] = cand
+                specs.append(BenchSpec(name=nm, hw=hw, prob=prob, sched=cand.schedule))
+            shape_groups.append((f"g{g_pos}", prob, specs))
+
+        src = emit_batch_tournament_file(
+            hw, shape_groups, epochs=epochs, runs=runs, calibrated_sol=cal_sol
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "batch_autotune.mojo"
+            bin_path = Path(tmp) / "batch_autotune"
+            src_path.write_text(src, encoding="utf-8")
+            subprocess.run(
+                [mojo, "build", "-I", str(repo_root), str(src_path), "-o", str(bin_path)],
+                cwd=repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            run_proc = subprocess.run(
+                [str(bin_path)],
+                cwd=repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        by_name = _parse_measured_rows(run_proc.stdout, cand_map)
+        for g_pos, (p_idx, prob, sl) in enumerate(pending):
+            missing = [f"g{g_pos}_s{s_i}" for s_i in range(len(sl)) if f"g{g_pos}_s{s_i}" not in by_name]
+            if missing:
+                raise RuntimeError(
+                    f"missing benchmark rows for batch candidates {missing}; stdout={run_proc.stdout!r}"
+                )
+            measured = [by_name[f"g{g_pos}_s{s_i}"] for s_i in range(len(sl))]
+            results[p_idx] = _finalize_autotune_result(
+                hw, prob, sl, measured, eff_policy, epochs, runs, max_noise_sd, cache
+            )
+
+    return [r for r in results if r is not None]

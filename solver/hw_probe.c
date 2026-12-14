@@ -1007,7 +1007,7 @@ static double amx_step_cycles(const uint8_t *a, const uint8_t *b, long steps, in
 typedef struct {
     int ok;
     double tdp_cy, load_l1_bpc, load_l2_bpc, load_l2_strided_bpc;
-    double store_narrow_cy, pack_b_cy_per_line;
+    double store_narrow_cy, pack_b_cy_per_line, allcore_ghz;
 } amx_probe_t;
 
 __attribute__((noinline))
@@ -1063,8 +1063,111 @@ static double amx_pack_b_ns(const uint16_t *src, uint16_t *dst, long k_pairs, lo
     return (t1 - t0) / ((double)passes * (double)k_pairs * 2.0);
 }
 
-static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes) {
-    amx_probe_t r = {0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+#define AMX_MAX_THREADS 64
+
+typedef struct {
+    pthread_barrier_t *bar;
+    long iters;
+    int tid;
+    int nthreads;
+    atomic_int *failed;
+    double dt_trials[5];
+    uint8_t buf[2048] __attribute__((aligned(64)));
+} amx_clk_worker_t;
+
+static void *amx_clock_worker(void *arg) {
+    amx_clk_worker_t *w = (amx_clk_worker_t *)arg;
+    if (!amx_enable()) {
+        atomic_store_explicit(w->failed, 1, memory_order_release);
+        for (int tr = 0; tr < 5; tr++) {
+            pthread_barrier_wait(w->bar);
+            pthread_barrier_wait(w->bar);
+        }
+        return NULL;
+    }
+    tilecfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.palette_id = 1;
+    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
+    _tile_loadconfig(&cfg);
+    _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
+    _tile_loadd(4, w->buf, 64); _tile_loadd(5, w->buf + 1024, 64);
+    _tile_loadd(6, w->buf, 64); _tile_loadd(7, w->buf + 1024, 64);
+    for (long i = 0; i < 1000L; i++) {
+        _tile_dpbf16ps(0, 4, 6);
+        _tile_dpbf16ps(1, 4, 7);
+        _tile_dpbf16ps(2, 5, 6);
+        _tile_dpbf16ps(3, 5, 7);
+    }
+    for (int tr = 0; tr < 5; tr++) {
+        pthread_barrier_wait(w->bar);
+        double t0 = now_ns();
+        for (long i = 0; i < w->iters; i++) {
+            _tile_dpbf16ps(0, 4, 6);
+            _tile_dpbf16ps(1, 4, 7);
+            _tile_dpbf16ps(2, 5, 6);
+            _tile_dpbf16ps(3, 5, 7);
+        }
+        double t1 = now_ns();
+        w->dt_trials[tr] = t1 - t0;
+        pthread_barrier_wait(w->bar);
+    }
+    float out[256];
+    _tile_stored(0, out, 64);
+    g_sink += (double)out[0];
+    _tile_release();
+    return NULL;
+}
+
+static double measure_amx_allcore_ghz(int nthreads, double tdp_cy) {
+    if (nthreads <= 1 || tdp_cy <= 0.0) return 0.0;
+    int nt = nthreads > AMX_MAX_THREADS ? AMX_MAX_THREADS : nthreads;
+    pthread_barrier_t bar;
+    pthread_barrier_init(&bar, NULL, (unsigned)nt);
+    atomic_int failed;
+    atomic_init(&failed, 0);
+    amx_clk_worker_t *ws = (amx_clk_worker_t *)aligned_alloc(64, (size_t)nt * sizeof(amx_clk_worker_t));
+    if (!ws) {
+        pthread_barrier_destroy(&bar);
+        return 0.0;
+    }
+    memset(ws, 0, (size_t)nt * sizeof(amx_clk_worker_t));
+    long iters = 250000L;
+    for (int i = 0; i < nt; i++) {
+        ws[i].bar = &bar;
+        ws[i].iters = iters;
+        ws[i].tid = i;
+        ws[i].nthreads = nt;
+        ws[i].failed = &failed;
+        for (size_t b = 0; b < sizeof(ws[i].buf); b += 2) {
+            ws[i].buf[b] = 0x00;
+            ws[i].buf[b + 1] = 0x3F;
+        }
+    }
+    pthread_t th[AMX_MAX_THREADS];
+    for (int i = 1; i < nt; i++) pthread_create(&th[i], NULL, amx_clock_worker, &ws[i]);
+    amx_clock_worker(&ws[0]);
+    for (int i = 1; i < nt; i++) pthread_join(th[i], NULL);
+    pthread_barrier_destroy(&bar);
+
+    double res = 0.0;
+    if (!atomic_load_explicit(&failed, memory_order_acquire)) {
+        double ghz_vals[5];
+        for (int tr = 0; tr < 5; tr++) {
+            double max_dt = 0.0;
+            for (int i = 0; i < nt; i++) {
+                if (ws[i].dt_trials[tr] > max_dt) max_dt = ws[i].dt_trials[tr];
+            }
+            ghz_vals[tr] = (max_dt > 0.0) ? ((4.0 * (double)iters * tdp_cy) / max_dt) : 0.0;
+        }
+        res = median_of(ghz_vals, 5);
+    }
+    free(ws);
+    return res;
+}
+
+static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes, int nthreads) {
+    amx_probe_t r = {0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     if (!amx_enable()) return r;
     size_t region = l2_bytes / 4;                 // per operand, L2 resident
     size_t bytes = 2 * region + (4UL << 20);
@@ -1115,6 +1218,7 @@ static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes) {
     r.load_l2_strided_bpc = 2048.0 / ds;
     r.store_narrow_cy = median_of(sn_vals, 7);
     r.pack_b_cy_per_line = median_of(pb_vals, 7);
+    r.allcore_ghz = measure_amx_allcore_ghz(nthreads, r.tdp_cy);
     return r;
 }
 #else
@@ -1260,8 +1364,8 @@ int main(void) {
     double l3_retention = (l3.size_bytes > 0) ? (l3_usable / (double)l3.size_bytes) : 1.0;
 
 #if HAVE_AMX_PROBE
-    amx_probe_t amx = {0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    if (has_amx_tile && has_amx_bf16) amx = measure_amx((size_t)l1.size_bytes, (size_t)l2.size_bytes);
+    amx_probe_t amx = {0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (has_amx_tile && has_amx_bf16) amx = measure_amx((size_t)l1.size_bytes, (size_t)l2.size_bytes, nthreads);
 #endif
 
     printf("{\n");
@@ -1295,8 +1399,8 @@ int main(void) {
     printf("],\n");
 #if HAVE_AMX_PROBE
     if (amx.ok)
-        printf("  \"amx\": {\"tdp_cy\": %.2f, \"load_l1_bpc\": %.1f, \"load_l2_bpc\": %.1f, \"load_l2_strided_bpc\": %.1f, \"store_narrow_cy\": %.1f, \"pack_b_cy_per_line\": %.2f},\n",
-               amx.tdp_cy, amx.load_l1_bpc, amx.load_l2_bpc, amx.load_l2_strided_bpc, amx.store_narrow_cy, amx.pack_b_cy_per_line);
+        printf("  \"amx\": {\"tdp_cy\": %.2f, \"load_l1_bpc\": %.1f, \"load_l2_bpc\": %.1f, \"load_l2_strided_bpc\": %.1f, \"store_narrow_cy\": %.1f, \"pack_b_cy_per_line\": %.2f, \"allcore_ghz\": %.3f},\n",
+               amx.tdp_cy, amx.load_l1_bpc, amx.load_l2_bpc, amx.load_l2_strided_bpc, amx.store_narrow_cy, amx.pack_b_cy_per_line, amx.allcore_ghz);
 #endif
     printf("  \"dram\": {\"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
            dram_1t_bpc, dram_all_bpc, dram_all_gbs);

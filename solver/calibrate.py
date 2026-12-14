@@ -64,6 +64,7 @@ def calibrate_machine(
                 supports_fp16=bool(raw["has_amx_fp16"]),
                 store_narrow_cy=_med([float(a.get("store_narrow_cy", 0.0)) for a in amx_raws]),
                 pack_b_cy_per_line=_med([float(a.get("pack_b_cy_per_line", 0.0)) for a in amx_raws]),
+                allcore_ghz=_med([float(a.get("allcore_ghz", 0.0)) for a in amx_raws]),
             )
         else:
             amx_spec = AmxSpec(

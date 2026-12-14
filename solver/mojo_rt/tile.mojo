@@ -684,23 +684,32 @@ def pack_b_slab[
     kc: Int,
     tile_n: Int,
     slab_kc_stride: Int,
+    panel_pad: Int = 0,
 ):
     """Pack `kc` x `tile_n` of B into [panel][k][NR] panels, padding short trailing panels."""
     comptime W = simd_width_of[pdtype]()
     comptime HW = W // 2 if W >= 2 else 1
     comptime NR = NV * W + NH * (W // 2)
+    comptime LINE = 64 // size_of[Scalar[sdtype]]()
     var full_panels = tile_n // NR
     var rem = tile_n % NR
+    var panel_stride = slab_kc_stride * NR + panel_pad
 
     for p in range(kc):
         var src_row = b_top.unsafe_offset(p * b_rs)
         comptime if PREFETCH:
-            prefetch[
-                PrefetchOptions().for_read().high_locality().to_data_cache()
-            ](b_top.unsafe_offset((p + 8) * b_rs))
+            if p + 8 < kc:
+                var pf_row = b_top.unsafe_offset((p + 8) * b_rs)
+                for o in range(0, tile_n, LINE):
+                    prefetch[
+                        PrefetchOptions()
+                        .for_read()
+                        .high_locality()
+                        .to_data_cache()
+                    ](pf_row.unsafe_offset(o))
         for jp in range(full_panels):
             var src = src_row.unsafe_offset(jp * NR)
-            var dst = bp.unsafe_offset(jp * slab_kc_stride * NR + p * NR)
+            var dst = bp.unsafe_offset(jp * panel_stride + p * NR)
             comptime if NV > 0:
                 comptime for v in range(NV):
                     dst.unsafe_store[width=W](
@@ -718,9 +727,7 @@ def pack_b_slab[
                 )
         if rem > 0:
             var src = src_row.unsafe_offset(full_panels * NR)
-            var dst = bp.unsafe_offset(
-                full_panels * slab_kc_stride * NR + p * NR
-            )
+            var dst = bp.unsafe_offset(full_panels * panel_stride + p * NR)
             for j in range(NR):
                 if j < rem:
                     dst[unsafe_offset=j] = src[unsafe_offset=j].cast[pdtype]()

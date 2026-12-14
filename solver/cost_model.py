@@ -284,18 +284,24 @@ def _simd_step_cycles(
         t_ports = (u_fma + widen_ops * hw.fma_units) / hw.fma_units
         return (max(t_fma, t_lat, t_loads, t_ports) + 0.2) / float(ku * lanes)
 
+    nv_total = nv_full + nv_half
     nv_eff = float(nv_full) + hw.half_vec_fma_cost * float(nv_half)
     u_fma = float(rows) * nv_eff
     t_fma = u_fma / hw.fma_units
     t_lat = hw.fma_latency / float(max(1, sched.ku)) if rows == 1 else hw.fma_latency
     widen_cycles = (
         (float(rows) * hw.widen_scalar_alu_cost if a_widens else 0.0)
-        + (float(nv_full + nv_half) * hw.widen_vec_alu_cost if b_widens else 0.0)
+        + (float(nv_total) * hw.widen_vec_alu_cost if b_widens else 0.0)
     )
     t_ports = (u_fma + widen_cycles * hw.fma_units) / hw.fma_units
-    pf_ops = 0.5 * float(nv_full + nv_half) if sched.sw_prefetch_b else 0.0
-    t_loads = (float(nv_full + nv_half) + float(rows) + pf_ops) / hw.load_ports
-    return max(t_fma, t_lat, t_ports, t_loads) + 0.15 / float(min(4, max(1, sched.ku)))
+    pf_ops = 0.5 * float(nv_total) if sched.sw_prefetch_b else 0.0
+    t_loads = (float(nv_total) + float(rows) + pf_ops) / hw.load_ports
+    step = max(t_fma, t_lat, t_ports, t_loads) + 0.15 / float(min(4, max(1, sched.ku)))
+    if hw.vec_regs >= 32 and sched.ku >= 4 and rows > 1:
+        live_regs = rows * nv_total + 3 * nv_total
+        if live_regs > hw.vec_regs:
+            step += float(live_regs - hw.vec_regs) * (1.2 / hw.load_ports)
+    return step
 
 
 def _eval_core_cycles(
@@ -440,10 +446,11 @@ def _eval_loop_working_sets(
             else b_panel_bytes
         )
         b_src_stream = eff_kc * min(eff_nc, n_w) * float(se) if b_is_packed else 0.0
+        a_mc_bytes = min(m_w, eff_mc) * eff_kc * float(a_elem)
         if sched.sweep_order == "b_panel_major":
             ws_b_l1 = b_panel_bytes + a_panel_bytes
             ws_b_l2 = b_panel_bytes + a_panel_bytes + c_panel_bytes
-            ws_a_l1 = m_w * eff_kc * float(a_elem) + b_panel_bytes
+            ws_a_l1 = a_mc_bytes + b_panel_bytes
             ws_a_l2 = ws_a_l1
         else:
             ws_a_l1 = a_panel_bytes + b_panel_bytes
@@ -546,9 +553,12 @@ def _eval_pack_a(
         return cycles, (0.0 if in_l2_warm else pa_lines * LINE_BYTES * (1.0 + spill_l3))
     if sched.pack_a in ("shared", "widen_shared"):
         pa_lines = (float(prob.m) * float(prob.k) * float(se)) / LINE_BYTES / float(active)
+        pa_worker_bytes = (float(prob.m) * float(prob.k) * float(ce)) / float(active)
+        spill_l3 = _miss_fraction(pa_worker_bytes, float(hw.l2.capacity_bytes), 0.7)
+        dst_bw_a = hw.l2.bw_per_core_bpc * (1.0 - spill_l3) + hw.l3.effective_bw_bpc(active) * spill_l3
         alu_per_line = 2.0 if sched.pack_a == "widen_shared" else 12.0
-        cycles = pa_lines * (LINE_BYTES / src_bw + LINE_BYTES / hw.l2.bw_per_core_bpc + alu_per_line)
-        return cycles, (0.0 if in_l2_warm else pa_lines * LINE_BYTES)
+        cycles = pa_lines * (LINE_BYTES / src_bw + LINE_BYTES / dst_bw_a + alu_per_line)
+        return cycles, (0.0 if in_l2_warm else pa_lines * LINE_BYTES * (1.0 + spill_l3))
     return 0.0, 0.0
 
 
@@ -613,8 +623,15 @@ def _eval_pack_b(
             if src_stride_b >= hw.tlb.page_bytes
             else 0.0
         )
+        slab_bytes_b = eff_kc * min(eff_nc, n_w) * float(se)
+        b_spill = (
+            _miss_fraction(slab_bytes_b, float(hw.l2.capacity_bytes), l2_knee)
+            if sched.pack_b in ("per_worker_panel", "per_worker_group")
+            else 0.0
+        )
+        dst_bw_b = hw.l2.bw_per_core_bpc * (1.0 - b_spill) + hw.l3.effective_bw_bpc(active) * b_spill
         pack_b_cycles = pb_lines * (
-            LINE_BYTES / src_bw + LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b + hop_latency
+            LINE_BYTES / src_bw + LINE_BYTES / dst_bw_b + alu_b + hop_latency
         ) + row_hop_tlb
         if (
             hw.dram.hop_cycles > 0.0
@@ -628,9 +645,9 @@ def _eval_pack_b(
             ) + p_dram_backing * _row_hop_cycles(
                 hw.dram, lines_per_row_hop, hw.dram.effective_bw_bpc(active), active, hw.cores
             )
-            pack_b_cycles = num_row_hops * hop_cost + pb_lines * (LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b)
+            pack_b_cycles = num_row_hops * hop_cost + pb_lines * (LINE_BYTES / dst_bw_b + alu_b)
         if not in_l2_warm:
-            pack_b_l3_bytes = pb_lines * LINE_BYTES
+            pack_b_l3_bytes = pb_lines * LINE_BYTES * (1.0 + b_spill)
 
     pf_b_xfer_bytes = 0.0
     pf_load_cycles = 0.0
@@ -648,14 +665,24 @@ def _eval_pack_b(
                 held = 0.0
             else:
                 slab_bytes = eff_kc * eff_nc * float(b_elem)
-                a_rows = float(min(int(m_w), sched.mr)) if sched.sweep_order == "a_panel_major" else float(m_w)
+                a_rows = (
+                    float(min(int(m_w), max(sched.mr, sched.mc)))
+                    if (sched.mc < prob.m and sched.sweep_order == "b_panel_major")
+                    else float(m_w)
+                )
                 sweep_l2_bytes = slab_bytes + a_rows * eff_kc * float(a_elem) + float(m_w) * min(eff_nc, n_w) * float(c_elem)
                 cap_held = 1.0 - _miss_fraction(sweep_l2_bytes + slab_bytes, float(hw.l2.capacity_bytes), l2_knee)
                 slab_compute_cy = compute_cycles / slabs_per_worker
                 pf_lat_cy = p_l3_backing * hw.l3.latency_cycles + p_dram_backing * hw.dram.latency_cycles
                 lat_cover = min(1.0, slab_compute_cy / max(1.0, 2.0 * pf_lat_cy))
                 held = pf_next_frac * cap_held * lat_cover
-            l2_copy_cycles = pb_lines * (2.0 * LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b) + num_row_hops * hw.l2.latency_cycles
+                if src_stride_b >= hw.tlb.page_bytes:
+                    held = min(held, 0.25)
+            l2_copy_cycles = (
+                pb_lines * (2.0 * LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b)
+                + num_row_hops * hw.l2.latency_cycles
+                + 0.7 * row_hop_tlb
+            )
             pack_b_cycles = (1.0 - held) * pack_b_cycles + held * l2_copy_cycles
             pf_b_xfer_bytes = held * pb_lines * LINE_BYTES
         if pf_next_frac > 0.0:
@@ -744,11 +771,21 @@ def _eval_reduce_narrow(
         c_store_bw = hw.l2.bw_per_core_bpc * (1.0 - c_miss_l2) + far_c_bw * c_miss_l2
         c_rfo_mult = 1.0 + c_miss_l2 * (hw.l3.write_allocate_factor - 1.0)
         if hw.amx is not None and hw.amx.store_narrow_cy > 0.0:
-            amx_c_store_cycles += k_panels * c_miss_l2 * c_worker_bytes * max(
+            amx_c_store_cycles += c_miss_l2 * c_worker_bytes * max(
                 0.0, c_rfo_mult / far_c_bw - 1.0 / hw.l2.bw_per_core_bpc
             )
         else:
-            amx_c_store_cycles += k_panels * (c_worker_bytes * c_rfo_mult / c_store_bw)
+            amx_c_store_cycles += c_worker_bytes * c_rfo_mult / c_store_bw
+        if k_panels > 1.0:
+            stage_bytes = float(prob.m * prob.n * 4) / float(active)
+            stage_bw = max(
+                1.0,
+                hw.amx.tile_load_l2_bpc if hw.amx is not None else hw.l2.bw_per_core_bpc,
+            )
+            stage_tiles = (float(prob.m * prob.n) / float(active)) / float(max(1, 16 * 16))
+            amx_c_store_cycles += (k_panels - 1.0) * (
+                2.0 * stage_bytes / stage_bw + 2.0 * stage_tiles * 6.0
+            )
         reduce_narrow_cycles += amx_c_store_cycles
     return reduce_narrow_cycles
 
@@ -990,7 +1027,11 @@ def evaluate(
         else:
             ws_a_pass = a_pass_bytes + k_w * eff_nc * float(se) + float(m_w) * eff_nc * float(c_elem)
         miss_a_pass = _miss_fraction(ws_a_pass, float(eff_l2_a), l2_knee)
-        ws_a_panel = (float(m_w) * eff_kc * float(a_elem) + b_panel_bytes) if sched.sweep_order == "b_panel_major" else (a_panel_bytes + b_slab_bytes)
+        ws_a_panel = (
+            (min(float(m_w), eff_mc) * eff_kc * float(a_elem) + b_panel_bytes)
+            if sched.sweep_order == "b_panel_major"
+            else (a_panel_bytes + b_slab_bytes)
+        )
         miss_a_panel = _miss_fraction(ws_a_panel, float(hw.l2.capacity_bytes), l2_knee)
         if sched.pack_a in ("per_worker", "widen_per_worker"):
             pack_a_ws = m_w * eff_kc * float(a_elem) + b_reuse_bytes
@@ -1016,7 +1057,15 @@ def evaluate(
     else:
         b_miss_l2_bytes = b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - b_unique_bytes)
         if b_is_packed and ws_b_l2 <= float(eff_l2_b):
-            b_miss_l2_bytes = 0.0 if sched.pack_b in ("per_worker_panel", "per_worker_group") else b_unique_bytes
+            if sched.pack_b in ("per_worker_panel", "per_worker_group"):
+                miss_b_slab = (
+                    _miss_fraction(b_slab_bytes, float(eff_l2_b), l2_knee)
+                    if sched.loop_order == "nc_kc_mc"
+                    else 0.0
+                )
+                b_miss_l2_bytes = miss_b_slab * b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - b_unique_bytes)
+            else:
+                b_miss_l2_bytes = b_unique_bytes
 
     if in_l2_warm and eff_l2_cap >= 0.8 * hw.l2.capacity_bytes:
         if not a_is_packed:
@@ -1200,16 +1249,14 @@ def evaluate(
             + min(src_l3, a_coherency_bytes + b_coherency_bytes) * max(0.0, 1.0 / bw_coh - 1.0 / bw_l3)
         )
         strided = hw.amx.tile_load_strided_bpc
-        if not a_is_packed and src_stride_a >= hw.tlb.page_bytes and 0.0 < strided < hw.amx.tile_load_l2_bpc:
-            memory_cycles += a_l1_raw * (1.0 / strided - 1.0 / hw.amx.tile_load_l2_bpc)
+        if not a_is_packed and 0.0 < strided < hw.amx.tile_load_l2_bpc:
+            if src_stride_a >= hw.tlb.page_bytes:
+                memory_cycles += a_l1_raw * (1.0 / strided - 1.0 / hw.amx.tile_load_l2_bpc)
+            elif src_stride_a >= 1024 and (src_stride_a & (src_stride_a - 1)) == 0:
+                conflict = 0.75 if src_stride_a >= 2048 else 0.45
+                memory_cycles += conflict * a_l1_raw * (1.0 / strided - 1.0 / hw.amx.tile_load_l2_bpc)
         if sched.sw_prefetch_a and not a_is_packed:
-            piece_lines = max(1.0, eff_kc * float(a_elem) / LINE_BYTES)
-            lead = min(1.0, HOP_FIT_LINES / piece_lines)
-            a_far_dram = min(a_dram_bytes, q_dram_compute)
-            a_far_l3 = min(max(0.0, a_miss_l2_bytes - a_dram_bytes), src_l3)
-            far_cycles = a_far_l3 / bw_l3 + a_far_dram / bw_dram
-            memory_cycles += lead * ((a_far_l3 + a_far_dram) / bw_l2 - far_cycles)
-            memory_cycles += (a_far_l3 + a_far_dram) / LINE_BYTES / hw.load_ports
+            memory_cycles += (a_l1_raw / LINE_BYTES) / hw.load_ports
         compute_phase_cycles = compute_cycles + memory_cycles + tlb_cycles
     else:
         c_far_dram = min(c_dram_bytes, q_dram_compute)
@@ -1248,6 +1295,9 @@ def evaluate(
             ) + (a_far_dram / piece_bytes) * _row_hop_cycles(
                 hw.dram, near_lines, hw.dram.effective_bw_bpc(active), active, hw.cores
             )
+            if sched.mr <= max(4, hw.l2.prefetch_streams // 2) and piece_lines > HOP_FIT_LINES:
+                atten = min(1.0, HOP_FIT_LINES / piece_lines)
+                a_hop_cycles *= atten
             ovl_l3 -= a_exposed * a_far_l3
             ovl_dram -= a_exposed * a_far_dram
         coh_l3 = min(ovl_l3, a_coherency_bytes + b_coherency_bytes)
@@ -1291,7 +1341,10 @@ def evaluate(
         compulsory_cycles,
     )
     sync_ns = _eval_sync_ns(hw, prob, sched, active)
-    total_ns = work_cycles / hw.ghz + sync_ns
+    eff_ghz = hw.ghz
+    if sched.engine == "amx" and hw.amx is not None and hw.amx.allcore_ghz > 0.0 and active > 1:
+        eff_ghz = min(hw.ghz, hw.amx.allcore_ghz)
+    total_ns = work_cycles / eff_ghz + sync_ns
     gflops = prob.flops() / total_ns
 
     phase_terms = [

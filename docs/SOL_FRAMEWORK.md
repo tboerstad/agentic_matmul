@@ -130,3 +130,11 @@ Variance gating cached all three low-jitter results (`512x512x512 f64` `rel_sd=0
 2. **Crossover 6 (`Prefill PACK_A`)**: One of 24 empirical crossovers (`238.5 vs 241.3`) remains open between the zero-fit analytical model and observed Granite Rapids prefill packing behavior.
 3. **Small-shape launch and packed-tile overhead (`sq256-f32`, `box512-f32`)**: Even after shortlist autotuning reaches `94.7%` and `93.1% achSOL`, `sq256-f32` (`0.963`) and `box512-f32` (`0.957`) trail `matmul_dispatch` slightly due to small-problem dispatch/packing overhead.
 4. **Live AMX codegen verification on an AMX host**: Live compilation and execution of generated AMX `bf16` / fast-`f32` schedules should be measured directly on an AVX-512/AMX CPU (Granite Rapids or Sapphire Rapids), since the current VM supports AVX2 only.
+
+## Vectorized AMX Runtime, MC Blocking, and Batch Autotuning
+
+Recent framework additions:
+
+- **Vectorized AMX runtime (`solver/mojo_rt/amx_rt.mojo`) and `_emit_amx`**: AMX codegen now uses row-outer full-span prefetched VNNI B-packing (`pack_sub = 8` j-tiles) with a 64B spare row per panel, per-worker L2-resident contiguous f32 staging (`mbb` outside `pc`), hoisted A prep (`amx_pack_a_block` / `amx_pad_a_kstep`), double-buffered L1 `ctmp`, C write prefetch (`amx_pf_c`), 2x K-unrolled interleaved tile loads and `tdp` instructions, and vectorized C narrowing (`amx_store_c_pair` / `amx_store_c_tile`).
+- **SIMD packing and real `MC` blocking**: `pack_b_slab` adds `panel_pad` stride padding and guarded full-span prefetching across the active `tile_n` columns, and `_emit_packed` emits real `MC_BLK` blocking for `b_panel_major` schedules alongside `unsafe_as_noalias()` / `as_imm()` pointer annotations.
+- **Canonical tiles, shortlist dedup, and batch autotune**: AVX-512 canonical tiles include `5x5` and `4x6` (`ku=2`), dominated AMX sub-tiles are pruned on shapes divisible without tiny remainders, `select_diverse_shortlist` deduplicates emitted-equivalent schedules and anchors a clean SIMD baseline when `k >= 4`, and `python -m solver autotune --shapes ... --skip-sol-probe` executes all pending shapes in a single compiled batch tournament (`select_kernels_batch` / `emit_batch_tournament_file`) reusing calibrated SOL ceilings.
