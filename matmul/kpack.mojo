@@ -1,0 +1,177 @@
+"""K split over packed B pieces with stealing, for thin N over a deep K.
+
+The K range is cut into groups, `GM` per worker, each summed into a partial
+C of its own. A worker runs its own groups in order, then takes the groups
+other workers have not started yet. One group always runs whole on one
+worker and in the same order, so the result is the same on every call.
+Inside a group, B is copied piece by piece (about `kc_req` rows of K) into
+contiguous panels padded to whole vectors, and every row block of A runs
+over the piece before the next one is packed."""
+
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from matmul.microkernel import RegisterTile, load_a_col, load_b_row
+from matmul.tile import Tile
+from matmul.workspace import Scratch
+from std.atomic import Atomic
+from std.math import ceildiv
+from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation
+from std.sys import num_physical_cores, simd_width_of, size_of
+
+
+@no_inline
+def _kpack_tile[
+    dtype: DType, R: Int, PV: Int, a_org: ImmOrigin, FIRST: Bool
+](
+    cp: Pointer[Scalar[dtype], MutUntrackedOrigin], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    bp: Pointer[Scalar[dtype], MutUntrackedOrigin], kc: Int,
+):
+    """R rows x PV vectors of C (+)= A[R x kc] * one packed B panel
+    (kc x PV vectors). FIRST writes C without reading it."""
+    comptime NE = simd_width_of[dtype]()
+    comptime NR = PV * NE
+    var tile = RegisterTile[dtype, R, PV, NE]()
+    comptime if not FIRST:
+        tile.load(Tile[dtype, MutUntrackedOrigin](cp, R, NR, cstride))
+    comptime KU = 4 if R <= 6 else 2
+    var k4 = kc - kc % KU
+    var bi = bp.as_imm()
+    for p0 in range(0, k4, KU):
+        comptime for u in range(KU):
+            tile.rank1_update(
+                load_a_col[R, dtype](ap + (p0 + u), astride),
+                load_b_row[PV, NE, dtype](bi + (p0 + u) * NR),
+            )
+    for p in range(k4, kc):
+        tile.rank1_update(
+            load_a_col[R, dtype](ap + p, astride),
+            load_b_row[PV, NE, dtype](bi + p * NR),
+        )
+    tile.store(Tile[dtype, MutUntrackedOrigin](cp, R, NR, cstride))
+
+
+@always_inline
+def _kpack_rows[
+    dtype: DType, MR: Int, MAXV: Int, a_org: ImmOrigin, FIRST: Bool
+](
+    r: Int, pv: Int,
+    cp: Pointer[Scalar[dtype], MutUntrackedOrigin], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    bp: Pointer[Scalar[dtype], MutUntrackedOrigin], kc: Int,
+):
+    comptime for v in range(1, MAXV + 1):
+        if pv == v:
+            comptime for t in range(1, MR + 1):
+                if r == t:
+                    _kpack_tile[dtype, t, v, FIRST=FIRST](cp, cstride, ap, astride, bp, kc)
+
+
+def ksplit_packed_gemm[dtype: DType, MR: Int, MAXV: Int, GM: Int](
+    mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], kc_req: Int
+):
+    """C = A * B, K split into GM groups per worker with packed B pieces of
+    about `kc_req` rows (see the module docstring). The column vectors are
+    shared out evenly over ceil(vectors / MAXV) panels (5 vectors run as
+    3 + 2), so no panel is a lone vector. A second pass of the same closure
+    adds the partials into C, rows split over the workers."""
+    comptime NE = simd_width_of[dtype]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var nw = max(1, min(num_physical_cores(), 64, ceildiv(k, 64)))
+    var steps = ceildiv(k, 64)
+    var ng = max(1, min(nw * GM, steps))
+    var gper = ceildiv(ng, nw)
+    var nv = ceildiv(n, NE)
+    var nvw = nv * NE
+    var npan = ceildiv(nv, MAXV)
+    var gmax = ceildiv(steps, ng) * 64
+    var npc = ceildiv(gmax, kc_req)
+    var kc = ceildiv(ceildiv(gmax, npc), NE) * NE
+    # One cursor per worker, a cache line apart.
+    var cur = stack_allocation[64 * 8, Int64, alignment=64]()
+    for w in range(nw):
+        cur[w * 8] = Int64(w * gper)
+    var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
+    var c_len = m * nvw
+    var bp_len = kc * nvw
+    var scratch = Scratch((ng * c_len + nw * bp_len) * size_of[Scalar[dtype]]() + 64)
+    var base = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+    var c_ptr = c_view.ptr
+    var phase = 0
+
+    def worker(wid: Int) {imm phase, imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm ng, imm gper, imm nv, imm nvw, imm npan, imm kc, imm c_len, imm bp_len, imm steps, imm cur_a}:
+        if phase == 1:
+            # C = the partials added in group order.
+            var rp = ceildiv(m, nw)
+            for i in range(wid * rp, min(m, (wid + 1) * rp)):
+                var crow = c_ptr + i * n
+                var j = 0
+                while j + NE <= n:
+                    var s = (base + i * nvw + j).unsafe_load[width=NE]()
+                    for g in range(1, ng):
+                        s += (base + g * c_len + i * nvw + j).unsafe_load[width=NE]()
+                    (crow + j).unsafe_store(s)
+                    j += NE
+                while j < n:
+                    var s1 = base[i * nvw + j]
+                    for g in range(1, ng):
+                        s1 += base[g * c_len + i * nvw + j]
+                    crow[j] = s1
+                    j += 1
+            return
+        var bp = base + ng * c_len + wid * bp_len
+        for vv in range(nw):
+            var v = (wid + vv) % nw
+            var e = min((v + 1) * gper, ng)
+            while True:
+                var g = Int((cur_a + v * 8)[].fetch_add(1))
+                if g >= e:
+                    break
+                var cp = base + g * c_len
+                var k0 = min(k, ((g * steps) // ng) * 64)
+                var k1 = min(k, (((g + 1) * steps) // ng) * 64)
+                for p0 in range(k0, k1, kc):
+                    var kw = min(kc, k1 - p0)
+                    # Pack this piece of B panel by panel, zero padded to
+                    # whole vectors.
+                    var v0 = 0
+                    var boff = 0
+                    for pi in range(npan):
+                        var pv = nv // npan + (1 if pi < nv % npan else 0)
+                        var j0 = v0 * NE
+                        var w = min(pv * NE, n - j0)
+                        var dst = bp + boff
+                        if w < pv * NE:
+                            unsafe_memset_zero(dst, kw * pv * NE)
+                        for p in range(kw):
+                            unsafe_memcpy(dest=dst + p * pv * NE, src=b_view.addr(p0 + p, j0), count=w)
+                        v0 += pv
+                        boff += kw * pv * NE
+                    for i in range(0, m, MR):
+                        var r = min(MR, m - i)
+                        v0 = 0
+                        boff = 0
+                        for pi in range(npan):
+                            var pv = nv // npan + (1 if pi < nv % npan else 0)
+                            if p0 == k0:
+                                _kpack_rows[dtype, MR, MAXV, FIRST=True](
+                                    r, pv, cp + i * nvw + v0 * NE, nvw,
+                                    a_view.addr(i, p0), a_view.stride, bp + boff, kw,
+                                )
+                            else:
+                                _kpack_rows[dtype, MR, MAXV, FIRST=False](
+                                    r, pv, cp + i * nvw + v0 * NE, nvw,
+                                    a_view.addr(i, p0), a_view.stride, bp + boff, kw,
+                                )
+                            v0 += pv
+                            boff += kw * pv * NE
+
+    fork_join(worker, nw)
+    phase = 1
+    fork_join(worker, nw)
+    scratch.release()

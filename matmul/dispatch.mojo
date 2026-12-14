@@ -16,6 +16,7 @@ from matmul.amx import (
     amx_usable,
 )
 from matmul.cpu_cache import l2_cache_size
+from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
 from matmul.kblock import prefetch_ncols_gemm
@@ -1223,6 +1224,23 @@ def matmul_dispatch[
                 and thin_b <= (64 << 20)
                 and ceildiv(k, 64) >= num_physical_cores()
             ):
+                # From 96 columns, or once a core's slice passes half the L2,
+                # K groups over packed B pieces with stealing
+                # (`ksplit_packed_gemm`, Fable consult) ran ahead of the
+                # split: 600x100x6000 1.25x, 432x79x20000 1.18x,
+                # 1000x150x8000 1.11x, 1000x150x40000 1.10-1.13x, 260x180x6000
+                # 1.07x. Under 96 columns with a slice in half the L2 it lost
+                # (331x74x11157 0.84x, 300x50x9000 0.90-0.96x), and so did
+                # N = 65 (0.8-0.9x: the split runs 1-3 columns past a whole
+                # vector as dot products); N = 64 read level.
+                var tail = n % 16
+                var slice_b = thin_b // num_physical_cores()
+                if (
+                    n != 64 and (tail == 0 or tail > 3)
+                    and (n >= 96 or 2 * slice_b > l2)
+                ):
+                    ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
+                    return
                 ksplit_gemm[dtype, 6, 4](c, a, b)
                 return
         else:
