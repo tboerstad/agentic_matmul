@@ -1243,13 +1243,13 @@ def matmul_dispatch[
                 # 1.07x. Under 96 columns with a slice in half the L2 it lost
                 # (331x74x11157 0.84x, 300x50x9000 0.90-0.96x), and so did
                 # N = 65 (0.8-0.9x: the split runs 1-3 columns past a whole
-                # vector as dot products); N = 64 read level.
+                # vector as dot products). On whole vectors (N = 64, 96, 112,
+                # 128) the split's unpadded tile kept up on evenly fast cores
+                # (review, GNR: 600x128x6000 0.94x, 2000x112x8000 0.95x), so
+                # those stay.
                 var tail = n % 16
                 var slice_b = thin_b // num_physical_cores()
-                if (
-                    n != 64 and (tail == 0 or tail > 3)
-                    and (n >= 96 or 2 * slice_b > l2)
-                ):
+                if tail >= 4 and (n >= 96 or 2 * slice_b > l2):
                     ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
                     return
                 ksplit_gemm[dtype, 6, 4](c, a, b)
