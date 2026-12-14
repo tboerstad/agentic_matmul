@@ -691,6 +691,17 @@ def _wide_n[
             # 1.09x, 148x4760x1588 1.08x, 130x9000x2048 at 73 MB 0.97x).
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         elif m <= 192:
+            # An A that fits half the L2 is packed once and shared, and the
+            # workers take whole j-tiles over every K-panel from their own
+            # shares, stealing leftovers (`packed_gemm`): f32 96x11008x2048
+            # (the prefill shape) ran its static per-K-panel split at 47% of
+            # SOL on this VM's uneven vCPUs.
+            # f64 read level to 0.92x (48x6000x2000), so it keeps the split.
+            comptime if dtype == DType.float32 and not WIDEN:
+                var l2 = l2_cache_size()
+                if l2 > 0 and m * k * size_of[Scalar[dtype]]() <= l2 // 2:
+                    packed_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS, True, True, FAST=FAST](c, a, b)
+                    return
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         else:
             # m > 192: a single C-stored-once k-panel (KC = min(K, cap) at the
