@@ -25,9 +25,56 @@ def _ksplit_slice[
     walked in column chunks of at most half the L2, all row blocks per chunk:
     10x943x4156 1.29x, 16x943x4156 1.5x, 24x300x8000 1.56x. Chunking slices
     between half and all of the L2 lost on N = 256 (32x256x8000 0.94x)."""
+    comptime elem = size_of[Scalar[dtype]]()
+    # One to three columns past a whole vector (N = 65, 33, 129) would cost
+    # the register tile a full masked vector per row and K step for them:
+    # f32 3106x65x8172 ran at the speed of N = 80. They go instead through
+    # dot products over K, each A row against a K-contiguous copy of the
+    # tail column, right after the tile has brought that row block's A rows
+    # into the cache. From four tail columns the dot products cost as much
+    # as the masked vector (f32 18x68x7562, 64x72x8000 level or 0.95x).
+    var tail = b.cols % NELTS
+    comptime TAIL_BYTES = 32768
+    comptime TMAX = 3
+    if (
+        b.cols > NELTS and 1 <= tail <= TMAX
+        and tail * b.rows * elem <= TAIL_BYTES
+        and (l2_cache_size() <= 0 or b.rows * b.cols * elem <= l2_cache_size())
+    ):
+        var kw = b.rows
+        var nm = b.cols - tail
+        var bt = stack_allocation[TAIL_BYTES // elem, Scalar[dtype], alignment=64]()
+        for t in range(tail):
+            for p in range(kw):
+                bt[t * kw + p] = b.addr(p, nm + t)[]
+        var cm = Tile[dtype, c_org](c.ptr, c.rows, nm, c.stride)
+        var bm = Tile[dtype, b_org](b.ptr, b.rows, nm, b.stride)
+        for i in range(0, a.rows, MR):
+            var r = min(MR, a.rows - i)
+            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS](cm, a, bm, i, r)
+            for ri in range(r):
+                var ar = a.addr(i + ri, 0)
+                for t in range(tail):
+                    var bp = bt + t * kw
+                    var s0 = SIMD[cdtype, NELTS](0)
+                    var s1 = SIMD[cdtype, NELTS](0)
+                    var p = 0
+                    while p + 2 * NELTS <= kw:
+                        s0 = (ar + p).unsafe_load[width=NELTS]().cast[cdtype]().fma(
+                            (bp + p).unsafe_load[width=NELTS]().cast[cdtype](), s0
+                        )
+                        s1 = (ar + p + NELTS).unsafe_load[width=NELTS]().cast[cdtype]().fma(
+                            (bp + p + NELTS).unsafe_load[width=NELTS]().cast[cdtype](), s1
+                        )
+                        p += 2 * NELTS
+                    var acc = (s0 + s1).reduce_add()
+                    while p < kw:
+                        acc += ar[p].cast[cdtype]() * bp[p].cast[cdtype]()
+                        p += 1
+                    c.addr(i + ri, nm + t)[] = acc.cast[dtype]()
+        return
     var cw = b.cols
     if a.rows > MR:
-        comptime elem = size_of[Scalar[dtype]]()
         comptime VW = NR_VECS * NELTS
         var l2 = l2_cache_size()
         if l2 > 0 and b.rows * b.cols * elem > l2:
