@@ -982,17 +982,37 @@ def matmul_dispatch[
     # while the pool is warm: a cold wake cost more than the call
     # (31x1000x128 cold 88 -> 217 us in review, 31x2000x60 0.62x). Without
     # AMX the cascade picks as before.
-    comptime if dtype == DType.bfloat16:
+    # f16 under ACCURATE on AMX-FP16 takes the same split with A and B
+    # widened to f32 (Granite Rapids, 4 cores: 12x5233x19 2.7x, 8x4096x64
+    # 2.7x, 24x4000x16 2.2x, 12x2000x100 2.1x, 16x8000x30 2.2x, 30x5000x20
+    # 1.9x; right after an f32 300^3 call 1.1-2.0x), from 2^20 and only at
+    # 12 rows or fewer or K up to 28 (from 2^21 past 24 rows). Under 2^20
+    # and at K 32 it lost right after the f32 call (22x1000x30 0.68x,
+    # 9x700x90 0.95x, 18x2000x32 0.90x, 31x2000x32 0.86x), and 16-24 rows
+    # at K 60-128 lost warm (24x400x64 0.89x, 16x256x128 0.87x).
+    # amx_usable comes first so a host without the tile unit never asks
+    # pool_is_warm() here.
+    comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and not FAST and not _IS_16_REG):
         var mnk_b = m * n * k
         if (
             8 <= m < 32
             and n >= (256 if m <= 16 else (400 if m <= 24 else 1000))
             and k <= (128 if m <= 24 else 64)
             and (1 << 19) <= mnk_b < (1 << 22)
-            and pool_is_warm()
+            and (
+                dtype == DType.bfloat16
+                or (
+                    mnk_b >= (1 << 20)
+                    and (m <= 12 or (k <= 28 and (m <= 24 or mnk_b >= (1 << 21))))
+                )
+            )
             and amx_usable[dtype]()
+            and pool_is_warm()
         ):
-            nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+            comptime if dtype == DType.float16:
+                nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
+            else:
+                nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
             return
 
     # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
@@ -1010,13 +1030,17 @@ def matmul_dispatch[
     # 0.63x), and so did the cascade at 3-8 rows (4x85x7562 0.72x). Two
     # rows under 48 columns take it only once B passes 512 KB, where the
     # cascade drops to 5 GFLOPS (2x40x7000 9x, 2x36x9000 10x); below that
-    # it held (2x32x4000 0.65x, 2x40x6000 0.89x).
-    comptime if dtype == DType.bfloat16 and not FAST and not _IS_16_REG:
+    # it held (2x32x4000 0.65x, 2x40x6000 0.89x). f16 under ACCURATE takes
+    # the same rule ahead of AMX-FP16 (2x64x8000 3.2x, 9x64x4000 1.24x,
+    # 20x17x8000 1.12x, 20x64x6000 1.05-1.10x; 18x40x7562 and 10x90x10000
+    # level). Without AMX-FP16 f16 keeps the cascade's routes.
+    comptime if (dtype == DType.bfloat16 or dtype == DType.float16) and not FAST and not _IS_16_REG:
         if (
             ((m == 2 and n >= 32 and (n >= 48 or k * n > 262144)) or 9 <= m <= 20)
             and k >= 4000
             and (n <= 64 or (n <= 85 and k >= 7000))
             and ceildiv(k, 64) >= num_physical_cores()
+            and (dtype == DType.bfloat16 or amx_usable[dtype]())
         ):
             widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
