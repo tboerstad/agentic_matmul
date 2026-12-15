@@ -633,12 +633,14 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
 
     f16 keeps the older rule (serial below 2^23, two workers from 64 rows
-    up to 2^25) except that from 2^24 it takes all cores while the pool is
+    up to 2^25) except that from 2^23 it takes all cores while the pool is
     warm. On a 4-core Granite Rapids with AMX-FP16, four workers won warm
     and right after an f32 300^3 (64x512x512 1.34-1.40x, 300^3 1.23-1.35x,
-    256^3 1.11x, 160x320x330 1.13x), but lost cold (one call per 20 ms:
-    256^3 0.87x, 200x400x300 0.86x, 300^3 0.83-0.91x) and below 2^24 lost
-    even warm or mixed (0.68-0.89x).
+    256^3 1.11x, 160x320x330 1.13x; from 2^23 to 2^24 warm 1.16-1.51x,
+    96x384x384 1.48x, 653x238x84 1.26x, after the f32 call 1.10-1.37x), but
+    lost cold (one call per 20 ms: 256^3 0.87x, 200x400x300 0.86x, 300^3
+    0.83-0.91x), and from 2^22 to 2^23 lost even warm or mixed
+    (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
         if m * n * k <= (1 << 22):
@@ -650,7 +652,7 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         comptime if dtype == DType.float16:
             # The only pool_is_warm() ask on this path (dispatch asks only
             # below 2^22), so asking here does not warm it for another gate.
-            if m * n * k >= (1 << 24) and pool_is_warm():
+            if m * n * k >= (1 << 23) and pool_is_warm():
                 return num_physical_cores()
         return min(2, num_physical_cores())
     return num_physical_cores()
