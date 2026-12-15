@@ -411,8 +411,33 @@ def _thin_n[
             # f32 10x2 +15% (3000x30x3000 374 -> 430 GFLOPS, MKL 428), 12x2
             # spills; f64 6x4 +10-20%.
             comptime if NELTS == 8:
+                var nvec = ceildiv(n, NELTS)
                 if n == 2 * NELTS:
                     nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+                elif (
+                    dtype == DType.float64 and nvec == 2 and n % 8 >= 5
+                    and not _thin_kblock[dtype](a.cols, n)
+                ):
+                    # f64 13-15 columns: two vectors on 10 rows of chains
+                    # (3000x14x3000 1.1x, 5000x15x500 1.12x; 9-12 columns
+                    # lost, 3000x12x3000 0.89-0.98x).
+                    nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
+                elif (
+                    dtype == DType.float64
+                    and (
+                        (nvec == 3 and (n % 8 == 0 or n % 8 >= 5))
+                        or nvec == 5
+                        or nvec == 6
+                    )
+                    and not _thin_kblock[dtype](a.cols, n)
+                ):
+                    # f64 21-24 and 33-48 columns: 8 rows x 3 vectors, which
+                    # the 6x4 tile ran with a masked or half-empty last pass
+                    # (3000x24x3000 1.1x, 1500x48x1500 1.08x, 4000x36x1000
+                    # 1.06x, 3000x33x3000 1.05x). 17-20 columns lost
+                    # (3000x17x3000 0.84-0.93x), and 25-32 columns stay on
+                    # 6x4 (8x3 0.94-0.97x there).
+                    nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 elif _thin_kblock[dtype](a.cols, n):
                     nopack_gemm[dtype, 6, 4, FAST=FAST, KC=1024](c, a, b)
                 else:
