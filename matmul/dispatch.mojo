@@ -537,10 +537,15 @@ def _small_box[
         ):
             _square_ish[FAST=FAST](c, a, b)
         else:
+            # Only the ragged N the grid would have taken goes to the 8x3
+            # kernel. Whole or nearly whole column tiles stay on the 6x4
+            # kernel, which held there (100x96x500 0.89-0.92x, 128x100x50
+            # 0.89-0.93x on the 8x3 kernel).
             comptime if dtype == DType.float64:
-                nopack_jbe_gemm[dtype, 8, 3](c, a, b)
-            else:
-                nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+                if n_rem * 8 >= n:
+                    nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                    return
+            nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
 
 
 @always_inline
