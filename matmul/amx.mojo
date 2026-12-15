@@ -1300,7 +1300,12 @@ def amx_bf16_gemm_geo[
         + 2 * mt_elems
         + 2 * num_workers * ac_per_worker
     )
-    var scratch = Scratch(body_bytes + ctr_bytes)
+    # Pieces and hinted-load sweeps take the huge-page workspace; the plain
+    # sweep keeps the ordinary one (see `Scratch`).
+    var scratch = Scratch(
+        body_bytes + ctr_bytes,
+        huge=pieces or (nt_req == 1 and num_kblocks == 1),
+    )
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
