@@ -1132,9 +1132,22 @@ def amx_bf16_gemm[
         if _amx_thin_m(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
             return
-    comptime if dtype == DType.bfloat16:
+    # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
+    # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
+    # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols)
-        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, g[3], g[4])
+        var piece = g[3]
+        comptime if dtype == DType.float16:
+            # f16 takes the K pieces only past 1024 columns and keeps the
+            # hinted loads everywhere. On a narrow B few j-tiles per worker
+            # share each copied A piece, and in review (GNR) the pieces lost
+            # at every K tried: 4096x512x1024 0.86x, 1024x512x1200 0.81x,
+            # 768x512x1400 0.90x, 1024x700x1024 0.91-0.95x, 1024^3 0.97x; past
+            # 1024 columns they won (777x1235x999 1.12x, 2048x2048x1024 1.10x).
+            if b.cols <= 1024:
+                piece = 0
+        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
