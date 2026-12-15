@@ -1183,11 +1183,13 @@ def matmul_dispatch[
         if (
             m >= 40 and 193 <= n <= 520
             and (k >= 2000 or (k >= 1100 and 64 <= m <= 200 and n <= 420))
-            # Under 64 rows past 420 columns only from K = 4000, and many
-            # rows on 448-512 whole-vector columns stay (review, GNR:
-            # 40x520x2000 0.90x, 3000x480x2000 0.89x).
+            # Under 64 rows past 420 columns only from K = 4000, and 2000+
+            # rows on 256-512 whole-vector columns stay (review, GNR:
+            # 40x520x2000 0.90x, 3000x480x2000 0.89x, 2048x256x2048 0.91x).
             and (m >= 64 or n <= 420 or k >= 4000)
-            and not (m >= 2500 and n >= 448 and n % 16 == 0)
+            and not (m >= 2000 and n >= 256 and n % 16 == 0)
+            # From 1000 rows K starts at 2500 (1000x300x2000 0.94x).
+            and (m < 1000 or k >= 2500)
             and num_physical_cores() * m * n * 4 <= (256 << 20)
         ):
             ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
