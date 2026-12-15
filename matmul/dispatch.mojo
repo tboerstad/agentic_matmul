@@ -1221,6 +1221,32 @@ def matmul_dispatch[
             packed_ksplit_gemm[dtype, 6, 4 * NELTS, 512, 2, 8 * NELTS](c, a, b)
             return
 
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        # f64 mid shapes (192-1536 rows, 193-1000 columns) over K past 2048
+        # fell to the packed kernel's column split (`_square_ish` and
+        # `_tall_k` past their grid bounds), whose 4*NELTS j-tiles leave the
+        # last round lopsided when they do not share out over the cores.
+        # Up to K = 4200 the 2D grid holds a K-deep column panel in L2 and
+        # splits rows too: 200x392x2643 1.65x, 465x403x2959 1.26x,
+        # 1297x275x3181 1.32x, 1479x778x2356 1.23x, 1241x515x4321 1.22x,
+        # 477x283x4164 1.20x, 240x700x3500 1.30x (in-process, GNR). On
+        # whole rounds of tiles it held level or lost (1536x512x4096 0.92x,
+        # 384x384x4500 0.90x, 1291x380x4321 0.99x), and past K = 4200 its
+        # panel outgrows the L2 (700x450x4600 0.91x, 599x429x4527 1.00x).
+        # Deeper K on N <= 432: K groups over packed B pieces with stealing
+        # (`ksplit_packed_gemm`) ran ahead: 399x259x4904 1.38x, 654x278x6221
+        # 1.23x, 520x390x7265 1.22x, 454x291x7597 1.21x, 208x300x8413 1.18x,
+        # 550x318x13054 1.18x, 700x400x14000 1.26x. Past 720 rows, or N
+        # from 440 (192x440x6000 0.82x, 700x450x4600 0.88x, 655x494x6601
+        # 0.93x), and N = 256 (600x256x5000 0.95x) it lost.
+        if 192 <= m <= 1536 and 193 <= n <= 1000 and k > 2048:
+            if k <= 4200 and ceildiv(n, 4 * NELTS) % num_physical_cores() != 0:
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                return
+            if k > 4200 and m <= 720 and n <= 432 and n != 256:
+                ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
+                return
+
     comptime if (
         dtype == DType.float32 or dtype == DType.float64
     ) and not _IS_16_REG:
