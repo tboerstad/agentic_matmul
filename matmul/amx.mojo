@@ -581,16 +581,18 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     and with 128 rows each and a short K that cost more than the A reuse
     returned (512x128x256 0.83x in review; M = 768 and 1024 at N = 128 won
     1.16x and 1.17-1.28x).
-    f16 keeps the old rule until an AMX-FP16 host measures it."""
+    f16 takes the same rule: on a 4-core Granite Rapids with AMX-FP16 it
+    ran 1.18x on 300^3, 1.36x on 1171x634x671, 1.57x on 3106x65x8172, and
+    1.5-2.3x on shallow K (1024x1024x32, 4096x512x32, 2048x2048x64)."""
     if ceildiv(m, 32) < workers:
         # Fewer 32-row blocks than workers: the M split leaves some idle, but
         # when N has even fewer 32-column j-tiles the N split leaves more so.
-        comptime if dtype == DType.bfloat16:
+        comptime if dtype == DType.bfloat16 or dtype == DType.float16:
             return ceildiv(m, 32) > ceildiv(n, 32)
         return False
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
-    comptime if dtype == DType.bfloat16:
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var panels = ceildiv(n, 16)
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
@@ -877,7 +879,7 @@ def _amx_pf_c[
 
 
 def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
-    """Whether a bf16 shape splits the rows with the whole of B as one group
+    """Whether a bf16 or f16 shape splits the rows with the whole of B as one group
     per worker: at least 8 A blocks per worker, and all of B packed within
     5/8 of the L2 (so one K block). On a tall M with a shallow K, writing C
     is a third of the call, and split by N each worker stores 32-column
@@ -1140,15 +1142,6 @@ def amx_bf16_gemm[
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols)
         var piece = g[3]
-        comptime if dtype == DType.float16:
-            # f16 takes the K pieces only past 1024 columns and keeps the
-            # hinted loads everywhere. On a narrow B few j-tiles per worker
-            # share each copied A piece, and in review (GNR) the pieces lost
-            # at every K tried: 4096x512x1024 0.86x, 1024x512x1200 0.81x,
-            # 768x512x1400 0.90x, 1024x700x1024 0.91-0.95x, 1024^3 0.97x; past
-            # 1024 columns they won (777x1235x999 1.12x, 2048x2048x1024 1.10x).
-            if b.cols <= 1024:
-                piece = 0
         amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
@@ -1207,7 +1200,7 @@ def amx_bf16_gemm_geo[
     # and let every worker pack the whole B as one group (see
     # `_amx_rows_own_c`).
     var rows_own_c = False
-    comptime if TDT == dtype and dtype == DType.bfloat16:
+    comptime if TDT == dtype:
         rows_own_c = (
             num_workers > 1 and _amx_rows_own_c(m, n, k, num_workers)
         )
@@ -1254,7 +1247,7 @@ def amx_bf16_gemm_geo[
     # rows gave back 5% (16x4096x4001), and past K 1024 the copy read level
     # or lost (256x2000x1100 0.87x in review).
     var pack_a = False
-    comptime if dtype == DType.bfloat16:
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         pack_a = (
             a_split
             and group >= _AMX_PACK_A_MIN_TILES
@@ -1269,7 +1262,18 @@ def amx_bf16_gemm_geo[
     comptime if not CONVERT_A:
         # A group of one j-tile has no second j-tile to read the copy
         # (1024x32x1024 0.93x in pieces, 1024x64x1024 1.11x).
-        if piece_req > 0 and num_kblocks == 1 and group >= 2:
+        # f16 on a narrow B split by N takes the pieces only when C rows are
+        # not whole lines and each worker sweeps at least 4 j-tiles. With
+        # whole-line rows and few j-tiles per worker they lost (Granite
+        # Rapids, 4 cores: 256x384x1000 0.93x, 1024x640x1100 0.93x,
+        # 768x512x1400 0.95x, and 512x200x1500 0.92x at 2 j-tiles each),
+        # while ragged rows won (2163x524x1433 1.20x, 845x459x1159 1.13x,
+        # 600x600x1500 1.10x, 1024x700x1024 1.07x), and so did the M split
+        # (4096x512x1024 1.30x, 1000x300x1300 1.51x) and N past 1024.
+        var f16_ok = True
+        comptime if TDT == DType.float16:
+            f16_ok = split_m or n > 1024 or (n % 32 != 0 and per >= 4)
+        if piece_req > 0 and num_kblocks == 1 and group >= 2 and f16_ok:
             np = ceildiv(kc_len // 32, piece_req)
     var pieces = np > 1
     if pieces:
