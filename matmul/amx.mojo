@@ -1121,7 +1121,10 @@ def amx_bf16_gemm[
         if _amx_thin_m(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
             return
-    comptime if dtype == DType.bfloat16:
+    # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
+    # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
+    # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols)
         amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, g[3], g[4])
         return
