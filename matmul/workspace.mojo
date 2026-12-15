@@ -17,7 +17,7 @@ pack buffers for the rest of the process.
 """
 
 from std.atomic import Atomic
-from std.ffi import _Global
+from std.ffi import _Global, external_call
 from std.memory.alloc import unsafe_alloc
 
 
@@ -71,7 +71,21 @@ struct Scratch:
                         ws[].ptr.unsafe_free()
                         # Round up so near-equal sizes share one buffer.
                         var cap = (bytes + (1 << 20)) & ~((1 << 20) - 1)
-                        ws[].ptr = unsafe_alloc[UInt8](cap, alignment=64)
+                        # From 4 MB ask for transparent huge pages (hosts in
+                        # madvise mode): a packed bf16 B group held in the L2
+                        # then sits on physically contiguous memory, so its
+                        # lines spread evenly over the L2 sets whatever 4 KB
+                        # pages the process was given (2048^3 bf16 ran
+                        # 0.96-1.09x of main from process to process on 4 KB
+                        # pages, 1.11-1.12x on a huge page).
+                        if cap >= (4 << 20):
+                            cap = (cap + (2 << 20) - 1) & ~((2 << 20) - 1)
+                            ws[].ptr = unsafe_alloc[UInt8](cap, alignment=2 << 20)
+                            _ = external_call["madvise", Int32](
+                                ws[].ptr, cap, Int32(14)
+                            )
+                        else:
+                            ws[].ptr = unsafe_alloc[UInt8](cap, alignment=64)
                         ws[].cap = cap
                     self.ptr = ws[].ptr
                     self.shared = True
