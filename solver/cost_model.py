@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from solver.hardware import CacheLevel, DType, HardwareSpec
+from solver.hardware import CacheLevel, HardwareSpec
 from solver.lower_bound import LowerBound, compute_lower_bound
 from solver.schedule import Problem, Schedule, ceildiv, check_feasibility
 
@@ -55,15 +55,82 @@ class CostBreakdown:
     load_imbalance: float
 
 
-def _is_mc_pack_a(prob: Problem, sched: Schedule) -> bool:
-    """Return True when nc_kc_mc packs an MC x KC block of A per worker into L2."""
-    return (
-        sched.engine == "simd"
-        and sched.loop_order == "nc_kc_mc"
-        and sched.pk <= 1
-        and sched.pack_a in ("per_worker", "widen_per_worker")
-        and sched.mc < prob.m
-    )
+@dataclass(slots=True)
+class _WorkerGeometry:
+    k_w: float
+    m_w: float
+    n_w: float
+    cols_packed: float
+    full_tiles: float
+    tail_m_tiles: float
+    tail_n_tiles: float
+    last_m_rows: int
+    last_n_cols: int
+    imbalance: float
+    total_tiles: float
+
+
+@dataclass(slots=True)
+class _WorkingSets:
+    ws_a_l1: float
+    ws_a_l2: float
+    ws_b_l1: float
+    ws_b_l2: float
+    ws_b_group_l2: float
+    ws_c_l2: float
+    a_self: float
+    a_unique_bytes: float
+    b_unique_bytes: float
+    b_slab_bytes: float
+    b_panel_bytes: float
+    a_panel_bytes: float
+    b_src_stream: float
+    b_reuse_bytes: float
+
+
+@dataclass(slots=True)
+class _EvalContext:
+    hw: HardwareSpec
+    prob: Problem
+    sched: Schedule
+    se: int
+    ce: int
+    lanes: int
+    nr: int
+    active: int
+    geom: _WorkerGeometry
+    eff_kc: float
+    eff_mc: float
+    eff_nc: float
+    k_steps_w: float
+    k_panels: float
+    a_is_packed: bool
+    b_is_packed: bool
+    a_widens_in_loop: bool
+    b_widens_in_loop: bool
+    mc_pack_a: bool
+    pfl: int
+    a_elem: int
+    b_elem: int
+    c_elem: int
+    src_stride_a: int
+    src_stride_b: int
+    stride_a: int
+    stride_b: int
+    eff_l1_a: int
+    eff_l1_b: int
+    eff_l2_a: int
+    eff_l2_b: int
+    p_l3_backing: float
+    p_dram_backing: float
+    in_l2_footprint: bool
+    in_l2_warm: bool
+    far_bw: float
+    src_bw: float
+    l1_knee: float
+    l2_knee: float
+    amx_groups: float
+    amx_miss_a_grp: float
 
 
 def _miss_fraction(working_set: float, eff_capacity: float, start_frac: float = 0.55) -> float:
@@ -141,7 +208,7 @@ def _backing_probs(
 
 def _assign_busiest_worker(
     hw: HardwareSpec, prob: Problem, sched: Schedule
-) -> dict[str, float]:
+) -> _WorkerGeometry:
     """Compute exact busiest-worker geometry, tile calls, and load imbalance."""
     m, n, k = prob.m, prob.n, prob.k
     nr = sched.effective_nr(hw)
@@ -160,12 +227,9 @@ def _assign_busiest_worker(
         workers = sched.active_workers()
         num_cols = ceildiv(n, nr)
         num_mp = ceildiv(m, sched.mr)
-        if sched.engine == "amx":
-            col_vecs = 2
-            last_vecs = 1 if (n - (num_cols - 1) * nr) <= 16 else 2
-        else:
-            col_vecs = sched.nr_full_vecs + sched.nr_half_vecs
-            last_vecs = ceildiv(n - (num_cols - 1) * nr, lanes)
+        unit_cols = 16 if sched.engine == "amx" else lanes
+        col_vecs = sched.nr_full_vecs + sched.nr_half_vecs
+        last_vecs = ceildiv(n - (num_cols - 1) * nr, unit_cols)
         full_tiles = (num_cols - 1) * num_mp
         full_cost = full_tiles * col_vecs
         total_cost = full_cost + num_mp * last_vecs
@@ -182,6 +246,8 @@ def _assign_busiest_worker(
         max_cols_touched = 1
         last_m_rows = m - (num_mp - 1) * sched.mr
         last_n_cols = n - (num_cols - 1) * nr
+        m_exact = last_m_rows == sched.mr
+        n_exact = last_n_cols == nr
 
         for w in range(workers):
             s_idx = tile_at(total_cost * w // workers)
@@ -189,42 +255,54 @@ def _assign_busiest_worker(
             if s_idx >= e_idx:
                 continue
             max_cols_touched = max(max_cols_touched, (e_idx - 1) // num_mp - (s_idx // num_mp) + 1)
-            w_weight = w_full = w_tm = w_tn = 0.0
-            for idx in range(s_idx, e_idx):
-                c_idx, r_idx = divmod(idx, num_mp)
-                rows = last_m_rows if r_idx == num_mp - 1 else sched.mr
-                cols = last_n_cols if c_idx == num_cols - 1 else nr
-                nv = col_vecs if c_idx < num_cols - 1 else last_vecs
-                w_weight += float(rows * nv)
-                if rows == sched.mr and cols == nr:
-                    w_full += 1.0
-                elif rows == sched.mr:
-                    w_tn += 1.0
-                else:
-                    w_tm += 1.0
+
+            b_f = min(e_idx, full_tiles)
+            if b_f > s_idx:
+                r_f = b_f // num_mp - s_idx // num_mp
+                non_r_f = (b_f - s_idx) - r_f
+            else:
+                r_f = non_r_f = 0
+
+            a_l = max(s_idx, full_tiles)
+            if e_idx > a_l:
+                r_l = e_idx // num_mp - a_l // num_mp
+                non_r_l = (e_idx - a_l) - r_l
+            else:
+                r_l = non_r_l = 0
+
+            w_weight = float(
+                col_vecs * (non_r_f * sched.mr + r_f * last_m_rows)
+                + last_vecs * (non_r_l * sched.mr + r_l * last_m_rows)
+            )
             if w_weight > max_fma_weight:
                 max_fma_weight = w_weight
-                max_full_tiles = w_full
-                max_tail_m_tiles = w_tm
-                max_tail_n_tiles = w_tn
+                w_full = non_r_f + (r_f if m_exact else 0)
+                w_tn = 0
+                w_tm = 0 if m_exact else (r_f + r_l)
+                if n_exact:
+                    w_full += non_r_l + (r_l if m_exact else 0)
+                else:
+                    w_tn += non_r_l + (r_l if m_exact else 0)
+                max_full_tiles = float(w_full)
+                max_tail_m_tiles = float(w_tm)
+                max_tail_n_tiles = float(w_tn)
 
         m_w = min(m, sched.mr * num_mp)
         n_w = min(n, max_cols_touched * nr)
-        unit_cols = 16 if sched.engine == "amx" else lanes
         ideal_weight = float(m) * float(ceildiv(n, unit_cols)) / float(workers)
-        return {
-            "k_w": float(k_w),
-            "m_w": float(m_w),
-            "n_w": float(n_w),
-            "cols_packed": float(min(n, max_cols_touched * nr)),
-            "full_tiles": max_full_tiles,
-            "tail_m_tiles": max_tail_m_tiles,
-            "tail_n_tiles": max_tail_n_tiles,
-            "last_m_rows": float(last_m_rows),
-            "last_n_cols": float(last_n_cols),
-            "imbalance": max(1.0, max_fma_weight / max(1.0, ideal_weight)),
-            "total_tiles": float(num_cols * num_mp),
-        }
+        return _WorkerGeometry(
+            k_w=float(k_w),
+            m_w=float(m_w),
+            n_w=float(n_w),
+            cols_packed=float(min(n, max_cols_touched * nr)),
+            full_tiles=max_full_tiles,
+            tail_m_tiles=max_tail_m_tiles,
+            tail_n_tiles=max_tail_n_tiles,
+            last_m_rows=last_m_rows,
+            last_n_cols=last_n_cols,
+            imbalance=max(1.0, max_fma_weight / max(1.0, ideal_weight)),
+            total_tiles=float(num_cols * num_mp),
+        )
 
     if sched.pack_a == "none" and sched.pm > 1:
         m_w = min(m, ceildiv(m, sched.pm))
@@ -254,19 +332,19 @@ def _assign_busiest_worker(
         corner_tiles = 0.0
 
     ideal_mnk = float(m) * float(n) * float(k) / float(sched.active_workers())
-    return {
-        "k_w": float(k_w),
-        "m_w": float(m_w),
-        "n_w": float(n_w),
-        "cols_packed": float(n_w),
-        "full_tiles": full_tiles,
-        "tail_m_tiles": tail_m_tiles + corner_tiles,
-        "tail_n_tiles": tail_n_tiles,
-        "last_m_rows": float(m_rem if m_rem > 0 else sched.mr),
-        "last_n_cols": float(n_rem if n_rem > 0 else nr),
-        "imbalance": max(1.0, (float(m_w) * float(n_w) * float(k_w)) / max(1.0, ideal_mnk)),
-        "total_tiles": full_tiles + tail_m_tiles + tail_n_tiles + corner_tiles,
-    }
+    return _WorkerGeometry(
+        k_w=float(k_w),
+        m_w=float(m_w),
+        n_w=float(n_w),
+        cols_packed=float(n_w),
+        full_tiles=full_tiles,
+        tail_m_tiles=tail_m_tiles + corner_tiles,
+        tail_n_tiles=tail_n_tiles,
+        last_m_rows=m_rem if m_rem > 0 else sched.mr,
+        last_n_cols=n_rem if n_rem > 0 else nr,
+        imbalance=max(1.0, (float(m_w) * float(n_w) * float(k_w)) / max(1.0, ideal_mnk)),
+        total_tiles=full_tiles + tail_m_tiles + tail_n_tiles + corner_tiles,
+    )
 
 
 def _simd_step_cycles(
@@ -321,71 +399,56 @@ def _simd_step_cycles(
 
 
 def _eval_core_cycles(
-    hw: HardwareSpec,
-    prob: Problem,
-    sched: Schedule,
-    nr: int,
-    lanes: int,
-    k_w: float,
-    k_steps_w: float,
-    k_panels: float,
-    full_tiles: float,
-    tail_m_tiles: float,
-    tail_n_tiles: float,
-    last_m_rows: int,
-    last_n_cols: int,
-    total_tile_calls: float,
-    a_is_packed: bool,
-    a_widens_in_loop: bool,
-    b_widens_in_loop: bool,
+    ctx: _EvalContext, total_tile_calls: float
 ) -> tuple[float, float, float]:
     """Return `(compute_cycles, nonoverlap_cycles, amx_c_store_cycles)` on busiest worker."""
+    hw, prob, sched, g = ctx.hw, ctx.prob, ctx.sched, ctx.geom
     if sched.engine == "amx":
         assert hw.amx is not None
         tm = sched.mr // hw.amx.tile_m
         tn = sched.nr_full_vecs
         t_step_full = float(tm * tn) * hw.amx.tdp_cycles
-        amx_tile_ops = (full_tiles + tail_m_tiles + tail_n_tiles) * k_steps_w * t_step_full
-        c_tile_bytes = float(sched.mr * nr * 4)
+        amx_tile_ops = (g.full_tiles + g.tail_m_tiles + g.tail_n_tiles) * ctx.k_steps_w * t_step_full
+        c_tile_bytes = float(sched.mr * ctx.nr * 4)
         if hw.amx.store_narrow_cy > 0.0:
             epilogue_per_call = (
                 12.0
                 + (float(tm * tn) / 4.0) * hw.amx.store_narrow_cy
-                + ((c_tile_bytes / (lanes * 4.0)) / hw.load_ports + 18.0 if k_panels > 1.0 else 0.0)
+                + ((c_tile_bytes / (ctx.lanes * 4.0)) / hw.load_ports + 18.0 if ctx.k_panels > 1.0 else 0.0)
             )
         else:
             epilogue_per_call = (
                 28.0
                 + float(tm * tn) * (16.0 + 1024.0 / hw.l1.bw_per_core_bpc)
-                + (c_tile_bytes / (lanes * 4.0)) * (2.0 / hw.fma_units + 1.0 / hw.store_ports)
-                + (18.0 if k_panels > 1.0 else 0.0)
+                + (c_tile_bytes / (ctx.lanes * 4.0)) * (2.0 / hw.fma_units + 1.0 / hw.store_ports)
+                + (18.0 if ctx.k_panels > 1.0 else 0.0)
             )
         pad_a_cycles = (
-            float(k_steps_w) * (float(sched.mr * hw.amx.k_elems * 2) / hw.l1.bw_per_core_bpc + 8.0)
-            if (not a_is_packed and prob.m < hw.amx.tile_m)
+            float(ctx.k_steps_w) * (float(sched.mr * hw.amx.k_elems * 2) / hw.l1.bw_per_core_bpc + 8.0)
+            if (not ctx.a_is_packed and prob.m < hw.amx.tile_m)
             else 0.0
         )
         return amx_tile_ops + hw.amx.tile_cfg_cycles + pad_a_cycles, 0.0, total_tile_calls * epilogue_per_call
 
     t_full = _simd_step_cycles(
         hw, prob, sched, sched.mr, sched.nr_full_vecs, sched.nr_half_vecs,
-        a_widens_in_loop, b_widens_in_loop,
+        ctx.a_widens_in_loop, ctx.b_widens_in_loop,
     )
     t_tail_m = (
         _simd_step_cycles(
-            hw, prob, sched, last_m_rows, sched.nr_full_vecs, sched.nr_half_vecs,
-            a_widens_in_loop, b_widens_in_loop,
+            hw, prob, sched, g.last_m_rows, sched.nr_full_vecs, sched.nr_half_vecs,
+            ctx.a_widens_in_loop, ctx.b_widens_in_loop,
         )
-        if tail_m_tiles > 0
+        if g.tail_m_tiles > 0
         else 0.0
     )
-    tail_nv = ceildiv(last_n_cols, lanes)
+    tail_nv = ceildiv(g.last_n_cols, ctx.lanes)
     t_tail_n = (
         _simd_step_cycles(
             hw, prob, sched, sched.mr, tail_nv, 0,
-            a_widens_in_loop, b_widens_in_loop,
+            ctx.a_widens_in_loop, ctx.b_widens_in_loop,
         )
-        if tail_n_tiles > 0
+        if g.tail_n_tiles > 0
         else 0.0
     )
 
@@ -396,54 +459,41 @@ def _eval_core_cycles(
     else:
         base_oh = 18.0
     full_call_oh = base_oh + acc_vecs * (
-        1.0 / hw.store_ports + (1.0 / hw.load_ports if k_panels > 1.0 else 0.0)
+        1.0 / hw.store_ports + (1.0 / hw.load_ports if ctx.k_panels > 1.0 else 0.0)
     )
     if sched.vec_axis == "k":
         full_call_oh += float(sched.mr * sched.nr_full_vecs) * 8.0
-    masked_penalty = 12.0 if (tail_m_tiles > 0 or tail_n_tiles > 0) else 0.0
+    masked_penalty = 12.0 if (g.tail_m_tiles > 0 or g.tail_n_tiles > 0) else 0.0
 
     tile_eff = max(0.5, min(1.0, hw.tile_efficiency_for(sched.compute_dtype)))
     compute_cycles = (
-        k_w * (full_tiles * t_full + tail_m_tiles * t_tail_m + tail_n_tiles * t_tail_n) / tile_eff
+        g.k_w * (g.full_tiles * t_full + g.tail_m_tiles * t_tail_m + g.tail_n_tiles * t_tail_n) / tile_eff
         + total_tile_calls * full_call_oh
-        + k_panels * (tail_m_tiles + tail_n_tiles) * masked_penalty
+        + ctx.k_panels * (g.tail_m_tiles + g.tail_n_tiles) * masked_penalty
     )
 
     load_rate = hw.l1.bw_per_core_bpc / float(hw.vec_bytes)
     if sched.vec_axis == "k":
-        loads_full = float(sched.mr + sched.nr_full_vecs) / float(lanes)
-        loads_tm = float(last_m_rows + sched.nr_full_vecs) / float(lanes)
-        loads_tn = float(sched.mr + tail_nv) / float(lanes)
+        loads_full = float(sched.mr + sched.nr_full_vecs) / float(ctx.lanes)
+        loads_tm = float(g.last_m_rows + sched.nr_full_vecs) / float(ctx.lanes)
+        loads_tn = float(sched.mr + tail_nv) / float(ctx.lanes)
     else:
         loads_full = float(sched.mr + sched.nr_full_vecs + sched.nr_half_vecs)
-        loads_tm = float(last_m_rows + sched.nr_full_vecs + sched.nr_half_vecs)
+        loads_tm = float(g.last_m_rows + sched.nr_full_vecs + sched.nr_half_vecs)
         loads_tn = float(sched.mr + tail_nv)
-    nonoverlap_cycles = k_w * (
-        full_tiles * loads_full + tail_m_tiles * loads_tm + tail_n_tiles * loads_tn
+    nonoverlap_cycles = g.k_w * (
+        g.full_tiles * loads_full + g.tail_m_tiles * loads_tm + g.tail_n_tiles * loads_tn
     ) / load_rate
     return compute_cycles, nonoverlap_cycles, 0.0
 
 
-def _eval_loop_working_sets(
-    sched: Schedule,
-    m: int,
-    nr: int,
-    se: int,
-    a_elem: int,
-    b_elem: int,
-    c_elem: int,
-    m_w: float,
-    n_w: float,
-    k_w: float,
-    cols_packed: float,
-    eff_kc: float,
-    eff_mc: float,
-    eff_nc: float,
-    b_is_packed: bool,
-    eff_l2_b: int,
-    mc_pack_a: bool = False,
-) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float]:
+def _eval_loop_working_sets(ctx: _EvalContext) -> _WorkingSets:
     """Return L1/L2 working sets and unique operand bytes for `sched.loop_order`."""
+    sched, g = ctx.sched, ctx.geom
+    a_elem, b_elem, c_elem = ctx.a_elem, ctx.b_elem, ctx.c_elem
+    eff_kc, eff_mc, eff_nc = ctx.eff_kc, ctx.eff_mc, ctx.eff_nc
+    m_w, n_w, k_w = g.m_w, g.n_w, g.k_w
+
     ws_b_group_l2 = 0.0
     b_slab_bytes = 0.0
     b_panel_bytes = 0.0
@@ -452,33 +502,35 @@ def _eval_loop_working_sets(
     b_reuse_bytes = 0.0
 
     if sched.loop_order == "nc_kc_mc":
-        b_panel_bytes = eff_kc * float(nr * b_elem)
+        b_panel_bytes = eff_kc * float(ctx.nr * b_elem)
         b_slab_raw = eff_kc * min(eff_nc, n_w) * float(b_elem)
-        b_slab_bytes = max(b_panel_bytes, b_slab_raw) if b_is_packed else b_slab_raw
+        b_slab_bytes = max(b_panel_bytes, b_slab_raw) if ctx.b_is_packed else b_slab_raw
         a_panel_bytes = min(m_w, float(sched.mr)) * eff_kc * float(a_elem)
-        c_panel_bytes = min(m_w, float(sched.mr)) * float(nr * c_elem)
+        c_panel_bytes = min(m_w, float(sched.mr)) * float(ctx.nr * c_elem)
         c_strip_bytes = min(m_w, float(sched.mr)) * min(eff_nc, n_w) * float(c_elem)
         b_reuse_bytes = (
             b_slab_bytes
-            if (m_w > sched.mr and eff_nc > nr and min(eff_nc, n_w) > nr)
+            if (m_w > sched.mr and eff_nc > ctx.nr and min(eff_nc, n_w) > ctx.nr)
             else b_panel_bytes
         )
-        b_src_stream = eff_kc * min(eff_nc, n_w) * float(se) if b_is_packed else 0.0
+        b_src_stream = eff_kc * min(eff_nc, n_w) * float(ctx.se) if ctx.b_is_packed else 0.0
         a_mc_bytes = min(m_w, eff_mc) * eff_kc * float(a_elem)
         if sched.sweep_order == "b_panel_major":
             ws_b_l1 = b_panel_bytes + a_panel_bytes
             ws_b_l2 = b_panel_bytes + a_panel_bytes + c_panel_bytes
             ws_a_l1 = a_mc_bytes + b_panel_bytes
             ws_a_l2 = ws_a_l1
+            a_self = a_mc_bytes
         else:
             ws_a_l1 = a_panel_bytes + b_panel_bytes
             ws_a_l2 = a_panel_bytes + b_reuse_bytes
             ws_b_l1 = b_reuse_bytes + a_panel_bytes
             ws_b_l2 = b_reuse_bytes + a_panel_bytes + c_strip_bytes
-        if sched.pack_a in ("per_worker", "widen_per_worker") and not mc_pack_a:
-            b_all_stream = eff_kc * n_w * float(se) if b_is_packed else 0.0
+            a_self = a_panel_bytes
+        if sched.pack_a in ("per_worker", "widen_per_worker") and not ctx.mc_pack_a:
+            b_all_stream = eff_kc * n_w * float(ctx.se) if ctx.b_is_packed else 0.0
             ws_c_l2 = m_w * n_w * float(c_elem) + m_w * eff_kc * float(a_elem) + b_slab_bytes + b_all_stream
-        elif mc_pack_a:
+        elif ctx.mc_pack_a:
             ws_c_l2 = m_w * min(eff_nc, n_w) * float(c_elem) + a_mc_bytes + b_slab_bytes + b_src_stream
         else:
             ws_c_l2 = m_w * min(eff_nc, n_w) * float(c_elem) + m_w * eff_kc * float(a_elem) + b_slab_bytes + b_src_stream
@@ -487,288 +539,264 @@ def _eval_loop_working_sets(
 
     elif sched.loop_order == "mc_kc_nc":
         a_strip_bytes = float(sched.mr) * eff_kc * float(a_elem)
-        ws_a_l1 = a_strip_bytes + float(nr) * eff_kc * float(b_elem)
+        ws_a_l1 = a_strip_bytes + float(ctx.nr) * eff_kc * float(b_elem)
         ws_a_l2 = ws_a_l1
         ws_b_l1 = eff_kc * n_w * float(b_elem) + a_strip_bytes
         ws_b_l2 = ws_b_l1 + float(sched.mr) * n_w * float(c_elem)
         ws_c_l2 = float(sched.mr) * n_w * float(c_elem) + eff_kc * n_w * float(b_elem)
+        a_self = a_strip_bytes
         a_unique_bytes = m_w * k_w * float(a_elem)
         b_unique_bytes = k_w * n_w * float(b_elem)
 
     elif sched.loop_order == "kc_mc_nc":
         chunk_b_bytes = eff_kc * eff_nc * float(b_elem)
-        ws_a_l1 = m_w * eff_kc * float(a_elem) + float(nr) * eff_kc * float(b_elem)
-        ws_a_l2 = m_w * eff_kc * float(a_elem) + chunk_b_bytes
+        a_self = m_w * eff_kc * float(a_elem)
+        ws_a_l1 = a_self + float(ctx.nr) * eff_kc * float(b_elem)
+        ws_a_l2 = a_self + chunk_b_bytes
         ws_b_l1 = chunk_b_bytes + float(sched.mr) * eff_kc * float(a_elem)
         ws_b_l2 = ws_b_l1
-        if m_w <= sched.mr and (b_is_packed or eff_l2_b >= chunk_b_bytes):
-            ws_b_l2 = float(sched.mr) * float(nr) * float(b_elem)
-            ws_a_l2 = m_w * eff_kc * float(a_elem)
+        if m_w <= sched.mr and (ctx.b_is_packed or ctx.eff_l2_b >= chunk_b_bytes):
+            ws_b_l2 = float(sched.mr) * float(ctx.nr) * float(b_elem)
+            ws_a_l2 = a_self
         ws_c_l2 = m_w * n_w * float(c_elem) + chunk_b_bytes
         a_unique_bytes = m_w * k_w * float(a_elem)
         b_unique_bytes = k_w * n_w * float(b_elem)
 
     elif sched.loop_order == "grid2d_col":
-        b_col_bytes = eff_kc * float(nr * b_elem)
+        b_col_bytes = eff_kc * float(ctx.nr * b_elem)
         ws_b_l1 = b_col_bytes
         ws_b_l2 = b_col_bytes + float(sched.mr) * eff_kc * float(a_elem)
-        ws_a_l1 = float(m) * eff_kc * float(a_elem) + b_col_bytes
+        a_self = float(ctx.prob.m) * eff_kc * float(a_elem)
+        ws_a_l1 = a_self + b_col_bytes
         ws_a_l2 = ws_a_l1
         ws_c_l2 = float(m_w) * float(n_w) * float(c_elem) + b_col_bytes
         a_unique_bytes = float(m_w) * k_w * float(a_elem)
-        b_unique_bytes = k_w * cols_packed * float(b_elem)
+        b_unique_bytes = k_w * g.cols_packed * float(b_elem)
 
     else:
         b_group_bytes = eff_kc * eff_nc * float(b_elem)
-        b_panel_bytes = eff_kc * float(nr * b_elem)
+        b_panel_bytes = eff_kc * float(ctx.nr * b_elem)
         a_block_bytes = eff_mc * eff_kc * float(a_elem)
+        a_self = a_block_bytes
         ws_b_l1 = b_panel_bytes + float(sched.mr) * eff_kc * float(a_elem)
         ws_b_l2 = b_panel_bytes + a_block_bytes
         ws_b_group_l2 = b_group_bytes + a_block_bytes
         ws_a_l1 = a_block_bytes + b_panel_bytes
         ws_a_l2 = a_block_bytes + b_group_bytes
         ws_c_l2 = eff_mc * eff_nc * float(c_elem) + a_block_bytes
-        a_unique_bytes = float(m_w) * k_w * float(a_elem) * max(1.0, cols_packed / max(float(nr), eff_nc))
-        b_unique_bytes = k_w * cols_packed * float(b_elem)
+        a_unique_bytes = float(m_w) * k_w * float(a_elem) * max(1.0, g.cols_packed / max(float(ctx.nr), eff_nc))
+        b_unique_bytes = k_w * g.cols_packed * float(b_elem)
 
-    return (
-        ws_a_l1, ws_a_l2, ws_b_l1, ws_b_l2, ws_b_group_l2, ws_c_l2,
-        a_unique_bytes, b_unique_bytes, b_slab_bytes, b_panel_bytes, a_panel_bytes,
-        b_src_stream, b_reuse_bytes,
+    if sched.engine == "amx" and not ctx.a_is_packed:
+        a_once_amx = float(m_w) * k_w * float(ctx.se)
+        a_unique_bytes = a_once_amx * (1.0 + max(0.0, ctx.amx_groups - 1.0) * ctx.amx_miss_a_grp)
+
+    return _WorkingSets(
+        ws_a_l1=ws_a_l1,
+        ws_a_l2=ws_a_l2,
+        ws_b_l1=ws_b_l1,
+        ws_b_l2=ws_b_l2,
+        ws_b_group_l2=ws_b_group_l2,
+        ws_c_l2=ws_c_l2,
+        a_self=a_self,
+        a_unique_bytes=a_unique_bytes,
+        b_unique_bytes=b_unique_bytes,
+        b_slab_bytes=b_slab_bytes,
+        b_panel_bytes=b_panel_bytes,
+        a_panel_bytes=a_panel_bytes,
+        b_src_stream=b_src_stream,
+        b_reuse_bytes=b_reuse_bytes,
     )
 
 
 def _eval_pack_a(
-    hw: HardwareSpec,
-    prob: Problem,
-    sched: Schedule,
-    active: int,
-    se: int,
-    ce: int,
-    m_w: float,
-    k_w: float,
-    eff_kc: float,
-    k_panels: float,
-    src_stride_a: int,
-    src_bw: float,
-    in_l2_warm: bool,
-    amx_groups: float = 1.0,
-    amx_miss_a_grp: float = 0.0,
-    eff_mc: float = 0.0,
-    chunk_passes: float = 1.0,
-    mc_pack_a: bool = False,
-    b_slab_bytes: float = 0.0,
-    n_w: float = 0.0,
-    eff_nc: float = 0.0,
-    c_elem: int = 0,
-    l2_knee: float = 0.7,
+    ctx: _EvalContext, ws: _WorkingSets, chunk_passes: float
 ) -> tuple[float, float]:
+    hw, prob, sched, g = ctx.hw, ctx.prob, ctx.sched, ctx.geom
     if sched.pack_a in ("per_worker", "widen_per_worker"):
-        if sched.engine == "amx":
-            # `_emit_amx` packs one MR x eff_kc panel inside each column group loop.
-            pa_lines_once = (float(m_w) * k_w * float(se)) / LINE_BYTES
-            pa_lines = pa_lines_once * amx_groups
-            a_panel_bytes = float(sched.mr) * eff_kc * float(ce)
-            spill_l3 = _miss_fraction(a_panel_bytes, float(hw.l2.capacity_bytes), 0.7)
-            dst_bw_a = hw.l2.bw_per_core_bpc * (1.0 - spill_l3) + hw.l3.effective_bw_bpc(active) * spill_l3
-            far_groups = (0.0 if in_l2_warm else 1.0) + max(0.0, amx_groups - 1.0) * amx_miss_a_grp
-            near_groups = max(0.0, amx_groups - far_groups)
+        pa_lines_once = (float(g.m_w) * g.k_w * float(ctx.se)) / LINE_BYTES
+        is_amx = sched.engine == "amx"
+        if is_amx:
+            passes = ctx.amx_groups
+            a_panel_bytes = float(sched.mr) * ctx.eff_kc * float(ctx.ce)
+            inter_pass_miss = ctx.amx_miss_a_grp
+            tlb_rows = float(g.m_w)
             alu_per_line = 3.5 if sched.pack_a == "widen_per_worker" else 14.0
-            tlb_a_pack = (
-                _tlb_miss_cycles(
-                    hw,
-                    float(m_w),
-                    amx_groups * k_panels * float(m_w) * max(1.0, (eff_kc * float(se)) / float(hw.tlb.page_bytes)),
-                    l1_overlap=0.2,
-                )
-                if (src_stride_a >= hw.tlb.page_bytes and sched.pack_a == "per_worker")
-                else 0.0
+        elif ctx.mc_pack_a:
+            passes = chunk_passes
+            a_panel_bytes = ctx.eff_mc * ctx.eff_kc * float(ctx.ce)
+            ws_a_chunk = (
+                float(g.m_w) * g.k_w * float(ctx.se)
+                + ws.b_slab_bytes
+                + float(g.m_w) * min(ctx.eff_nc, g.n_w) * float(ctx.c_elem)
             )
-            cycles = (
-                pa_lines_once * far_groups * (LINE_BYTES / src_bw)
-                + pa_lines_once * near_groups * (LINE_BYTES / hw.l2.bw_per_core_bpc)
-                + pa_lines * (LINE_BYTES / dst_bw_a + alu_per_line)
-                + tlb_a_pack
-            )
-            return cycles, pa_lines_once * LINE_BYTES * (far_groups + amx_groups * spill_l3)
+            inter_pass_miss = _miss_fraction(ws_a_chunk, float(hw.l2.capacity_bytes), ctx.l2_knee)
+            tlb_rows = ctx.eff_mc
+            alu_per_line = 3.5 if sched.pack_a == "widen_per_worker" else 5.5
+        else:
+            passes = 1.0
+            a_panel_bytes = float(g.m_w) * ctx.eff_kc * float(ctx.ce)
+            inter_pass_miss = 0.0
+            tlb_rows = float(g.m_w)
+            alu_per_line = 3.5 if sched.pack_a == "widen_per_worker" else 5.5
 
-        alu_per_line = 3.5 if sched.pack_a == "widen_per_worker" else 5.5
-        if mc_pack_a:
-            pa_lines_once = (float(m_w) * k_w * float(se)) / LINE_BYTES
-            pa_lines = pa_lines_once * chunk_passes
-            a_panel_bytes = eff_mc * eff_kc * float(ce)
-            spill_l3 = _miss_fraction(a_panel_bytes, float(hw.l2.capacity_bytes), 0.7)
-            dst_bw_a = hw.l2.bw_per_core_bpc * (1.0 - spill_l3) + hw.l3.effective_bw_bpc(active) * spill_l3
-            ws_a_chunk = float(m_w) * k_w * float(se) + b_slab_bytes + float(m_w) * min(eff_nc, n_w) * float(c_elem)
-            miss_a_chunk = _miss_fraction(ws_a_chunk, float(hw.l2.capacity_bytes), l2_knee)
-            far_chunks = (0.0 if in_l2_warm else 1.0) + max(0.0, chunk_passes - 1.0) * miss_a_chunk
-            near_chunks = max(0.0, chunk_passes - far_chunks)
-            tlb_a_pack = (
-                _tlb_miss_cycles(
-                    hw,
-                    eff_mc,
-                    chunk_passes * k_panels * float(m_w) * max(1.0, (eff_kc * float(se)) / float(hw.tlb.page_bytes)),
-                    l1_overlap=0.2,
-                )
-                if (src_stride_a >= hw.tlb.page_bytes and sched.pack_a == "per_worker")
-                else 0.0
-            )
-            cycles = (
-                pa_lines_once * far_chunks * (LINE_BYTES / src_bw)
-                + pa_lines_once * near_chunks * (LINE_BYTES / hw.l2.bw_per_core_bpc)
-                + pa_lines * (LINE_BYTES / dst_bw_a + alu_per_line)
-                + tlb_a_pack
-            )
-            return cycles, pa_lines_once * LINE_BYTES * (far_chunks + chunk_passes * spill_l3)
-
-        pa_lines = (float(m_w) * k_w * float(se)) / LINE_BYTES
-        a_panel_bytes = float(m_w) * eff_kc * float(ce)
         spill_l3 = _miss_fraction(a_panel_bytes, float(hw.l2.capacity_bytes), 0.7)
-        dst_bw_a = hw.l2.bw_per_core_bpc * (1.0 - spill_l3) + hw.l3.effective_bw_bpc(active) * spill_l3
+        dst_bw_a = (
+            hw.l2.bw_per_core_bpc * (1.0 - spill_l3)
+            + hw.l3.effective_bw_bpc(ctx.active) * spill_l3
+        )
+        far_passes = (0.0 if ctx.in_l2_warm else 1.0) + max(0.0, passes - 1.0) * inter_pass_miss
+        near_passes = max(0.0, passes - far_passes)
         tlb_a_pack = (
             _tlb_miss_cycles(
                 hw,
-                float(m_w),
-                k_panels * float(m_w) * max(1.0, (eff_kc * float(se)) / float(hw.tlb.page_bytes)),
+                tlb_rows,
+                passes * ctx.k_panels * float(g.m_w) * max(1.0, (ctx.eff_kc * float(ctx.se)) / float(hw.tlb.page_bytes)),
                 l1_overlap=0.2,
             )
-            if (src_stride_a >= hw.tlb.page_bytes and sched.pack_a == "per_worker")
+            if (ctx.src_stride_a >= hw.tlb.page_bytes and sched.pack_a == "per_worker")
             else 0.0
         )
-        cycles = pa_lines * (LINE_BYTES / src_bw + LINE_BYTES / dst_bw_a + alu_per_line) + tlb_a_pack
-        return cycles, (0.0 if in_l2_warm else pa_lines * LINE_BYTES * (1.0 + spill_l3))
+        if not is_amx and not ctx.mc_pack_a:
+            cycles = (
+                pa_lines_once * (LINE_BYTES / ctx.src_bw + LINE_BYTES / dst_bw_a + alu_per_line)
+                + tlb_a_pack
+            )
+            l3_bytes = 0.0 if ctx.in_l2_warm else pa_lines_once * LINE_BYTES * (1.0 + spill_l3)
+            return cycles, l3_bytes
+        cycles = (
+            pa_lines_once * far_passes * (LINE_BYTES / ctx.src_bw)
+            + pa_lines_once * near_passes * (LINE_BYTES / hw.l2.bw_per_core_bpc)
+            + pa_lines_once * passes * (LINE_BYTES / dst_bw_a + alu_per_line)
+            + tlb_a_pack
+        )
+        return cycles, pa_lines_once * LINE_BYTES * (far_passes + passes * spill_l3)
+
     if sched.pack_a in ("shared", "widen_shared"):
-        pa_lines = (float(prob.m) * float(prob.k) * float(se)) / LINE_BYTES / float(active)
-        pa_worker_bytes = (float(prob.m) * float(prob.k) * float(ce)) / float(active)
+        pa_lines = (float(prob.m) * float(prob.k) * float(ctx.se)) / LINE_BYTES / float(ctx.active)
+        pa_worker_bytes = (float(prob.m) * float(prob.k) * float(ctx.ce)) / float(ctx.active)
         spill_l3 = _miss_fraction(pa_worker_bytes, float(hw.l2.capacity_bytes), 0.7)
-        dst_bw_a = hw.l2.bw_per_core_bpc * (1.0 - spill_l3) + hw.l3.effective_bw_bpc(active) * spill_l3
+        dst_bw_a = (
+            hw.l2.bw_per_core_bpc * (1.0 - spill_l3)
+            + hw.l3.effective_bw_bpc(ctx.active) * spill_l3
+        )
         alu_per_line = 2.0 if sched.pack_a == "widen_shared" else 5.0
-        cycles = pa_lines * (LINE_BYTES / src_bw + LINE_BYTES / dst_bw_a + alu_per_line)
-        return cycles, (0.0 if in_l2_warm else pa_lines * LINE_BYTES * (1.0 + spill_l3))
+        cycles = pa_lines * (LINE_BYTES / ctx.src_bw + LINE_BYTES / dst_bw_a + alu_per_line)
+        return cycles, (0.0 if ctx.in_l2_warm else pa_lines * LINE_BYTES * (1.0 + spill_l3))
     return 0.0, 0.0
 
 
 def _eval_pack_b(
-    hw: HardwareSpec,
-    prob: Problem,
-    sched: Schedule,
-    active: int,
-    se: int,
-    a_elem: int,
-    b_elem: int,
-    c_elem: int,
-    m_w: float,
-    n_w: float,
-    k_w: float,
-    cols_packed: float,
-    eff_kc: float,
-    eff_nc: float,
-    k_panels: float,
-    src_stride_b: int,
-    src_bw: float,
-    in_l2_warm: bool,
-    p_l3_backing: float,
-    p_dram_backing: float,
-    l2_knee: float,
-    compute_cycles: float,
-    nr: int = 0,
+    ctx: _EvalContext, compute_cycles: float
 ) -> tuple[float, float, float, float]:
+    hw, prob, sched, g = ctx.hw, ctx.prob, ctx.sched, ctx.geom
     pack_b_cycles = 0.0
     pack_b_l3_bytes = 0.0
     pb_lines = 0.0
     alu_b = 2.0
     num_row_hops = 0.0
+    row_hop_tlb = 0.0
     n, k = prob.n, prob.k
 
-    if sched.pack_b in ("per_worker_panel", "per_worker_group", "shared_all", "widen_shared", "widen_per_worker", "transpose_cols"):
+    if sched.pack_b in (
+        "per_worker_panel",
+        "per_worker_group",
+        "shared_all",
+        "widen_shared",
+        "widen_per_worker",
+        "transpose_cols",
+    ):
         if sched.pack_b in ("shared_all", "widen_shared"):
-            pb_bytes = float(k) * float(n) * float(se) / float(active)
+            pb_bytes = float(k) * float(n) * float(ctx.se) / float(ctx.active)
         elif sched.pack_b == "widen_per_worker":
-            pb_bytes = float(k_w) * float(n) * float(se)
+            pb_bytes = float(g.k_w) * float(n) * float(ctx.se)
         elif sched.pack_b == "transpose_cols":
-            pb_bytes = float(k_w) * float(n) * float(se) / float(active)
+            pb_bytes = float(g.k_w) * float(n) * float(ctx.se) / float(ctx.active)
         else:
-            pb_bytes = k_w * cols_packed * float(se)
+            pb_bytes = g.k_w * g.cols_packed * float(ctx.se)
         pb_lines = pb_bytes / LINE_BYTES
         alu_b = 5.0 if sched.engine == "amx" else 2.0
         if sched.engine == "amx" and hw.amx is not None and hw.amx.pack_b_cy_per_line > 0.0:
             alu_b = max(1.0, hw.amx.pack_b_cy_per_line - 2.0 * LINE_BYTES / hw.l2.bw_per_core_bpc)
-        strip_w_bytes = float(eff_nc * se) if sched.pack_b == "per_worker_group" else float(min(int(n_w), sched.nc) * se)
-        if sched.engine == "amx" and sched.pack_b == "per_worker_group" and nr > 0:
-            g_panels = max(1, int(round(eff_nc)) // nr)
+        strip_w_bytes = (
+            float(ctx.eff_nc * ctx.se)
+            if sched.pack_b == "per_worker_group"
+            else float(min(int(g.n_w), sched.nc) * ctx.se)
+        )
+        if sched.engine == "amx" and sched.pack_b == "per_worker_group" and ctx.nr > 0:
+            g_panels = max(1, int(round(ctx.eff_nc)) // ctx.nr)
             n_sub = ceildiv(g_panels, 8)
-            strip_w_bytes = (eff_nc / float(n_sub)) * float(se)
+            strip_w_bytes = (ctx.eff_nc / float(n_sub)) * float(ctx.se)
         if sched.pack_b in ("shared_all", "widen_shared", "widen_per_worker"):
-            strip_w_bytes = float(n * se)
+            strip_w_bytes = float(n * ctx.se)
         lines_per_row_hop = max(1.0, strip_w_bytes / LINE_BYTES)
-        row_passes = max(1.0, pb_lines / lines_per_row_hop / max(1.0, k_w))
-        num_row_hops = k_w * row_passes
+        row_passes = max(1.0, pb_lines / lines_per_row_hop / max(1.0, g.k_w))
+        num_row_hops = g.k_w * row_passes
         row_hop_tlb = (
-            _tlb_miss_cycles(hw, eff_kc, num_row_hops, l1_overlap=0.2)
-            if src_stride_b >= hw.tlb.page_bytes
+            _tlb_miss_cycles(hw, ctx.eff_kc, num_row_hops, l1_overlap=0.2)
+            if ctx.src_stride_b >= hw.tlb.page_bytes
             else 0.0
         )
         row_stream_mult = 2.0 if sched.engine == "amx" else 1.0
         hop_latency = (
             (hw.l3.latency_cycles * 0.22 * row_stream_mult / lines_per_row_hop)
-            if src_stride_b >= hw.tlb.page_bytes
+            if ctx.src_stride_b >= hw.tlb.page_bytes
             else 0.0
         )
-        slab_bytes_b = eff_kc * min(eff_nc, n_w) * float(se)
+        slab_bytes_b = ctx.eff_kc * min(ctx.eff_nc, g.n_w) * float(ctx.se)
         b_spill = (
-            _miss_fraction(slab_bytes_b, float(hw.l2.capacity_bytes), l2_knee)
+            _miss_fraction(slab_bytes_b, float(hw.l2.capacity_bytes), ctx.l2_knee)
             if sched.pack_b in ("per_worker_panel", "per_worker_group")
             else 0.0
         )
-        dst_bw_b = hw.l2.bw_per_core_bpc * (1.0 - b_spill) + hw.l3.effective_bw_bpc(active) * b_spill
+        dst_bw_b = (
+            hw.l2.bw_per_core_bpc * (1.0 - b_spill)
+            + hw.l3.effective_bw_bpc(ctx.active) * b_spill
+        )
         pack_b_cycles = pb_lines * (
-            LINE_BYTES / src_bw + LINE_BYTES / dst_bw_b + alu_b + hop_latency
+            LINE_BYTES / ctx.src_bw + LINE_BYTES / dst_bw_b + alu_b + hop_latency
         ) + row_hop_tlb
         if (
             hw.dram.hop_cycles > 0.0
             and hw.l3.hop_cycles > 0.0
-            and src_stride_b >= hw.tlb.page_bytes
-            and strip_w_bytes < float(src_stride_b)
-            and not in_l2_warm
+            and ctx.src_stride_b >= hw.tlb.page_bytes
+            and strip_w_bytes < float(ctx.src_stride_b)
+            and not ctx.in_l2_warm
         ):
-            hop_cost = p_l3_backing * _row_hop_cycles(
-                hw.l3, lines_per_row_hop, hw.l3.effective_bw_bpc(active), active, hw.cores
-            ) + p_dram_backing * _row_hop_cycles(
-                hw.dram, lines_per_row_hop, hw.dram.effective_bw_bpc(active), active, hw.cores
+            hop_cost = ctx.p_l3_backing * _row_hop_cycles(
+                hw.l3, lines_per_row_hop, hw.l3.effective_bw_bpc(ctx.active), ctx.active, hw.cores
+            ) + ctx.p_dram_backing * _row_hop_cycles(
+                hw.dram, lines_per_row_hop, hw.dram.effective_bw_bpc(ctx.active), ctx.active, hw.cores
             )
             pack_b_cycles = num_row_hops * hop_cost + pb_lines * (LINE_BYTES / dst_bw_b + alu_b)
-        if not in_l2_warm:
+        if not ctx.in_l2_warm:
             pack_b_l3_bytes = pb_lines * LINE_BYTES * (1.0 + b_spill)
 
     pf_b_xfer_bytes = 0.0
     pf_load_cycles = 0.0
-    if (
-        sched.sw_prefetch_b
-        and sched.engine == "simd"
-        and sched.pack_b == "per_worker_panel"
-        and sched.loop_order == "nc_kc_mc"
-    ):
-        n_chunks_w = max(1.0, float(ceildiv(int(round(n_w)), max(1, int(round(eff_nc))))))
-        slabs_per_worker = k_panels * n_chunks_w
+    if ctx.pfl > 0:
+        n_chunks_w = max(1.0, float(ceildiv(int(round(g.n_w)), max(1, int(round(ctx.eff_nc))))))
+        slabs_per_worker = ctx.k_panels * n_chunks_w
         pf_next_frac = (slabs_per_worker - 1.0) / slabs_per_worker if slabs_per_worker > 1.0 else 0.0
-        if pack_b_l3_bytes > 0.0:
-            if slabs_per_worker <= 1.0:
-                held = 0.0
-            else:
-                slab_bytes = eff_kc * eff_nc * float(b_elem)
-                a_rows = (
-                    float(min(int(m_w), max(sched.mr, sched.mc)))
-                    if (sched.mc < prob.m and (sched.sweep_order == "b_panel_major" or _is_mc_pack_a(prob, sched)))
-                    else float(m_w)
-                )
-                sweep_l2_bytes = slab_bytes + a_rows * eff_kc * float(a_elem) + float(m_w) * min(eff_nc, n_w) * float(c_elem)
-                cap_held = 1.0 - _miss_fraction(sweep_l2_bytes + slab_bytes, float(hw.l2.capacity_bytes), l2_knee)
-                slab_compute_cy = compute_cycles / slabs_per_worker
-                pf_lat_cy = p_l3_backing * hw.l3.latency_cycles + p_dram_backing * hw.dram.latency_cycles
-                lat_cover = min(1.0, slab_compute_cy / max(1.0, 2.0 * pf_lat_cy))
-                held = pf_next_frac * cap_held * lat_cover
-                if src_stride_b >= hw.tlb.page_bytes:
-                    held = min(held, 0.25)
+        if pack_b_l3_bytes > 0.0 and slabs_per_worker > 1.0:
+            slab_bytes = ctx.eff_kc * ctx.eff_nc * float(ctx.b_elem)
+            a_rows = (
+                float(min(int(g.m_w), max(sched.mr, sched.mc)))
+                if (sched.mc < prob.m and (sched.sweep_order == "b_panel_major" or ctx.mc_pack_a))
+                else float(g.m_w)
+            )
+            sweep_l2_bytes = (
+                slab_bytes
+                + a_rows * ctx.eff_kc * float(ctx.a_elem)
+                + float(g.m_w) * min(ctx.eff_nc, g.n_w) * float(ctx.c_elem)
+            )
+            cap_held = 1.0 - _miss_fraction(sweep_l2_bytes + slab_bytes, float(hw.l2.capacity_bytes), ctx.l2_knee)
+            slab_compute_cy = compute_cycles / slabs_per_worker
+            pf_lat_cy = ctx.p_l3_backing * hw.l3.latency_cycles + ctx.p_dram_backing * hw.dram.latency_cycles
+            lat_cover = min(1.0, slab_compute_cy / max(1.0, 2.0 * pf_lat_cy))
+            held = pf_next_frac * cap_held * lat_cover
+            if ctx.src_stride_b >= hw.tlb.page_bytes:
+                held = min(held, 0.25)
             l2_copy_cycles = (
                 pb_lines * (2.0 * LINE_BYTES / hw.l2.bw_per_core_bpc + alu_b)
                 + num_row_hops * hw.l2.latency_cycles
@@ -777,94 +805,63 @@ def _eval_pack_b(
             pack_b_cycles = (1.0 - held) * pack_b_cycles + held * l2_copy_cycles
             pf_b_xfer_bytes = held * pb_lines * LINE_BYTES
         if pf_next_frac > 0.0:
-            pf_load_cycles = pf_next_frac * (k_w * cols_packed * float(se) / LINE_BYTES / hw.load_ports)
+            pf_load_cycles = pf_next_frac * (g.k_w * g.cols_packed * float(ctx.se) / LINE_BYTES / hw.load_ports)
 
     return pack_b_cycles, pack_b_l3_bytes, pf_b_xfer_bytes, pf_load_cycles
 
 
-def _eval_tlb_cycles(
-    hw: HardwareSpec,
-    prob: Problem,
-    sched: Schedule,
-    se: int,
-    nr: int,
-    m_w: float,
-    n_w: float,
-    cols_packed: float,
-    eff_kc: float,
-    eff_mc: float,
-    eff_nc: float,
-    k_panels: float,
-    stride_a: int,
-    stride_b: int,
-    a_is_packed: bool,
-    b_is_packed: bool,
-    strided_b_conflict_cycles: float,
-) -> float:
+def _eval_tlb_cycles(ctx: _EvalContext, strided_b_conflict_cycles: float) -> float:
+    hw, prob, sched, g = ctx.hw, ctx.prob, ctx.sched, ctx.geom
     tlb_cycles = strided_b_conflict_cycles
-    if not a_is_packed and stride_a >= hw.tlb.page_bytes:
-        rows_active_a = float(min(prob.m, int(eff_mc) if sched.loop_order == "grid2d_rowblock" else int(m_w)))
-        pages_a = rows_active_a * max(1.0, (eff_kc * float(se)) / float(hw.tlb.page_bytes))
+    if not ctx.a_is_packed and ctx.stride_a >= hw.tlb.page_bytes:
+        rows_active_a = float(min(prob.m, int(ctx.eff_mc) if sched.loop_order == "grid2d_rowblock" else int(g.m_w)))
+        pages_a = rows_active_a * max(1.0, (ctx.eff_kc * float(ctx.se)) / float(hw.tlb.page_bytes))
         n_panels_reuse = (
-            max(1.0, cols_packed / max(float(nr), eff_nc))
+            max(1.0, g.cols_packed / max(float(ctx.nr), ctx.eff_nc))
             if sched.loop_order == "grid2d_rowblock"
-            else max(1.0, n_w / float(nr))
+            else max(1.0, g.n_w / float(ctx.nr))
         )
-        a_panel_switches = k_panels * n_panels_reuse * max(1.0, rows_active_a / float(sched.mr))
+        a_panel_switches = ctx.k_panels * n_panels_reuse * max(1.0, rows_active_a / float(sched.mr))
         tlb_cycles += _tlb_miss_cycles(hw, pages_a, a_panel_switches)
 
-    if not b_is_packed and stride_b >= hw.tlb.page_bytes:
-        pages_b = eff_kc * max(1.0, (float(nr) * float(se)) / float(hw.tlb.page_bytes))
-        m_sweeps_b = max(1.0, m_w / float(sched.mr))
-        b_steps = k_panels * m_sweeps_b * max(1.0, n_w / float(nr)) * eff_kc
+    if not ctx.b_is_packed and ctx.stride_b >= hw.tlb.page_bytes:
+        pages_b = ctx.eff_kc * max(1.0, (float(ctx.nr) * float(ctx.se)) / float(hw.tlb.page_bytes))
+        m_sweeps_b = max(1.0, g.m_w / float(sched.mr))
+        b_steps = ctx.k_panels * m_sweeps_b * max(1.0, g.n_w / float(ctx.nr)) * ctx.eff_kc
         tlb_cycles += _tlb_miss_cycles(hw, pages_b, b_steps)
-    elif not b_is_packed and stride_b > 0:
-        pages_b = (eff_kc * float(stride_b)) / float(hw.tlb.page_bytes)
+    elif not ctx.b_is_packed and ctx.stride_b > 0:
+        pages_b = (ctx.eff_kc * float(ctx.stride_b)) / float(hw.tlb.page_bytes)
         if pages_b > hw.tlb.l1_entries:
-            m_sweeps_b = max(1.0, m_w / float(sched.mr))
-            b_page_cross = k_panels * m_sweeps_b * max(1.0, n_w / float(nr)) * pages_b
+            m_sweeps_b = max(1.0, g.m_w / float(sched.mr))
+            b_page_cross = ctx.k_panels * m_sweeps_b * max(1.0, g.n_w / float(ctx.nr)) * pages_b
             tlb_cycles += _tlb_miss_cycles(hw, pages_b, b_page_cross, l1_overlap=0.20)
 
-    if sched.grid_2d and (prob.m * prob.n * se) > hw.l2.capacity_bytes and sched.loop_order == "grid2d_col":
-        if prob.n * se >= hw.tlb.page_bytes:
+    if sched.grid_2d and (prob.m * prob.n * ctx.se) > hw.l2.capacity_bytes and sched.loop_order == "grid2d_col":
+        if prob.n * ctx.se >= hw.tlb.page_bytes:
             pages_c = float(prob.m) * float(sched.mr) * 0.25
-            c_steps = (float(m_w) / float(sched.mr)) * max(1.0, cols_packed / float(nr))
+            c_steps = (float(g.m_w) / float(sched.mr)) * max(1.0, g.cols_packed / float(ctx.nr))
             tlb_cycles += _tlb_miss_cycles(hw, pages_c, c_steps)
     return tlb_cycles
 
 
-def _eval_reduce_narrow(
-    hw: HardwareSpec,
-    prob: Problem,
-    sched: Schedule,
-    active: int,
-    lanes: int,
-    se: int,
-    c_elem: int,
-    m_w: float,
-    n_w: float,
-    k_panels: float,
-    in_l2_footprint: bool,
-    far_bw: float,
-    l2_knee: float,
-    amx_c_store_cycles: float,
-) -> float:
+def _eval_reduce_narrow(ctx: _EvalContext, amx_c_store_cycles: float) -> float:
+    hw, prob, sched, g = ctx.hw, ctx.prob, ctx.sched, ctx.geom
     reduce_narrow_cycles = 0.0
     if sched.pk > 1:
-        mn_per_worker = float(prob.m * prob.n) / float(active)
-        red_bytes = float(sched.pk - 1 + 2) * mn_per_worker * float(c_elem)
-        red_bw = hw.l2.effective_bw_bpc(active) if in_l2_footprint else far_bw
-        reduce_narrow_cycles = red_bytes / red_bw + (mn_per_worker / float(lanes)) / hw.fma_units
+        mn_per_worker = float(prob.m * prob.n) / float(ctx.active)
+        red_bytes = float(sched.pk - 1 + 2) * mn_per_worker * float(ctx.c_elem)
+        red_bw = hw.l2.effective_bw_bpc(ctx.active) if ctx.in_l2_footprint else ctx.far_bw
+        reduce_narrow_cycles = red_bytes / red_bw + (mn_per_worker / float(ctx.lanes)) / hw.fma_units
     elif sched.stage_c_f32 or (sched.pack_a == "widen_shared" and prob.storage_dtype != sched.compute_dtype):
-        mn_per_worker = float(prob.m * prob.n) / float(active)
-        nar_bytes = mn_per_worker * float(4 + se)
-        nar_bw = hw.l2.effective_bw_bpc(active) if in_l2_footprint else far_bw
+        mn_per_worker = float(prob.m * prob.n) / float(ctx.active)
+        nar_bytes = mn_per_worker * float(4 + ctx.se)
+        nar_bw = hw.l2.effective_bw_bpc(ctx.active) if ctx.in_l2_footprint else ctx.far_bw
         reduce_narrow_cycles = nar_bytes / nar_bw
 
     if sched.engine == "amx":
-        c_worker_bytes = float(prob.m * prob.n * se) / float(active)
-        c_miss_l2 = _miss_fraction(float(m_w * n_w * se), float(hw.l2.capacity_bytes), l2_knee)
-        far_c_bw = max(1e-9, far_bw)
+        c_worker_bytes = float(prob.m * prob.n * ctx.se) / float(ctx.active)
+        c_miss_l2 = _miss_fraction(float(g.m_w * g.n_w * ctx.se), float(hw.l2.capacity_bytes), ctx.l2_knee)
+        far_c_bw = max(1e-9, ctx.far_bw)
         c_store_bw = hw.l2.bw_per_core_bpc * (1.0 - c_miss_l2) + far_c_bw * c_miss_l2
         c_rfo_mult = 1.0 + c_miss_l2 * (hw.l3.write_allocate_factor - 1.0)
         if hw.amx is not None and hw.amx.store_narrow_cy > 0.0:
@@ -873,18 +870,83 @@ def _eval_reduce_narrow(
             )
         else:
             amx_c_store_cycles += c_worker_bytes * c_rfo_mult / c_store_bw
-        if k_panels > 1.0:
-            stage_bytes = float(prob.m * prob.n * 4) / float(active)
+        if ctx.k_panels > 1.0:
+            stage_bytes = float(prob.m * prob.n * 4) / float(ctx.active)
             stage_bw = max(
                 1.0,
                 hw.amx.tile_load_l2_bpc if hw.amx is not None else hw.l2.bw_per_core_bpc,
             )
-            stage_tiles = (float(prob.m * prob.n) / float(active)) / float(max(1, 16 * 16))
-            amx_c_store_cycles += (k_panels - 1.0) * (
+            stage_tiles = (float(prob.m * prob.n) / float(ctx.active)) / float(max(1, 16 * 16))
+            amx_c_store_cycles += (ctx.k_panels - 1.0) * (
                 2.0 * stage_bytes / stage_bw + 2.0 * stage_tiles * 6.0
             )
         reduce_narrow_cycles += amx_c_store_cycles
     return reduce_narrow_cycles
+
+
+def _eval_a_l2_miss_bytes(
+    ctx: _EvalContext,
+    ws: _WorkingSets,
+    a_l1_raw: float,
+    miss_a_l2: float,
+) -> tuple[float, float]:
+    """Return `(a_miss_l2_bytes, chunk_passes)` for the active loop structure."""
+    hw, sched, g = ctx.hw, ctx.sched, ctx.geom
+    if sched.loop_order == "nc_kc_mc" and sched.engine == "simd":
+        a_pass_bytes = float(g.m_w) * g.k_w * float(ctx.a_elem)
+        if ctx.mc_pack_a:
+            chunk_passes = max(1.0, float(ceildiv(int(round(g.n_w)), max(1, int(round(ctx.eff_nc))))))
+            ws_a_pass = 0.0
+        else:
+            chunk_passes = max(1.0, g.n_w / max(1.0, ctx.eff_nc))
+            if sched.pack_a in ("per_worker", "widen_per_worker"):
+                ws_a_pass = (
+                    float(g.m_w) * ctx.eff_kc * float(ctx.a_elem)
+                    + ws.b_slab_bytes
+                    + ws.b_src_stream
+                    + float(g.m_w) * min(ctx.eff_nc, g.n_w) * float(ctx.c_elem)
+                )
+            else:
+                ws_a_pass = a_pass_bytes + g.k_w * ctx.eff_nc * float(ctx.se) + float(g.m_w) * ctx.eff_nc * float(ctx.c_elem)
+        miss_a_pass = _miss_fraction(ws_a_pass, float(ctx.eff_l2_a), ctx.l2_knee) if not ctx.mc_pack_a else 0.0
+        ws_a_panel = (
+            (min(float(g.m_w), ctx.eff_mc) * ctx.eff_kc * float(ctx.a_elem) + ws.b_panel_bytes)
+            if sched.sweep_order == "b_panel_major"
+            else (ws.a_panel_bytes + ws.b_slab_bytes)
+        )
+        miss_a_panel = _miss_fraction(ws_a_panel, float(hw.l2.capacity_bytes), ctx.l2_knee)
+        if ctx.mc_pack_a:
+            pack_a_ws = ctx.eff_mc * ctx.eff_kc * float(ctx.a_elem) + (
+                ws.b_panel_bytes if sched.sweep_order == "b_panel_major" else ws.b_reuse_bytes
+            )
+            a_first_base = _miss_fraction(pack_a_ws, float(hw.l2.capacity_bytes), ctx.l2_knee)
+            a_first_bytes = a_pass_bytes * chunk_passes * a_first_base
+        else:
+            if sched.pack_a in ("per_worker", "widen_per_worker"):
+                pack_a_ws = g.m_w * ctx.eff_kc * float(ctx.a_elem) + ws.b_reuse_bytes
+                a_first_base = _miss_fraction(pack_a_ws, float(ctx.eff_l2_a), ctx.l2_knee)
+            else:
+                a_first_base = 1.0
+            a_first_bytes = a_pass_bytes * (a_first_base + max(0.0, chunk_passes - 1.0) * miss_a_pass)
+        a_miss_l2_bytes = min(
+            a_l1_raw,
+            a_first_bytes + miss_a_panel * max(0.0, a_l1_raw - a_pass_bytes * chunk_passes),
+        )
+        return a_miss_l2_bytes, chunk_passes
+
+    chunk_passes = 1.0
+    a_miss_l2_bytes = ws.a_unique_bytes + miss_a_l2 * max(0.0, a_l1_raw - ws.a_unique_bytes)
+    if ctx.a_is_packed:
+        if sched.pack_a in ("per_worker", "widen_per_worker"):
+            pack_a_ws = float(sched.mr) * ctx.eff_kc * float(ctx.a_elem) + ctx.eff_kc * ctx.eff_nc * float(ctx.b_elem)
+            miss_pack_a_l2 = _miss_fraction(pack_a_ws, float(hw.l2.capacity_bytes), ctx.l2_knee)
+            a_miss_l2_bytes = (
+                miss_pack_a_l2 * ws.a_unique_bytes
+                + miss_a_l2 * max(0.0, a_l1_raw - ws.a_unique_bytes)
+            )
+        elif ws.ws_a_l2 <= float(ctx.eff_l2_a):
+            a_miss_l2_bytes = ws.a_unique_bytes
+    return a_miss_l2_bytes, chunk_passes
 
 
 def _eval_sync_ns(hw: HardwareSpec, prob: Problem, sched: Schedule, active: int) -> float:
@@ -954,7 +1016,7 @@ def evaluate(
     active = sched.active_workers()
 
     geom = _assign_busiest_worker(hw, prob, sched)
-    m_w, n_w, k_w, cols_packed = geom["m_w"], geom["n_w"], geom["k_w"], geom["cols_packed"]
+    m_w, n_w, k_w, cols_packed = geom.m_w, geom.n_w, geom.k_w, geom.cols_packed
     eff_kc = float(min(int(k_w), sched.kc))
     eff_mc = float(min(int(m_w), sched.mc))
     eff_nc = float(min(int(n_w), sched.nc))
@@ -965,26 +1027,11 @@ def evaluate(
         k_steps_w = k_w
         k_panels = float(ceildiv(int(k_w), max(1, sched.kc)))
 
-    # 1. Core execution cycles on busiest worker.
     a_is_packed = sched.pack_a in ("per_worker", "shared", "widen_shared", "widen_per_worker")
     b_is_packed = sched.pack_b in ("per_worker_panel", "per_worker_group", "shared_all", "widen_shared", "widen_per_worker")
     a_widens_in_loop = prob.storage_dtype != sched.compute_dtype and sched.pack_a == "none"
     b_widens_in_loop = prob.storage_dtype != sched.compute_dtype and sched.pack_b == "none"
 
-    full_tiles = geom["full_tiles"]
-    tail_m_tiles = geom["tail_m_tiles"]
-    tail_n_tiles = geom["tail_n_tiles"]
-    last_m_rows = int(geom["last_m_rows"])
-    last_n_cols = int(geom["last_n_cols"])
-    total_tile_calls = k_panels * (full_tiles + tail_m_tiles + tail_n_tiles)
-
-    compute_cycles, nonoverlap_cycles, amx_c_store_cycles = _eval_core_cycles(
-        hw, prob, sched, nr, lanes, k_w, k_steps_w, k_panels,
-        full_tiles, tail_m_tiles, tail_n_tiles, last_m_rows, last_n_cols,
-        total_tile_calls, a_is_packed, a_widens_in_loop, b_widens_in_loop,
-    )
-
-    # 2. Effective cache capacities under strided access and working sets.
     a_elem = ce if a_is_packed else se
     b_elem = ce if b_is_packed else se
     c_elem = 4 if (sched.stage_c_f32 or sched.pk > 1) else se
@@ -1033,6 +1080,76 @@ def evaluate(
     far_bw = hw.l3.effective_bw_bpc(active) * p_l3_backing + hw.dram.effective_bw_bpc(active) * p_dram_backing
     src_bw = hw.l2.effective_bw_bpc(active) if in_l2_warm else far_bw
 
+    l1_knee = hw.l1.knee_frac if hw.l1.knee_frac > 0.0 else 0.50
+    l2_knee = (
+        hw.l2.knee_frac
+        if hw.l2.knee_frac > 0.0
+        else min(0.70, max(0.55, 1.0 - 5.0 / float(max(8, hw.l2.associativity))))
+    )
+
+    amx_groups = 1.0
+    amx_miss_a_grp = 0.0
+    if sched.engine == "amx":
+        amx_groups = max(1.0, cols_packed / max(float(nr), eff_nc))
+        a_once_amx = float(m_w) * k_w * float(se)
+        b_grp_stream = 2.0 * k_w * eff_nc * float(se)
+        eff_l2_a_src = _effective_capacity(hw.l2, src_stride_a, max(1, int(eff_kc * se) // 64))
+        ws_a_grp = a_once_amx + b_grp_stream * (
+            float(eff_l2_a_src) / float(max(1, hw.l2.capacity_bytes))
+        )
+        amx_miss_a_grp = _miss_fraction(ws_a_grp, float(eff_l2_a_src), l2_knee)
+
+    ctx = _EvalContext(
+        hw=hw,
+        prob=prob,
+        sched=sched,
+        se=se,
+        ce=ce,
+        lanes=lanes,
+        nr=nr,
+        active=active,
+        geom=geom,
+        eff_kc=eff_kc,
+        eff_mc=eff_mc,
+        eff_nc=eff_nc,
+        k_steps_w=k_steps_w,
+        k_panels=k_panels,
+        a_is_packed=a_is_packed,
+        b_is_packed=b_is_packed,
+        a_widens_in_loop=a_widens_in_loop,
+        b_widens_in_loop=b_widens_in_loop,
+        mc_pack_a=sched.uses_mc_pack_a(prob),
+        pfl=sched.compute_pfl(hw, prob),
+        a_elem=a_elem,
+        b_elem=b_elem,
+        c_elem=c_elem,
+        src_stride_a=src_stride_a,
+        src_stride_b=src_stride_b,
+        stride_a=stride_a,
+        stride_b=stride_b,
+        eff_l1_a=eff_l1_a,
+        eff_l1_b=eff_l1_b,
+        eff_l2_a=eff_l2_a,
+        eff_l2_b=eff_l2_b,
+        p_l3_backing=p_l3_backing,
+        p_dram_backing=p_dram_backing,
+        in_l2_footprint=in_l2_footprint,
+        in_l2_warm=in_l2_warm,
+        far_bw=far_bw,
+        src_bw=src_bw,
+        l1_knee=l1_knee,
+        l2_knee=l2_knee,
+        amx_groups=amx_groups,
+        amx_miss_a_grp=amx_miss_a_grp,
+    )
+
+    # 1. Core execution cycles on busiest worker.
+    full_tiles, tail_m_tiles, tail_n_tiles = geom.full_tiles, geom.tail_m_tiles, geom.tail_n_tiles
+    last_m_rows, last_n_cols = geom.last_m_rows, geom.last_n_cols
+    total_tile_calls = k_panels * (full_tiles + tail_m_tiles + tail_n_tiles)
+    compute_cycles, nonoverlap_cycles, amx_c_store_cycles = _eval_core_cycles(ctx, total_tile_calls)
+
+    # 2. L1/L2 working sets and miss traffic.
     if sched.engine == "amx":
         a_step_bytes = float(sched.mr) * float(hw.amx.k_elems * 2) if hw.amx else 0.0
         b_step_bytes = float(nr) * float(hw.amx.k_elems * 2) if hw.amx else 0.0
@@ -1061,64 +1178,27 @@ def evaluate(
     c_tiles_total_bytes = total_tile_calls * float(sched.mr * nr * c_elem)
     c_write_bytes = float(m_w * n_w * c_elem) * (k_panels + (k_panels - 1.0))
 
-    mc_pack_a = _is_mc_pack_a(prob, sched)
-    (
-        ws_a_l1, ws_a_l2, ws_b_l1, ws_b_l2, ws_b_group_l2, ws_c_l2,
-        a_unique_bytes, b_unique_bytes, b_slab_bytes, b_panel_bytes, a_panel_bytes,
-        b_src_stream, b_reuse_bytes,
-    ) = _eval_loop_working_sets(
-        sched, m, nr, se, a_elem, b_elem, c_elem, m_w, n_w, k_w, cols_packed,
-        eff_kc, eff_mc, eff_nc, b_is_packed, eff_l2_b, mc_pack_a=mc_pack_a,
-    )
-
-    l1_knee = hw.l1.knee_frac if hw.l1.knee_frac > 0.0 else 0.50
-    l2_knee = (
-        hw.l2.knee_frac
-        if hw.l2.knee_frac > 0.0
-        else min(0.70, max(0.55, 1.0 - 5.0 / float(max(8, hw.l2.associativity))))
-    )
-    ws_a_l1_eff = ws_a_l1
-    ws_a_l2_eff = ws_a_l2
+    ws = _eval_loop_working_sets(ctx)
+    ws_a_l1_eff = ws.ws_a_l1
+    ws_a_l2_eff = ws.ws_a_l2
     if not a_is_packed and b_is_packed:
         # Strided unpacked A touches only eff_cap / cap of the cache sets, while
         # contiguous packed B spreads uniformly across all sets.
-        if sched.loop_order == "nc_kc_mc":
-            a_self = (
-                min(m_w, eff_mc) * eff_kc * float(a_elem)
-                if sched.sweep_order == "b_panel_major"
-                else a_panel_bytes
-            )
-        elif sched.loop_order == "grid2d_rowblock":
-            a_self = eff_mc * eff_kc * float(a_elem)
-        elif sched.loop_order == "grid2d_col":
-            a_self = float(m) * eff_kc * float(a_elem)
-        elif sched.loop_order == "kc_mc_nc":
-            a_self = m_w * eff_kc * float(a_elem)
-        else:
-            a_self = float(sched.mr) * eff_kc * float(a_elem)
-        ws_a_l1_eff = a_self + max(0.0, ws_a_l1 - a_self) * (
+        ws_a_l1_eff = ws.a_self + max(0.0, ws.ws_a_l1 - ws.a_self) * (
             float(eff_l1_a) / float(max(1, hw.l1.capacity_bytes))
         )
-        ws_a_l2_eff = a_self + max(0.0, ws_a_l2 - a_self) * (
+        ws_a_l2_eff = ws.a_self + max(0.0, ws.ws_a_l2 - ws.a_self) * (
             float(eff_l2_a) / float(max(1, hw.l2.capacity_bytes))
         )
 
     miss_a_l1 = _miss_fraction(ws_a_l1_eff, float(eff_l1_a), l1_knee)
-    miss_b_l1 = _miss_fraction(ws_b_l1, float(eff_l1_b), l1_knee)
+    miss_b_l1 = _miss_fraction(ws.ws_b_l1, float(eff_l1_b), l1_knee)
     miss_a_l2 = _miss_fraction(ws_a_l2_eff, float(eff_l2_a), l2_knee)
-    miss_b_l2 = _miss_fraction(ws_b_l2, float(eff_l2_b), l2_knee)
-    miss_c_l2 = _miss_fraction(ws_c_l2, float(hw.l2.capacity_bytes), l2_knee) if k_panels > 1.0 else 0.0
-    miss_c_l1 = _miss_fraction(ws_c_l2, float(hw.l1.capacity_bytes), l1_knee)
+    miss_b_l2 = _miss_fraction(ws.ws_b_l2, float(eff_l2_b), l2_knee)
+    miss_c_l2 = _miss_fraction(ws.ws_c_l2, float(hw.l2.capacity_bytes), l2_knee) if k_panels > 1.0 else 0.0
+    miss_c_l1 = _miss_fraction(ws.ws_c_l2, float(hw.l1.capacity_bytes), l1_knee)
 
-    if (
-        sched.sw_prefetch_b
-        and sched.engine == "simd"
-        and sched.pack_b == "per_worker_panel"
-        and sched.loop_order == "nc_kc_mc"
-        and sched.pk <= 1
-        and prob.storage_dtype == sched.compute_dtype
-        and b_reuse_bytes > 0.0
-    ):
+    if ctx.pfl > 0 and ws.b_reuse_bytes > 0.0:
         # During active next-slab prefetching, both the current B slab and prefetched lines occupy L2.
         n_chunks_w = max(1.0, float(ceildiv(int(round(n_w)), max(1, int(round(eff_nc))))))
         slabs_per_worker = k_panels * n_chunks_w
@@ -1129,12 +1209,11 @@ def evaluate(
             row_lines = max(1, (nc_eff_i * se + 63) // 64)
             full_calls_slab = max(1, (int(round(m_w)) // sched.mr) * ceildiv(nc_eff_i, nr))
             steps_slab = max(1, kc_eff_i // max(1, sched.ku))
-            pfl = max(1, min(8, ceildiv(kc_eff_i * row_lines, full_calls_slab * steps_slab)))
-            pf_groups = ceildiv(row_lines, pfl)
+            pf_groups = ceildiv(row_lines, ctx.pfl)
             segs = ceildiv(kc_eff_i, steps_slab)
             pf_need = min(full_calls_slab, segs * pf_groups)
             pf_active_frac = pf_next_frac * (float(pf_need) / float(full_calls_slab))
-            miss_b_pf = _miss_fraction(ws_b_l2 + b_slab_bytes, float(eff_l2_b), l2_knee)
+            miss_b_pf = _miss_fraction(ws.ws_b_l2 + ws.b_slab_bytes, float(eff_l2_b), l2_knee)
             miss_b_l2 = (1.0 - pf_active_frac) * miss_b_l2 + pf_active_frac * miss_b_pf
 
     a_line_amplification = 1.0
@@ -1167,97 +1246,34 @@ def evaluate(
         elif a_rows_set_sat:
             compute_cycles += miss_a_l1 * 0.45 * k_w * (full_tiles + tail_m_tiles + tail_n_tiles)
 
-    amx_groups = 1.0
-    amx_miss_a_grp = 0.0
-    if sched.engine == "amx":
-        amx_groups = max(1.0, cols_packed / max(float(nr), eff_nc))
-        a_once_amx = float(m_w) * k_w * float(se)
-        b_grp_stream = 2.0 * k_w * eff_nc * float(se)
-        eff_l2_a_src = _effective_capacity(hw.l2, src_stride_a, max(1, int(eff_kc * se) // 64))
-        ws_a_grp = a_once_amx + b_grp_stream * (
-            float(eff_l2_a_src) / float(max(1, hw.l2.capacity_bytes))
-        )
-        amx_miss_a_grp = _miss_fraction(ws_a_grp, float(eff_l2_a_src), l2_knee)
-        if not a_is_packed:
-            a_unique_bytes = a_once_amx * (1.0 + max(0.0, amx_groups - 1.0) * amx_miss_a_grp)
-
-    a_miss_l2_bytes = a_unique_bytes + miss_a_l2 * max(0.0, a_l1_raw - a_unique_bytes)
-    if a_is_packed:
-        if sched.pack_a in ("per_worker", "widen_per_worker"):
-            if sched.engine == "amx":
-                pack_a_ws = float(sched.mr) * eff_kc * float(a_elem) + eff_kc * eff_nc * float(b_elem)
-                miss_pack_a_l2 = _miss_fraction(pack_a_ws, float(hw.l2.capacity_bytes), l2_knee)
-            else:
-                pack_a_ws = m_w * eff_kc * float(a_elem) + (b_reuse_bytes if sched.loop_order == "nc_kc_mc" else 0.0)
-                miss_pack_a_l2 = _miss_fraction(pack_a_ws, float(eff_l2_a), l2_knee)
-            a_miss_l2_bytes = (
-                miss_pack_a_l2 * a_unique_bytes
-                + miss_a_l2 * max(0.0, a_l1_raw - a_unique_bytes)
-            )
-        elif ws_a_l2 <= float(eff_l2_a):
-            a_miss_l2_bytes = a_unique_bytes
-
-    chunk_passes = (
-        max(1.0, float(ceildiv(int(round(n_w)), max(1, int(round(eff_nc))))))
-        if mc_pack_a
-        else 1.0
-    )
-    if sched.loop_order == "nc_kc_mc" and sched.engine == "simd":
-        a_pass_bytes = float(m_w) * k_w * float(a_elem)
-        if not mc_pack_a:
-            chunk_passes = max(1.0, n_w / max(1.0, eff_nc))
-        if sched.pack_a in ("per_worker", "widen_per_worker"):
-            ws_a_pass = float(m_w) * eff_kc * float(a_elem) + b_slab_bytes + b_src_stream + float(m_w) * min(eff_nc, n_w) * float(c_elem)
-        else:
-            ws_a_pass = a_pass_bytes + k_w * eff_nc * float(se) + float(m_w) * eff_nc * float(c_elem)
-        miss_a_pass = _miss_fraction(ws_a_pass, float(eff_l2_a), l2_knee)
-        ws_a_panel = (
-            (min(float(m_w), eff_mc) * eff_kc * float(a_elem) + b_panel_bytes)
-            if sched.sweep_order == "b_panel_major"
-            else (a_panel_bytes + b_slab_bytes)
-        )
-        miss_a_panel = _miss_fraction(ws_a_panel, float(hw.l2.capacity_bytes), l2_knee)
-        if mc_pack_a:
-            pack_a_ws = eff_mc * eff_kc * float(a_elem) + (
-                b_panel_bytes if sched.sweep_order == "b_panel_major" else b_reuse_bytes
-            )
-            a_first_base = _miss_fraction(pack_a_ws, float(hw.l2.capacity_bytes), l2_knee)
-            a_first_bytes = a_pass_bytes * chunk_passes * a_first_base
-        else:
-            if sched.pack_a in ("per_worker", "widen_per_worker"):
-                pack_a_ws = m_w * eff_kc * float(a_elem) + b_reuse_bytes
-                a_first_base = _miss_fraction(pack_a_ws, float(eff_l2_a), l2_knee)
-            else:
-                a_first_base = 1.0
-            a_first_bytes = a_pass_bytes * (a_first_base + max(0.0, chunk_passes - 1.0) * miss_a_pass)
-        a_miss_l2_bytes = min(
-            a_l1_raw,
-            a_first_bytes + miss_a_panel * max(0.0, a_l1_raw - a_pass_bytes * chunk_passes),
-        )
+    a_miss_l2_bytes, chunk_passes = _eval_a_l2_miss_bytes(ctx, ws, a_l1_raw, miss_a_l2)
 
     if sched.loop_order == "grid2d_rowblock":
         num_rb = max(1.0, m_w / max(float(sched.mr), eff_mc))
-        b_rb_reads = min(b_l1_raw, b_unique_bytes * num_rb)
-        miss_b_grp = _miss_fraction(ws_b_group_l2, float(eff_l2_b), l2_knee)
-        b_init = 0.0 if (b_is_packed and ws_b_group_l2 <= float(eff_l2_b)) else b_unique_bytes
+        b_rb_reads = min(b_l1_raw, ws.b_unique_bytes * num_rb)
+        miss_b_grp = _miss_fraction(ws.ws_b_group_l2, float(eff_l2_b), l2_knee)
+        b_init = 0.0 if (b_is_packed and ws.ws_b_group_l2 <= float(eff_l2_b)) else ws.b_unique_bytes
         b_miss_l2_bytes = (
             b_init
-            + miss_b_grp * max(0.0, b_rb_reads - b_unique_bytes)
+            + miss_b_grp * max(0.0, b_rb_reads - ws.b_unique_bytes)
             + miss_b_l2 * max(0.0, b_l1_raw - b_rb_reads)
         )
     else:
-        b_miss_l2_bytes = b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - b_unique_bytes)
-        if b_is_packed and ws_b_l2 <= float(eff_l2_b):
+        b_miss_l2_bytes = ws.b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - ws.b_unique_bytes)
+        if b_is_packed and ws.ws_b_l2 <= float(eff_l2_b):
             if sched.pack_b in ("per_worker_panel", "per_worker_group"):
-                b_pack_ws = (b_slab_bytes + b_src_stream) if sched.engine == "simd" else b_slab_bytes
+                b_pack_ws = (ws.b_slab_bytes + ws.b_src_stream) if sched.engine == "simd" else ws.b_slab_bytes
                 miss_b_slab = (
                     _miss_fraction(b_pack_ws, float(eff_l2_b), l2_knee)
                     if sched.loop_order == "nc_kc_mc"
                     else 0.0
                 )
-                b_miss_l2_bytes = miss_b_slab * b_unique_bytes + miss_b_l2 * max(0.0, b_l1_raw - b_unique_bytes)
+                b_miss_l2_bytes = (
+                    miss_b_slab * ws.b_unique_bytes
+                    + miss_b_l2 * max(0.0, b_l1_raw - ws.b_unique_bytes)
+                )
             else:
-                b_miss_l2_bytes = b_unique_bytes
+                b_miss_l2_bytes = ws.b_unique_bytes
 
     if in_l2_warm and eff_l2_cap >= 0.8 * hw.l2.capacity_bytes:
         if not a_is_packed:
@@ -1283,7 +1299,7 @@ def evaluate(
         a_l3_slice = min(float(m), float(active) * eff_mc) * eff_kc * float(a_elem)
         b_l3_slice = float(active) * eff_kc * eff_nc * float(b_elem)
     else:
-        a_row_slice = eff_mc if mc_pack_a else m_w
+        a_row_slice = eff_mc if ctx.mc_pack_a else m_w
         a_l3_slice = min(float(m), float(active) * a_row_slice) * eff_kc * float(a_elem)
         b_l3_slice = float(active) * eff_kc * min(eff_nc, n_w) * float(b_elem)
 
@@ -1331,7 +1347,7 @@ def evaluate(
         and sched.vec_axis == "n"
         and m > 1
     ):
-        if miss_b_l2 > 0.1 or b_miss_l2_bytes > 0.3 * b_unique_bytes:
+        if miss_b_l2 > 0.1 or b_miss_l2_bytes > 0.3 * ws.b_unique_bytes:
             b_l3_bw_penalty = 2.0
             if sched.loop_order == "kc_mc_nc" and eff_l2_b < k_w * float(nr * b_elem):
                 n_cols_w = max(1.0, n_w / float(nr))
@@ -1373,40 +1389,24 @@ def evaluate(
 
     q_l2_compute = max(
         q_l3_compute,
-        a_unique_bytes * (0.2 + 0.8 * miss_a_l1)
-        + b_unique_bytes * (0.2 + 0.8 * miss_b_l1)
-        + miss_a_l1 * max(0.0, a_l1_raw * a_line_amplification - a_unique_bytes)
-        + miss_b_l1 * max(0.0, b_l1_raw - b_unique_bytes)
+        ws.a_unique_bytes * (0.2 + 0.8 * miss_a_l1)
+        + ws.b_unique_bytes * (0.2 + 0.8 * miss_b_l1)
+        + miss_a_l1 * max(0.0, a_l1_raw * a_line_amplification - ws.a_unique_bytes)
+        + miss_b_l1 * max(0.0, b_l1_raw - ws.b_unique_bytes)
         + float(m_w * n_w * c_elem),
     )
     q_l1_compute = max(q_l2_compute, a_l1_raw + b_l1_raw + c_tiles_total_bytes)
 
     # 3. Packing, pre-widening, K-split reduction, and C narrowing costs.
-    pack_a_cycles, pack_a_l3_bytes = _eval_pack_a(
-        hw, prob, sched, active, se, ce, m_w, k_w, eff_kc, k_panels, src_stride_a, src_bw, in_l2_warm,
-        amx_groups=amx_groups, amx_miss_a_grp=amx_miss_a_grp,
-        eff_mc=eff_mc, chunk_passes=chunk_passes, mc_pack_a=mc_pack_a,
-        b_slab_bytes=b_slab_bytes, n_w=n_w, eff_nc=eff_nc, c_elem=c_elem, l2_knee=l2_knee,
-    )
-    pack_b_cycles, pack_b_l3_bytes, pf_b_xfer_bytes, pf_load_cycles = _eval_pack_b(
-        hw, prob, sched, active, se, a_elem, b_elem, c_elem, m_w, n_w, k_w, cols_packed,
-        eff_kc, eff_nc, k_panels, src_stride_b, src_bw, in_l2_warm,
-        p_l3_backing, p_dram_backing, l2_knee, compute_cycles,
-        nr=nr,
-    )
+    pack_a_cycles, pack_a_l3_bytes = _eval_pack_a(ctx, ws, chunk_passes)
+    pack_b_cycles, pack_b_l3_bytes, pf_b_xfer_bytes, pf_load_cycles = _eval_pack_b(ctx, compute_cycles)
     compute_cycles += pf_load_cycles
 
     # 4. TLB miss cycles during the inner compute sweeps.
-    tlb_cycles = _eval_tlb_cycles(
-        hw, prob, sched, se, nr, m_w, n_w, cols_packed, eff_kc, eff_mc, eff_nc, k_panels,
-        stride_a, stride_b, a_is_packed, b_is_packed, strided_b_conflict_cycles,
-    )
+    tlb_cycles = _eval_tlb_cycles(ctx, strided_b_conflict_cycles)
 
     # 5. K-split parallel reduction and C narrowing.
-    reduce_narrow_cycles = _eval_reduce_narrow(
-        hw, prob, sched, active, lanes, se, c_elem, m_w, n_w, k_panels,
-        in_l2_footprint, far_bw, l2_knee, amx_c_store_cycles,
-    )
+    reduce_narrow_cycles = _eval_reduce_narrow(ctx, amx_c_store_cycles)
 
     # 6. Combine ECM roofline and compulsory lower-bound guarantee.
     total_bytes = float(m * k * se + k * n * se + m * n * se)
@@ -1545,9 +1545,7 @@ def evaluate(
         compulsory_cycles,
     )
     sync_ns = _eval_sync_ns(hw, prob, sched, active)
-    eff_ghz = hw.ghz
-    if sched.engine == "amx" and hw.amx is not None and hw.amx.allcore_ghz > 0.0 and active > 1:
-        eff_ghz = min(hw.ghz, hw.amx.allcore_ghz)
+    eff_ghz = hw.effective_ghz(sched.engine, active)
     total_ns = work_cycles / eff_ghz + sync_ns
     gflops = prob.flops() / total_ns
 
@@ -1560,7 +1558,7 @@ def evaluate(
         ("pack_a", pack_a_cycles),
         ("pack_b", pack_b_cycles),
         ("reduce_narrow", reduce_narrow_cycles),
-        ("sync", sync_ns * hw.ghz),
+        ("sync", sync_ns * eff_ghz),
     ]
     bottleneck = max(phase_terms, key=lambda kv: kv[1])[0]
 
@@ -1587,5 +1585,5 @@ def evaluate(
         eff_l1_cap=eff_l1_cap,
         eff_l2_cap=eff_l2_cap,
         bottleneck=bottleneck,
-        load_imbalance=geom["imbalance"],
+        load_imbalance=geom.imbalance,
     )

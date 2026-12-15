@@ -23,6 +23,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#define MAX_THREADS 64
+
+static void *alloc_aligned(size_t align, size_t size) {
+    size_t step = align ? align : 64;
+    size_t n = size == 0 ? step : ((size + step - 1) / step) * step;
+    return aligned_alloc(step, n);
+}
+
 static double now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -81,8 +89,8 @@ static void detect_caches(cache_info_t *l1, cache_info_t *l2, cache_info_t *l3) 
     if (l3->size_bytes == 0) { l3->size_bytes = 33554432; l3->assoc = 16; l3->line_bytes = 64; }
 }
 
-static volatile double g_sink = 0.0;
-static volatile uint64_t g_ptr_sink = 0;
+static _Thread_local volatile double g_sink = 0.0;
+static _Thread_local volatile uint64_t g_ptr_sink = 0;
 
 #ifdef __AVX512F__
 #define VEC_REGS 32
@@ -136,44 +144,29 @@ static volatile uint64_t g_ptr_sink = 0;
 #define UNROLL_FMA_CHAINS() _Pragma("GCC unroll 10")
 #endif
 
-__attribute__((noinline))
-static double fma_burst_ghz(long iters) {
-    VEC_T acc[FMA_CHAINS];
-    VEC_T a = VEC_SET1(1.0000001);
-    VEC_T b = VEC_SET1(0.9999999);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = VEC_SET1((double)(i + 1) * 1e-12);
-    double t0 = now_ns();
-    for (long it = 0; it < iters; it++) {
-        UNROLL_FMA_CHAINS()
-        for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = VEC_FMA(a, acc[i], b);
-    }
-    double t1 = now_ns();
-    double s = 0.0;
-    for (int i = 0; i < FMA_CHAINS; i++) s += ((double *)&acc[i])[0];
-    g_sink = s;
-    // Dual FMA ports retire 2 FMAs/cycle: FMA_CHAINS / 2 cycles per iter.
-    return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0);
+#define DEFINE_FMA_BURST(NAME, SCALAR_T, V_T, V_SET1, V_FMA, SCALE) \
+__attribute__((noinline)) \
+static double NAME(long iters) { \
+    V_T acc[FMA_CHAINS]; \
+    V_T a = V_SET1((SCALAR_T)1.0000001); \
+    V_T b = V_SET1((SCALAR_T)0.9999999); \
+    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = V_SET1((SCALAR_T)(i + 1) * (SCALAR_T)(SCALE)); \
+    double t0 = now_ns(); \
+    for (long it = 0; it < iters; it++) { \
+        UNROLL_FMA_CHAINS() \
+        for (int i = 0; i < FMA_CHAINS; i++) \
+            acc[i] = V_FMA(a, acc[i], b); \
+    } \
+    double t1 = now_ns(); \
+    SCALAR_T s = (SCALAR_T)0; \
+    for (int i = 0; i < FMA_CHAINS; i++) s += ((SCALAR_T *)&acc[i])[0]; \
+    g_sink = (double)s; \
+    /* Dual FMA ports retire 2 FMAs per cycle: FMA_CHAINS / 2 cycles per iter. */ \
+    return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0); \
 }
 
-__attribute__((noinline))
-static double fma_burst_f32_ghz(long iters) {
-    VEC_F32_T acc[FMA_CHAINS];
-    VEC_F32_T a = VEC_F32_SET1(1.0000001f);
-    VEC_F32_T b = VEC_F32_SET1(0.9999999f);
-    for (int i = 0; i < FMA_CHAINS; i++) acc[i] = VEC_F32_SET1((float)(i + 1) * 1e-6f);
-    double t0 = now_ns();
-    for (long it = 0; it < iters; it++) {
-        UNROLL_FMA_CHAINS()
-        for (int i = 0; i < FMA_CHAINS; i++)
-            acc[i] = VEC_F32_FMA(a, acc[i], b);
-    }
-    double t1 = now_ns();
-    float s = 0.0f;
-    for (int i = 0; i < FMA_CHAINS; i++) s += ((float *)&acc[i])[0];
-    g_sink = (double)s;
-    return (double)iters * (double)FMA_CHAINS / 2.0 / (t1 - t0);
-}
+DEFINE_FMA_BURST(fma_burst_ghz, double, VEC_T, VEC_SET1, VEC_FMA, 1e-12)
+DEFINE_FMA_BURST(fma_burst_f32_ghz, float, VEC_F32_T, VEC_F32_SET1, VEC_F32_FMA, 1e-6f)
 
 __attribute__((noinline))
 static double fma_dep_latency_ns(long iters) {
@@ -258,92 +251,66 @@ static double NAME(const ELEM_T *a, const ELEM_T *b, ELEM_T *c, long kc, long ca
 DEFINE_TILE_RUN(tile_run_ns, double, VEC_T, VEC_ZERO, VEC_LOAD, VEC_SET1, VEC_FMA, VEC_STORE, LANES_F64)
 DEFINE_TILE_RUN(tile_run_f32_ns, float, VEC_F32_T, VEC_F32_ZERO, VEC_F32_LOAD, VEC_F32_SET1, VEC_F32_FMA, VEC_F32_STORE, LANES_F32)
 
-static double measure_tile_efficiency(size_t l1_bytes, double *out_call_oh_cy) {
-    long step_bytes = (TILE_MR + TILE_NV * LANES_F64) * (long)sizeof(double);
-    long kc = ((long)(l1_bytes / 2) / step_bytes / 32) * 32;
-    if (kc < 64) kc = 64;
-    if (kc > 256) kc = 256;
-    double *a = (double *)aligned_alloc(64, (((size_t)kc * TILE_MR * sizeof(double)) + 63) & ~(size_t)63);
-    double *b = (double *)aligned_alloc(64, (size_t)kc * TILE_NV * LANES_F64 * sizeof(double));
-    double *c = (double *)aligned_alloc(64, (size_t)TILE_MR * TILE_NV * LANES_F64 * sizeof(double));
-    if (!a || !b || !c) {
-        free(a); free(b); free(c);
-        if (out_call_oh_cy) *out_call_oh_cy = 0.0;
-        return 1.0;
-    }
-    for (long i = 0; i < kc * TILE_MR; i++) a[i] = 1e-3 * (double)(i % 7);
-    for (long i = 0; i < kc * TILE_NV * LANES_F64; i++) b[i] = 1e-3 * (double)(i % 5);
-    long calls = 400000 / kc + 1;
-    long kc_short = 32;
-    long calls_short = calls * (kc / kc_short);
-    double ideal_cycles = (double)(TILE_MR * TILE_NV) / 2.0;
-    double vals[41];
-    double oh_vals[41];
-    g_sink = tile_run_ns(a, b, c, kc, calls);
-    g_sink = tile_run_ns(a, b, c, kc_short, calls_short);
-    for (int r = 0; r < 41; r++) {
-        double c0 = fma_burst_ghz(200000L);
-        double dt = tile_run_ns(a, b, c, kc, calls);
-        double dt_s = tile_run_ns(a, b, c, kc_short, calls_short);
-        double c1 = fma_burst_ghz(200000L);
-        double ghz = 0.5 * (c0 + c1);
-        double cycles_per_step = dt * ghz / ((double)calls * (double)kc);
-        vals[r] = ideal_cycles / cycles_per_step;
-        double d_cy = (dt_s - dt) * ghz;
-        double d_calls = (double)(calls_short - calls);
-        oh_vals[r] = (d_calls > 0.0 && d_cy > 0.0) ? (d_cy / d_calls) : 0.0;
-    }
-    g_sink = c[0];
-    free(a);
-    free(b);
-    free(c);
-    double eff = median_of(vals, 41);
-    if (eff > 1.0) eff = 1.0;
-    if (eff < 0.5) eff = 0.5;
-    if (out_call_oh_cy) {
-        double oh = median_of(oh_vals, 41);
-        if (oh < 0.0) oh = 0.0;
-        if (oh > 120.0) oh = 120.0;
-        *out_call_oh_cy = oh;
-    }
-    return eff;
+#define DEFINE_MEASURE_TILE_EFF(NAME, ELEM_T, LANES, TILE_RUN, BURST_GHZ) \
+static double NAME(size_t l1_bytes, double *out_call_oh_cy) { \
+    long step_bytes = (TILE_MR + TILE_NV * LANES) * (long)sizeof(ELEM_T); \
+    long kc = ((long)(l1_bytes / 2) / step_bytes / 32) * 32; \
+    if (kc < 64) kc = 64; \
+    if (kc > 256) kc = 256; \
+    ELEM_T *a = (ELEM_T *)alloc_aligned(64, (size_t)kc * TILE_MR * sizeof(ELEM_T)); \
+    ELEM_T *b = (ELEM_T *)alloc_aligned(64, (size_t)kc * TILE_NV * LANES * sizeof(ELEM_T)); \
+    ELEM_T *c = (ELEM_T *)alloc_aligned(64, (size_t)TILE_MR * TILE_NV * LANES * sizeof(ELEM_T)); \
+    if (!a || !b || !c) { \
+        free(a); free(b); free(c); \
+        if (out_call_oh_cy) *out_call_oh_cy = 0.0; \
+        return 1.0; \
+    } \
+    for (long i = 0; i < kc * TILE_MR; i++) a[i] = (ELEM_T)1e-3 * (ELEM_T)(i % 7); \
+    for (long i = 0; i < kc * TILE_NV * LANES; i++) b[i] = (ELEM_T)1e-3 * (ELEM_T)(i % 5); \
+    long calls = 400000 / kc + 1; \
+    long kc_short = 32; \
+    long calls_short = calls * (kc / kc_short); \
+    double ideal_cycles = (double)(TILE_MR * TILE_NV) / 2.0; \
+    double vals[41]; \
+    double oh_vals[41] = {0}; \
+    g_sink = TILE_RUN(a, b, c, kc, calls); \
+    if (out_call_oh_cy) g_sink = TILE_RUN(a, b, c, kc_short, calls_short); \
+    for (int r = 0; r < 41; r++) { \
+        double c0 = BURST_GHZ(200000L); \
+        double dt = TILE_RUN(a, b, c, kc, calls); \
+        double dt_s = out_call_oh_cy ? TILE_RUN(a, b, c, kc_short, calls_short) : 0.0; \
+        double c1 = BURST_GHZ(200000L); \
+        double ghz = 0.5 * (c0 + c1); \
+        double cycles_per_step = dt * ghz / ((double)calls * (double)kc); \
+        vals[r] = ideal_cycles / cycles_per_step; \
+        if (out_call_oh_cy) { \
+            double d_cy = (dt_s - dt) * ghz; \
+            double d_calls = (double)(calls_short - calls); \
+            oh_vals[r] = (d_calls > 0.0 && d_cy > 0.0) ? (d_cy / d_calls) : 0.0; \
+        } \
+    } \
+    g_sink = (double)c[0]; \
+    free(a); \
+    free(b); \
+    free(c); \
+    double eff = median_of(vals, 41); \
+    if (eff > 1.0) eff = 1.0; \
+    if (eff < 0.5) eff = 0.5; \
+    if (out_call_oh_cy) { \
+        double oh = median_of(oh_vals, 41); \
+        if (oh < 0.0) oh = 0.0; \
+        if (oh > 120.0) oh = 120.0; \
+        *out_call_oh_cy = oh; \
+    } \
+    return eff; \
 }
+
+DEFINE_MEASURE_TILE_EFF(measure_tile_efficiency, double, LANES_F64, tile_run_ns, fma_burst_ghz)
+DEFINE_MEASURE_TILE_EFF(measure_tile_efficiency_f32_impl, float, LANES_F32, tile_run_f32_ns, fma_burst_f32_ghz)
 
 static double measure_tile_efficiency_f32(size_t l1_bytes) {
-    long step_bytes = (TILE_MR + TILE_NV * LANES_F32) * (long)sizeof(float);
-    long kc = ((long)(l1_bytes / 2) / step_bytes / 32) * 32;
-    if (kc < 64) kc = 64;
-    if (kc > 256) kc = 256;
-    float *a = (float *)aligned_alloc(64, (((size_t)kc * TILE_MR * sizeof(float)) + 63) & ~(size_t)63);
-    float *b = (float *)aligned_alloc(64, (size_t)kc * TILE_NV * LANES_F32 * sizeof(float));
-    float *c = (float *)aligned_alloc(64, (size_t)TILE_MR * TILE_NV * LANES_F32 * sizeof(float));
-    if (!a || !b || !c) {
-        free(a); free(b); free(c);
-        return 1.0;
-    }
-    for (long i = 0; i < kc * TILE_MR; i++) a[i] = 1e-3f * (float)(i % 7);
-    for (long i = 0; i < kc * TILE_NV * LANES_F32; i++) b[i] = 1e-3f * (float)(i % 5);
-    long calls = 400000 / kc + 1;
-    double ideal_cycles = (double)(TILE_MR * TILE_NV) / 2.0;
-    double vals[41];
-    g_sink = tile_run_f32_ns(a, b, c, kc, calls);
-    for (int r = 0; r < 41; r++) {
-        double c0 = fma_burst_f32_ghz(200000L);
-        double dt = tile_run_f32_ns(a, b, c, kc, calls);
-        double c1 = fma_burst_f32_ghz(200000L);
-        double cycles_per_step = dt * 0.5 * (c0 + c1) / ((double)calls * (double)kc);
-        vals[r] = ideal_cycles / cycles_per_step;
-    }
-    g_sink = (double)c[0];
-    free(a);
-    free(b);
-    free(c);
-    double eff = median_of(vals, 41);
-    if (eff > 1.0) eff = 1.0;
-    if (eff < 0.5) eff = 0.5;
-    return eff;
+    return measure_tile_efficiency_f32_impl(l1_bytes, NULL);
 }
-
 
 
 typedef struct {
@@ -361,7 +328,7 @@ static void *bw_worker(void *arg) {
     bw_job_t *j = (bw_job_t *)arg;
     size_t bytes = (j->bytes + 4095) & ~(size_t)4095;
     size_t n = bytes / sizeof(double);
-    double *buf = (double *)aligned_alloc(64, bytes);
+    double *buf = (double *)alloc_aligned(64, bytes);
     if (!buf) return NULL;
     for (size_t i = 0; i < n; i += 8) buf[i] = (double)(i & 255);
     g_sink = read_sweep(buf, n, 2);
@@ -388,8 +355,8 @@ static void measure_bw(
     double agg_bpc[16], agg_gbs[16], ghz_vals[16];
     int t_cnt = trials > 16 ? 16 : trials;
     for (int t = 0; t < t_cnt; t++) {
-        pthread_t th[64];
-        bw_job_t jobs[64];
+        pthread_t th[MAX_THREADS];
+        bw_job_t jobs[MAX_THREADS];
         pthread_barrier_init(&g_bar, NULL, (unsigned int)nthreads);
         for (int i = 0; i < nthreads; i++) {
             jobs[i] = (bw_job_t){nthreads, per_thread_bytes, reps, 0.0, 0.0, 0.0};
@@ -422,8 +389,8 @@ static void *clock_worker(void *arg) {
 static double measure_allcore_ghz(int nthreads) {
     double samples[9];
     for (int r = 0; r < 9; r++) {
-        pthread_t th[64];
-        double out[64];
+        pthread_t th[MAX_THREADS];
+        double out[MAX_THREADS];
         pthread_barrier_init(&g_bar, NULL, (unsigned int)nthreads);
         for (int i = 0; i < nthreads; i++) {
             pthread_create(&th[i], NULL, clock_worker, &out[i]);
@@ -455,7 +422,7 @@ static double measure_fma_latency(void) {
 static double chase_pages(int num_pages, int stride_bytes, long steps) {
     if (num_pages <= 0 || stride_bytes < 64) return 0.0;
     size_t total = (size_t)num_pages * (size_t)stride_bytes;
-    uintptr_t *buf = (uintptr_t *)aligned_alloc(4096, total);
+    uintptr_t *buf = (uintptr_t *)alloc_aligned(4096, total);
     if (!buf) return 0.0;
     int *order = (int *)malloc((size_t)num_pages * sizeof(int));
     if (!order) {
@@ -538,7 +505,7 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
     atomic_init(&pool.done, 0);
     atomic_init(&pool.stop, 0);
     pool.nhelpers = nthreads - 1;
-    pthread_t th[64];
+    pthread_t th[MAX_THREADS];
     for (int i = 0; i < pool.nhelpers; i++) {
         pthread_create(&th[i], NULL, spin_helper, &pool);
     }
@@ -803,7 +770,7 @@ static void measure_handoff(
     if (bytes < (128UL << 10)) bytes = 128UL << 10;
     if (bytes > (1UL << 20)) bytes = 1UL << 20;
     size_t n_elems = bytes / sizeof(double);
-    double *buf = (double *)aligned_alloc(4096, bytes);
+    double *buf = (double *)alloc_aligned(4096, bytes);
     if (!buf) {
         *out_1r_bpc = 0.0;
         *out_agg_bpc = 0.0;
@@ -813,8 +780,8 @@ static void measure_handoff(
 
     pthread_barrier_t bar;
     pthread_barrier_init(&bar, NULL, (unsigned int)nthreads);
-    pthread_t th[64];
-    handoff_job_t jobs[64];
+    pthread_t th[MAX_THREADS];
+    handoff_job_t jobs[MAX_THREADS];
     for (int i = 0; i < nthreads; i++) {
         jobs[i].wid = i;
         jobs[i].nthreads = nthreads;
@@ -875,7 +842,7 @@ static void *hop_worker(void *arg) {
     hop_job_t *j = (hop_job_t *)arg;
     size_t bytes = (j->bytes + 4095) & ~(size_t)4095;
     size_t n = bytes / sizeof(double);
-    double *buf = (double *)aligned_alloc(64, bytes);
+    double *buf = (double *)alloc_aligned(64, bytes);
     if (!buf) return NULL;
     for (size_t i = 0; i < n; i += 8) buf[i] = (double)(i & 255);
     if (j->resident) g_sink = read_sweep(buf, n, 2);
@@ -906,8 +873,8 @@ static void *hop_worker(void *arg) {
 static double measure_hop(size_t per_thread_bytes, int w_lines, int resident, int nthreads) {
     double trials[5];
     for (int t = 0; t < 5; t++) {
-        pthread_t th[64];
-        hop_job_t jobs[64];
+        pthread_t th[MAX_THREADS];
+        hop_job_t jobs[MAX_THREADS];
         pthread_barrier_init(&g_bar, NULL, (unsigned int)nthreads);
         for (int i = 0; i < nthreads; i++) {
             jobs[i] = (hop_job_t){per_thread_bytes, w_lines, resident, 0.0};
@@ -949,17 +916,21 @@ static int amx_enable(void) {
     return syscall(SYS_arch_prctl, 0x1023, 18) == 0;
 }
 
+static void amx_load_default_cfg(void) {
+    tilecfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.palette_id = 1;
+    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
+    _tile_loadconfig(&cfg);
+}
+
 // mode 0: dot products only. mode 1: tiles stored contiguously (A and B each
 // two 1 KiB tiles per step). mode 2: A read in place, sixteen 64-byte rows per
 // tile at `a_stride` bytes apart, B contiguous.
 __attribute__((noinline))
 static double amx_step_ns(const uint8_t *a, const uint8_t *b, long steps, long passes,
                           int mode, long a_stride) {
-    tilecfg_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.palette_id = 1;
-    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
-    _tile_loadconfig(&cfg);
+    amx_load_default_cfg();
     _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
     _tile_loadd(4, a, 64); _tile_loadd(5, a + 1024, 64);
     _tile_loadd(6, b, 64); _tile_loadd(7, b + 1024, 64);
@@ -1012,11 +983,7 @@ typedef struct {
 
 __attribute__((noinline))
 static double amx_store_narrow_ns(float *stage, uint16_t *dst, long tiles, long tile_stride_e) {
-    tilecfg_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.palette_id = 1;
-    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
-    _tile_loadconfig(&cfg);
+    amx_load_default_cfg();
     _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
     const __m512i bias = _mm512_set1_epi32(0x7FFF);
     const __m512i one = _mm512_set1_epi32(1);
@@ -1063,8 +1030,6 @@ static double amx_pack_b_ns(const uint16_t *src, uint16_t *dst, long k_pairs, lo
     return (t1 - t0) / ((double)passes * (double)k_pairs * 2.0);
 }
 
-#define AMX_MAX_THREADS 64
-
 typedef struct {
     pthread_barrier_t *bar;
     long iters;
@@ -1085,11 +1050,7 @@ static void *amx_clock_worker(void *arg) {
         }
         return NULL;
     }
-    tilecfg_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.palette_id = 1;
-    for (int i = 0; i < 8; i++) { cfg.colsb[i] = 64; cfg.rows[i] = 16; }
-    _tile_loadconfig(&cfg);
+    amx_load_default_cfg();
     _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
     _tile_loadd(4, w->buf, 64); _tile_loadd(5, w->buf + 1024, 64);
     _tile_loadd(6, w->buf, 64); _tile_loadd(7, w->buf + 1024, 64);
@@ -1121,12 +1082,12 @@ static void *amx_clock_worker(void *arg) {
 
 static double measure_amx_allcore_ghz(int nthreads, double tdp_cy) {
     if (nthreads <= 1 || tdp_cy <= 0.0) return 0.0;
-    int nt = nthreads > AMX_MAX_THREADS ? AMX_MAX_THREADS : nthreads;
+    int nt = nthreads > MAX_THREADS ? MAX_THREADS : nthreads;
     pthread_barrier_t bar;
     pthread_barrier_init(&bar, NULL, (unsigned)nt);
     atomic_int failed;
     atomic_init(&failed, 0);
-    amx_clk_worker_t *ws = (amx_clk_worker_t *)aligned_alloc(64, (size_t)nt * sizeof(amx_clk_worker_t));
+    amx_clk_worker_t *ws = (amx_clk_worker_t *)alloc_aligned(64, (size_t)nt * sizeof(amx_clk_worker_t));
     if (!ws) {
         pthread_barrier_destroy(&bar);
         return 0.0;
@@ -1144,7 +1105,7 @@ static double measure_amx_allcore_ghz(int nthreads, double tdp_cy) {
             ws[i].buf[b + 1] = 0x3F;
         }
     }
-    pthread_t th[AMX_MAX_THREADS];
+    pthread_t th[MAX_THREADS];
     for (int i = 1; i < nt; i++) pthread_create(&th[i], NULL, amx_clock_worker, &ws[i]);
     amx_clock_worker(&ws[0]);
     for (int i = 1; i < nt; i++) pthread_join(th[i], NULL);
@@ -1171,7 +1132,7 @@ static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes, int nthreads) {
     if (!amx_enable()) return r;
     size_t region = l2_bytes / 4;                 // per operand, L2 resident
     size_t bytes = 2 * region + (4UL << 20);
-    uint16_t *buf = (uint16_t *)aligned_alloc(4096, bytes);
+    uint16_t *buf = (uint16_t *)alloc_aligned(4096, bytes);
     if (!buf) return r;
     for (size_t i = 0; i < bytes / 2; i++) buf[i] = (uint16_t)(0x3F00 + (i & 63));  // bf16 near 0.5..1
     const uint8_t *a = (const uint8_t *)buf;
@@ -1187,8 +1148,8 @@ static amx_probe_t measure_amx(size_t l1_bytes, size_t l2_bytes, int nthreads) {
     long strided_steps = a_stride / 64;
     double t_st = amx_step_cycles(a, b, strided_steps, 2, a_stride);
 
-    float *stage = (float *)aligned_alloc(64, 1024 * sizeof(float));
-    uint16_t *cdst = (uint16_t *)aligned_alloc(4096, 64 * 1024 * sizeof(uint16_t));
+    float *stage = (float *)alloc_aligned(64, 1024 * sizeof(float));
+    uint16_t *cdst = (uint16_t *)alloc_aligned(4096, 64 * 1024 * sizeof(uint16_t));
     double sn_vals[7], pb_vals[7];
     long k_pairs = (long)(region / 256);
     if (k_pairs < 64) k_pairs = 64;
@@ -1233,7 +1194,7 @@ int main(void) {
     if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0)
         nthreads = CPU_COUNT(&allowed);
     if (nthreads < 1) nthreads = 1;
-    if (nthreads > 64) nthreads = 64;
+    if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
 
     cache_info_t l1, l2, l3;
     detect_caches(&l1, &l2, &l3);

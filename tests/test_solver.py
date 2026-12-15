@@ -644,12 +644,21 @@ def test_codegen_can_emit_and_mojo_syntax() -> None:
     p_bf16 = Problem(512, 512, 512, DType.BF16)
     s_bf16 = solve(gnr, p_bf16, verify_with_z3=True, filter_fn=can_emit).best.schedule
     assert s_bf16.engine == "amx"
-    assert "llvm.x86.tdpbf16ps" in emit_kernel_fn(gnr, p_bf16, s_bf16, "k_amx_bf16")
+    src_amx_bf16 = emit_kernel_fn(gnr, p_bf16, s_bf16, "k_amx_bf16")
+    assert "amx_gemm_core[" in src_amx_bf16
+    assert "comptime CDT = DType.bfloat16" in src_amx_bf16
 
     p_f16 = Problem(512, 512, 512, DType.F16)
     s_f16 = solve(gnr, p_f16, verify_with_z3=True, filter_fn=can_emit).best.schedule
     assert s_f16.engine == "amx"
-    assert "llvm.x86.tdpfp16ps" in emit_kernel_fn(gnr, p_f16, s_f16, "k_amx_f16")
+    src_amx_f16 = emit_kernel_fn(gnr, p_f16, s_f16, "k_amx_f16")
+    assert "amx_gemm_core[" in src_amx_f16
+    assert "comptime CDT = DType.float16" in src_amx_f16
+    assert "amx-fp16" in src_amx_f16
+
+    amx_rt = (REPO_ROOT / "solver/mojo_rt/amx_rt.mojo").read_text(encoding="utf-8")
+    assert "llvm.x86.tdpbf16ps" in amx_rt
+    assert "llvm.x86.tdpfp16ps" in amx_rt
 
 
 def test_wisdom_cache_roundtrip_and_isolation(tmp_path: Path) -> None:
@@ -865,6 +874,51 @@ def _resolve_mojo_bin() -> str:
     pytest.skip("mojo compiler not found")
 
 
+def _build_and_run_mojo(tmp_path: Path, stem: str, src: str) -> str:
+    """Write Mojo source, build executable with repo include path, run it, and return stdout."""
+    src_path = tmp_path / f"{stem}.mojo"
+    bin_path = tmp_path / stem
+    src_path.write_text(src, encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
+    return proc.stdout
+
+
+def _build_mojo_asm(
+    tmp_path: Path, stem: str, src: str, target_cpu: str = "graniterapids"
+) -> str:
+    """Write Mojo source, compile assembly for `target_cpu`, and return the assembly text."""
+    src_path = tmp_path / f"{stem}.mojo"
+    asm_path = tmp_path / f"{stem}.s"
+    src_path.write_text(src, encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [
+            mojo_bin,
+            "build",
+            "-I",
+            str(REPO_ROOT),
+            "--target-cpu",
+            target_cpu,
+            "--emit",
+            "asm",
+            str(src_path),
+            "-o",
+            str(asm_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return asm_path.read_text(encoding="utf-8")
+
+
 def test_adaptive_mojo_execution(tmp_path: Path) -> None:
     """Compiled dual-variant adaptive selector kernel executes 70 calls cleanly with zero error."""
     from solver.codegen import can_emit, emit_adaptive_kernel, emit_module_header
@@ -914,14 +968,9 @@ def main() raises:
     print("ADAPTIVE active=" + String(sel.active) + " calls=" + String(sel.calls) + " err=" + String(err))
 """
     )
-    src_path = tmp_path / "adaptive_test.mojo"
-    bin_path = tmp_path / "adaptive_test"
-    src_path.write_text(src, encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run([mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)], check=True, capture_output=True, text=True)
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    assert "calls=70" in proc.stdout
-    assert "err=0.0" in proc.stdout
+    stdout = _build_and_run_mojo(tmp_path, "adaptive_test", src)
+    assert "calls=70" in stdout
+    assert "err=0.0" in stdout
 
 
 def test_codegen_mojo_execution(tmp_path: Path) -> None:
@@ -962,18 +1011,33 @@ def test_codegen_mojo_execution(tmp_path: Path) -> None:
         ("amx_bf16_fb", gnr, Problem(64, 64, 64, DType.BF16), Schedule(engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, nr_half_vecs=0, ku=1, kc=64, mc=32, nc=64, loop_order="nc_kc_mc", pm=2, pn=1, pk=1, pack_a="none", pack_b="per_worker_group")),
         ("amx_f16_fb", gnr, Problem(64, 64, 64, DType.F16), Schedule(engine="amx", compute_dtype=DType.F16, mr=16, nr_full_vecs=1, nr_half_vecs=0, ku=1, kc=32, mc=16, nc=16, loop_order="mc_kc_nc", pm=1, pn=2, pk=1, pack_a="per_worker", pack_b="per_worker_panel")),
         ("amx_f32_fast_fb", gnr, Problem(64, 64, 64, DType.F32, allow_fast=True), Schedule(engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, nr_half_vecs=0, ku=1, kc=32, mc=32, nc=64, loop_order="grid2d_rowblock", pm=1, pn=2, pk=1, grid_2d=True, pack_a="widen_per_worker", pack_b="per_worker_group")),
+        ("mc_blk_a_none", hsw, Problem(69, 77, 131, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pm=1, pn=2, pk=1, pack_a="none", pack_b="per_worker_panel", sweep_order="b_panel_major")),
+        ("mc_blk_a_pw", hsw, Problem(65, 73, 130, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pm=1, pn=2, pk=1, pack_a="per_worker", pack_b="per_worker_panel", sweep_order="b_panel_major")),
+        ("mc_pa_a_major_f64", hsw, Problem(69, 77, 131, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2, pack_a="per_worker", pack_b="per_worker_panel", sweep_order="a_panel_major", sw_prefetch_b=False)),
+        ("mc_pa_a_major_pf_f32", hsw, Problem(73, 81, 135, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2, pack_a="per_worker", pack_b="per_worker_panel", sweep_order="a_panel_major", sw_prefetch_b=True)),
+        ("mc_pa_b_major_pf_f64", hsw, Problem(65, 73, 130, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2, pack_a="per_worker", pack_b="per_worker_panel", sweep_order="b_panel_major", sw_prefetch_b=True)),
+        ("mc_pa_widen_f16", hsw, Problem(67, 75, 129, DType.F16), Schedule(engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2, pack_a="widen_per_worker", pack_b="per_worker_panel", sweep_order="a_panel_major", sw_prefetch_b=False, stage_c_f32=True)),
+        ("gemv_f32_nopf", gnr, Problem(1, 257, 129, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4, kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none", pack_b="none", sw_prefetch_b=False)),
+        ("gemv_f32_pf", gnr, Problem(1, 257, 129, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4, kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none", pack_b="none", sw_prefetch_b=True)),
+        ("gemv_f32_ksplit", gnr, Problem(1, 257, 129, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4, kc=64, mc=1, nc=257, loop_order="kc_mc_nc", pn=1, pk=2, pack_a="none", pack_b="none")),
+        ("gemv_f32_short_k", gnr, Problem(1, 257, 7, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4, kc=7, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none", pack_b="none", sw_prefetch_b=False)),
+        ("gemv_bf16_stage_c", gnr, Problem(1, 131, 97, DType.BF16), Schedule(engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4, kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none", pack_b="none", sw_prefetch_b=False)),
+        ("msplit_kcmcnc_f32_none", gnr, Problem(65, 24, 160, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1, nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="none")),
+        ("msplit_kcmcnc_f32_sharedb", gnr, Problem(65, 24, 160, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1, nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="shared_all")),
+        ("msplit_kcmcnc_f16_stagec", gnr, Problem(65, 24, 160, DType.F16), Schedule(engine="simd", compute_dtype=DType.F32, mr=8, nr_full_vecs=1, nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="none", stage_c_f32=True)),
+        ("rowdot_serial_t_f32", gnr, Problem(67, 2, 135, DType.F32), Schedule(engine="simd", compute_dtype=DType.F32, vec_axis="k", mr=4, nr_full_vecs=2, ku=2, kc=135, mc=4, nc=2, loop_order="mc_kc_nc", pm=2, pn=1, pk=1, pack_a="none", pack_b="transpose_cols")),
+        ("pack_a_f16_even_mr", gnr, Problem(67, 65, 73, DType.F16), Schedule(engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=2, ku=2, kc=32, mc=67, nc=32, loop_order="nc_kc_mc", pn=2, pack_a="per_worker", pack_b="per_worker_panel", stage_c_f32=True)),
+        ("kcmcnc_f64_bpf_row_ahead", gnr, Problem(65, 63, 131, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pn=2, pack_a="none", pack_b="none", sw_prefetch_b=True)),
     ]
+    assert len(cases) == 48
     for label, hw, prob, sched in cases:
         assert can_emit(hw, prob, sched), label
 
-    src_path = tmp_path / "codegen_test.mojo"
-    bin_path = tmp_path / "codegen_test"
-    src_path.write_text(emit_test_file(cases), encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run([mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)], check=True, capture_output=True, text=True)
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    assert "ALL CODEGEN TESTS PASSED" in proc.stdout
-    assert "FAIL" not in proc.stdout
+    stdout = _build_and_run_mojo(tmp_path, "codegen_test", emit_test_file(cases))
+    for label, _, _, _ in cases:
+        assert f"PASS {label}" in stdout
+    assert "ALL CODEGEN TESTS PASSED" in stdout
+    assert "FAIL" not in stdout
 
 
 def test_codegen_bugfix_guards_and_emissions() -> None:
@@ -1154,9 +1218,9 @@ def test_f64_cost_model_regressions() -> None:
     )
 
 
-def test_simd_5x5_4x6_and_mc_blocking_mojo_execution(tmp_path: Path) -> None:
-    """Verify 5x5/4x6 AVX-512 canonical tiles and execute MC-blocked b_panel_major kernels."""
-    from solver.codegen import emit_kernel_fn, emit_test_file
+def test_simd_5x5_4x6_and_mc_blocking_mojo_execution() -> None:
+    """Verify 5x5/4x6 AVX-512 canonical tiles and MC-blocked b_panel_major emission."""
+    from solver.codegen import emit_kernel_fn
     from solver.optimize import _simd_tiles
 
     gnr = granite_rapids_4c()
@@ -1190,66 +1254,6 @@ def test_simd_5x5_4x6_and_mc_blocking_mojo_execution(tmp_path: Path) -> None:
     assert "comptime PANEL_PAD = 64 // ES_CDT" in mc_gnr_src
     assert "comptime MC_BLK = 120" in mc_gnr_src
 
-    hsw = haswell_2c()
-    cases = [
-        (
-            "mc_blk_a_none",
-            hsw,
-            Problem(69, 77, 131, DType.F64),
-            Schedule(
-                engine="simd",
-                compute_dtype=DType.F64,
-                mr=4,
-                nr_full_vecs=3,
-                ku=2,
-                kc=64,
-                mc=16,
-                nc=48,
-                loop_order="nc_kc_mc",
-                pm=1,
-                pn=2,
-                pk=1,
-                pack_a="none",
-                pack_b="per_worker_panel",
-                sweep_order="b_panel_major",
-            ),
-        ),
-        (
-            "mc_blk_a_pw",
-            hsw,
-            Problem(65, 73, 130, DType.F64),
-            Schedule(
-                engine="simd",
-                compute_dtype=DType.F64,
-                mr=4,
-                nr_full_vecs=3,
-                ku=2,
-                kc=64,
-                mc=16,
-                nc=48,
-                loop_order="nc_kc_mc",
-                pm=1,
-                pn=2,
-                pk=1,
-                pack_a="per_worker",
-                pack_b="per_worker_panel",
-                sweep_order="b_panel_major",
-            ),
-        ),
-    ]
-    src_path = tmp_path / "mc_blk_test.mojo"
-    bin_path = tmp_path / "mc_blk_test"
-    src_path.write_text(emit_test_file(cases), encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run(
-        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    assert "PASS mc_blk_a_none" in proc.stdout
-    assert "PASS mc_blk_a_pw" in proc.stdout
 
 
 def test_amx_rt_helpers_mojo_execution(tmp_path: Path) -> None:
@@ -1419,18 +1423,8 @@ def main() raises:
     test_a_pack_and_pad()
     print("AMX_RT_OK")
 """
-    src_path = tmp_path / "amx_rt_test.mojo"
-    bin_path = tmp_path / "amx_rt_test"
-    src_path.write_text(mojo_src, encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run(
-        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    assert "AMX_RT_OK" in proc.stdout
+    stdout = _build_and_run_mojo(tmp_path, "amx_rt_test", mojo_src)
+    assert "AMX_RT_OK" in stdout
 
 
 def test_amx_codegen_and_cost_model_improvements() -> None:
@@ -1479,12 +1473,12 @@ def test_amx_codegen_and_cost_model_improvements() -> None:
     assert 256 in _amx_kc_candidates(gnr, 2048, 64)
 
     lb_512 = compute_lower_bound(gnr, Problem(512, 512, 512, DType.BF16), engine="amx")
-    cands_512 = [s for _, s in _gen_amx_candidates(gnr, Problem(512, 512, 512, DType.BF16), DType.BF16, lb_512, [(1, 4, 1, False)], set())]
+    cands_512 = [s for _, s in _gen_amx_candidates(gnr, Problem(512, 512, 512, DType.BF16), DType.BF16, lb_512, [(1, 4, 1, False)])]
     assert all((s.mr, s.nr_full_vecs) == (32, 2) for s in cands_512)
     assert all(not s.sw_prefetch_a for s in cands_512)
 
     lb_edge = compute_lower_bound(gnr, Problem(490, 490, 512, DType.BF16), engine="amx")
-    cands_edge = [s for _, s in _gen_amx_candidates(gnr, Problem(490, 490, 512, DType.BF16), DType.BF16, lb_edge, [(1, 4, 1, False)], set())]
+    cands_edge = [s for _, s in _gen_amx_candidates(gnr, Problem(490, 490, 512, DType.BF16), DType.BF16, lb_edge, [(1, 4, 1, False)])]
     assert any((s.mr, s.nr_full_vecs) == (32, 1) for s in cands_edge)
     assert any((s.mr, s.nr_full_vecs) == (16, 2) for s in cands_edge)
 
@@ -1494,10 +1488,13 @@ def test_amx_codegen_and_cost_model_improvements() -> None:
         replace(s_amx, kc=1024, nc=64),
         "k_amx_opt",
     )
+    assert "amx_gemm_core[" in amx_src
+    assert "comptime B_STREAM_T1 = True" in amx_src
+    amx_rt = (REPO_ROOT / "solver/mojo_rt/amx_rt.mojo").read_text(encoding="utf-8")
     for token in ("amx_pack_vnni_group", "amx_store_c_pair", "amx_pf_c", "panel_elems", "s + 1", "stage_w"):
-        assert token in amx_src
-    assert "to_data_cache()](arow" not in amx_src
-    assert "dst_c[unsafe_offset = r * n + j]" not in amx_src
+        assert token in amx_rt
+    assert "to_data_cache()](arow" not in amx_rt
+    assert "dst_c[unsafe_offset = r * n + j]" not in amx_rt
 
 
 def test_batch_autotune_and_skip_sol_probe(tmp_path: Path) -> None:
@@ -1718,70 +1715,7 @@ def test_gnr_tile_ranking_tlb_and_mc_pack_a() -> None:
 
 
 def test_mc_pack_a_and_vectorized_pack_a_mojo_execution(tmp_path: Path) -> None:
-    """Compile and verify MC-blocked per-worker pack_a kernels and vectorized pack_a_panel."""
-    from solver.codegen import emit_test_file
-
-    hsw = haswell_2c()
-    cases = [
-        (
-            "mc_pa_a_major_f64",
-            hsw,
-            Problem(69, 77, 131, DType.F64),
-            Schedule(
-                engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2,
-                kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2,
-                pack_a="per_worker", pack_b="per_worker_panel",
-                sweep_order="a_panel_major", sw_prefetch_b=False,
-            ),
-        ),
-        (
-            "mc_pa_a_major_pf_f32",
-            hsw,
-            Problem(73, 81, 135, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=3, ku=2,
-                kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2,
-                pack_a="per_worker", pack_b="per_worker_panel",
-                sweep_order="a_panel_major", sw_prefetch_b=True,
-            ),
-        ),
-        (
-            "mc_pa_b_major_pf_f64",
-            hsw,
-            Problem(65, 73, 130, DType.F64),
-            Schedule(
-                engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2,
-                kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2,
-                pack_a="per_worker", pack_b="per_worker_panel",
-                sweep_order="b_panel_major", sw_prefetch_b=True,
-            ),
-        ),
-        (
-            "mc_pa_widen_f16",
-            hsw,
-            Problem(67, 75, 129, DType.F16),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=3, ku=2,
-                kc=64, mc=16, nc=48, loop_order="nc_kc_mc", pn=2,
-                pack_a="widen_per_worker", pack_b="per_worker_panel",
-                sweep_order="a_panel_major", sw_prefetch_b=False, stage_c_f32=True,
-            ),
-        ),
-    ]
-    mojo_bin = _resolve_mojo_bin()
-    src_path = tmp_path / "mc_pack_a_test.mojo"
-    bin_path = tmp_path / "mc_pack_a_test"
-    src_path.write_text(emit_test_file(cases), encoding="utf-8")
-    subprocess.run(
-        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    for name, _, _, _ in cases:
-        assert f"PASS {name}" in proc.stdout
-
+    """Compile and verify vectorized pack_a_panel across dtypes and MR tile heights."""
     pack_unit_src = """from matmul import Matrix
 from solver.mojo_rt import pack_a_panel
 from std.memory import stack_allocation
@@ -1818,27 +1752,20 @@ def main() raises:
         check_pack[DType.float16, DType.float32, 6](rows, 13)
     print("PACK_A_PANEL_OK")
 """
-    pu_src = tmp_path / "pack_a_panel_test.mojo"
-    pu_bin = tmp_path / "pack_a_panel_test"
-    pu_src.write_text(pack_unit_src, encoding="utf-8")
-    subprocess.run(
-        [mojo_bin, "build", "-I", str(REPO_ROOT), str(pu_src), "-o", str(pu_bin)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    pu_proc = subprocess.run([str(pu_bin)], check=True, capture_output=True, text=True)
-    assert "PACK_A_PANEL_OK" in pu_proc.stdout
+    stdout = _build_and_run_mojo(tmp_path, "pack_a_panel_test", pack_unit_src)
+    assert "PACK_A_PANEL_OK" in stdout
+
 
 
 def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
-    """Emit AMX kernels, check streaming T1 hints, and verify spill-free GNR sweep assembly."""
+    """Emit AMX kernels, check streaming T1 hints, and verify spill-free bf16/f16 GNR sweep assembly."""
     from solver.codegen import emit_kernel_fn, emit_module_header
 
     gnr = granite_rapids_4c()
     p1 = Problem(1024, 1024, 1024, DType.BF16)
     p_stg = Problem(1024, 1024, 4096, DType.BF16)
     p_odd = Problem(100, 50, 75, DType.BF16)
+    p_f16 = Problem(1024, 1024, 1024, DType.F16)
 
     s_grp = Schedule(
         engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, ku=1,
@@ -1860,18 +1787,26 @@ def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
         kc=64, mc=32, nc=64, loop_order="nc_kc_mc", pn=2,
         pack_a="none", pack_b="per_worker_group", stage_c_f32=True,
     )
+    s_f16 = Schedule(
+        engine="amx", compute_dtype=DType.F16, mr=32, nr_full_vecs=2, ku=1,
+        kc=1024, mc=32, nc=256, loop_order="nc_kc_mc", pn=4,
+        pack_a="none", pack_b="per_worker_group",
+    )
 
     src_grp = emit_kernel_fn(gnr, p1, s_grp, "k_grp")
     src_pan = emit_kernel_fn(gnr, p1, s_pan, "k_pan")
     src_stg = emit_kernel_fn(gnr, p_stg, s_stg, "k_stg")
     src_odd = emit_kernel_fn(gnr, p_odd, s_odd, "k_odd")
+    src_f16 = emit_kernel_fn(gnr, p_f16, s_f16, "k_f16")
 
-    assert "llvm.x86.tileloaddt164', NoneType](Int8(6 + tn_i)" in src_grp
-    assert "llvm.x86.tileloadd64', NoneType](Int8(4 + tm_i)" in src_grp
-    assert "llvm.x86.tileloaddt164', NoneType](Int8(4 + tm_i)" in src_pan
-    assert "llvm.x86.tileloadd64', NoneType](Int8(6 + tn_i)" in src_pan
-    assert "if pf_c:" in src_grp and "amx_pf_c[SDT]" in src_grp
-    assert "2048 * 1024" in src_stg
+    assert "comptime B_STREAM_T1 = True" in src_grp
+    assert "comptime B_STREAM_T1 = False" in src_pan
+    assert "amx_gemm_core[" in src_stg
+    assert "amx_gemm_core[" in src_f16 and "amx-fp16" in src_f16
+
+    amx_rt = (REPO_ROOT / "solver/mojo_rt/amx_rt.mojo").read_text(encoding="utf-8")
+    for token in ("llvm.x86.tileloaddt164", "llvm.x86.tileloadd64", "if pf_c:", "amx_pf_c[SDT]", "2048 * 1024"):
+        assert token in amx_rt
 
     full_src = (
         emit_module_header()
@@ -1883,6 +1818,8 @@ def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
         + src_stg
         + "\n"
         + src_odd
+        + "\n"
+        + src_f16
         + "\ndef main():\n"
         + "    var ws = Workspace()\n"
         + "    var a = Matrix[DType.bfloat16](1024, 1024)\n"
@@ -1897,31 +1834,13 @@ def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
         + "    var b3 = Matrix[DType.bfloat16](75, 50)\n"
         + "    var c3 = Matrix[DType.bfloat16](100, 50)\n"
         + "    k_odd(c3, a3, b3, ws)\n"
+        + "    var a4 = Matrix[DType.float16](1024, 1024)\n"
+        + "    var b4 = Matrix[DType.float16](1024, 1024)\n"
+        + "    var c4 = Matrix[DType.float16](1024, 1024)\n"
+        + "    k_f16(c4, a4, b4, ws)\n"
     )
-    src_path = tmp_path / "gnr_amx.mojo"
-    asm_path = tmp_path / "gnr_amx.s"
-    src_path.write_text(full_src, encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run(
-        [
-            mojo_bin,
-            "build",
-            "-I",
-            str(REPO_ROOT),
-            "--target-cpu",
-            "graniterapids",
-            "--emit",
-            "asm",
-            str(src_path),
-            "-o",
-            str(asm_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    asm = asm_path.read_text(encoding="utf-8")
-    for op in ("tileloaddt1", "tileloadd", "tdpbf16ps", "vcvtne2ps2bf16", "ldtilecfg", "tilerelease"):
+    asm = _build_mojo_asm(tmp_path, "gnr_amx", full_src, target_cpu="graniterapids")
+    for op in ("tileloaddt1", "tileloadd", "tdpbf16ps", "tdpfp16ps", "vcvtne2ps2bf16", "ldtilecfg", "tilerelease"):
         assert op in asm
 
     fns: dict[str, list[str]] = {}
@@ -1955,11 +1874,12 @@ def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
                 loop_lines.append(stripped)
                 parts = stripped.split(None, 1)
                 if parts and parts[0] in ("jl", "jb", "jne", "jle") and len(parts) > 1 and parts[1] == loop_label:
-                    if any("tdpbf16ps" in item for item in loop_lines):
+                    if any(("tdpbf16ps" in item or "tdpfp16ps" in item) for item in loop_lines):
                         checked_loops += 1
                         assert not any("(%rsp)" in item for item in loop_lines), loop_lines
                     loop_label = None
     assert checked_loops >= len(sweep_fns)
+
 
 
 def test_shortlist_diversity_and_dead_prefetch_dedup() -> None:
@@ -2037,8 +1957,10 @@ def test_gemv_rowdot_msplit_and_vectorized_codegen_emissions() -> None:
         pack_a="none",
         pack_b="transpose_cols",
     )
+    tile_rt = (REPO_ROOT / "solver/mojo_rt/tile.mojo").read_text(encoding="utf-8")
     rowdot_src = emit_kernel_fn(gnr, Problem(1024, 2, 2048, DType.F32), s_rowdot, "k_rd")
-    assert "bt_elems * size_of[Scalar[SDT]]() <= 65536" in rowdot_src
+    assert "rowdot_driver[" in rowdot_src
+    assert "bt_elems * size_of[Scalar[SDT]]() <= 65536" in tile_rt
 
     s_ks = Schedule(
         engine="simd",
@@ -2078,8 +2000,9 @@ def test_gemv_rowdot_msplit_and_vectorized_codegen_emissions() -> None:
         stage_c_f32=True,
     )
     widen_src = emit_kernel_fn(gnr, Problem(128, 128, 256, DType.F16), s_widen, "k_wd")
-    assert "a_ptr.unsafe_load[width=W](offset=idx).cast[CDT]()" in widen_src
-    assert "c_work.unsafe_load[width=W](offset=idx).cast[SDT]()" in widen_src
+    assert "cast_range[SDT, CDT, W]" in widen_src
+    assert "cast_range[CT, SDT, W]" in widen_src
+    assert "src.unsafe_load[width=W](offset=idx).cast[dst_dt]()" in tile_rt
 
     s_gemv = Schedule(
         engine="simd",
@@ -2127,139 +2050,6 @@ def test_gemv_rowdot_msplit_and_vectorized_codegen_emissions() -> None:
         assert idx_pc < idx_ip
 
 
-def test_gemv_msplit_pack_a_and_rowdot_mojo_execution(tmp_path: Path) -> None:
-    """Compile and verify gemv_row_block, M-split kc_mc_nc, f16 pack_a_panel, rowdot, and BPF."""
-    from solver.codegen import emit_test_file
-
-    gnr = granite_rapids_4c()
-    cases = [
-        (
-            "gemv_f32_nopf",
-            gnr,
-            Problem(1, 257, 129, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
-                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
-                pack_b="none", sw_prefetch_b=False,
-            ),
-        ),
-        (
-            "gemv_f32_pf",
-            gnr,
-            Problem(1, 257, 129, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
-                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
-                pack_b="none", sw_prefetch_b=True,
-            ),
-        ),
-        (
-            "gemv_f32_ksplit",
-            gnr,
-            Problem(1, 257, 129, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
-                kc=64, mc=1, nc=257, loop_order="kc_mc_nc", pn=1, pk=2,
-                pack_a="none", pack_b="none",
-            ),
-        ),
-        (
-            "gemv_f32_short_k",
-            gnr,
-            Problem(1, 257, 7, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
-                kc=7, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
-                pack_b="none", sw_prefetch_b=False,
-            ),
-        ),
-        (
-            "gemv_bf16_stage_c",
-            gnr,
-            Problem(1, 131, 97, DType.BF16),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
-                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
-                pack_b="none", sw_prefetch_b=False,
-            ),
-        ),
-        (
-            "msplit_kcmcnc_f32_none",
-            gnr,
-            Problem(65, 24, 160, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1,
-                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
-                pm=2, pn=1, pk=1, pack_a="none", pack_b="none",
-            ),
-        ),
-        (
-            "msplit_kcmcnc_f32_sharedb",
-            gnr,
-            Problem(65, 24, 160, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1,
-                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
-                pm=2, pn=1, pk=1, pack_a="none", pack_b="shared_all",
-            ),
-        ),
-        (
-            "msplit_kcmcnc_f16_stagec",
-            gnr,
-            Problem(65, 24, 160, DType.F16),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=8, nr_full_vecs=1,
-                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
-                pm=2, pn=1, pk=1, pack_a="none", pack_b="none", stage_c_f32=True,
-            ),
-        ),
-        (
-            "rowdot_serial_t_f32",
-            gnr,
-            Problem(67, 2, 135, DType.F32),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, vec_axis="k", mr=4,
-                nr_full_vecs=2, ku=2, kc=135, mc=4, nc=2, loop_order="mc_kc_nc",
-                pm=2, pn=1, pk=1, pack_a="none", pack_b="transpose_cols",
-            ),
-        ),
-        (
-            "pack_a_f16_even_mr",
-            gnr,
-            Problem(67, 65, 73, DType.F16),
-            Schedule(
-                engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=2, ku=2,
-                kc=32, mc=67, nc=32, loop_order="nc_kc_mc", pn=2,
-                pack_a="per_worker", pack_b="per_worker_panel", stage_c_f32=True,
-            ),
-        ),
-        (
-            "kcmcnc_f64_bpf_row_ahead",
-            gnr,
-            Problem(65, 63, 131, DType.F64),
-            Schedule(
-                engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2,
-                kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pn=2,
-                pack_a="none", pack_b="none", sw_prefetch_b=True,
-            ),
-        ),
-    ]
-    src_path = tmp_path / "exec_new_paths.mojo"
-    bin_path = tmp_path / "exec_new_paths"
-    src_path.write_text(emit_test_file(cases), encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run(
-        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
-    for name, _, _, _ in cases:
-        assert f"PASS {name}" in proc.stdout
-    assert "ALL CODEGEN TESTS PASSED" in proc.stdout
-
-
 def test_gemv_graniterapids_asm_no_prefetch_or_spills(tmp_path: Path) -> None:
     """Verify Granite Rapids ASM for pf=False gemv_row_block has zero spills or prefetches in the FMA loop."""
     from solver.codegen import emit_kernel_fn, emit_module_header
@@ -2294,29 +2084,7 @@ def test_gemv_graniterapids_asm_no_prefetch_or_spills(tmp_path: Path) -> None:
         + "    var c = Matrix[DType.float32](1, 11008)\n"
         + "    gemv_gr(c, a, b, ws)\n"
     )
-    src_path = tmp_path / "gnr_gemv.mojo"
-    asm_path = tmp_path / "gnr_gemv.s"
-    src_path.write_text(full_src, encoding="utf-8")
-    mojo_bin = _resolve_mojo_bin()
-    subprocess.run(
-        [
-            mojo_bin,
-            "build",
-            "-I",
-            str(REPO_ROOT),
-            "--target-cpu",
-            "graniterapids",
-            "--emit",
-            "asm",
-            str(src_path),
-            "-o",
-            str(asm_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    asm = asm_path.read_text(encoding="utf-8")
+    asm = _build_mojo_asm(tmp_path, "gnr_gemv", full_src, target_cpu="graniterapids")
     blocks: list[list[str]] = []
     cur: list[str] = []
     for line in asm.splitlines():
@@ -2330,5 +2098,160 @@ def test_gemv_graniterapids_asm_no_prefetch_or_spills(tmp_path: Path) -> None:
     assert sum("vfmadd" in x for x in best_blk) >= 16
     assert sum("prefetch" in x for x in best_blk) == 0
     assert not any("(%rsp)" in x for x in best_blk), best_blk
+
+
+def test_assign_busiest_worker_o1_matches_bruteforce() -> None:
+    """Verify O(1) per-worker 2D grid geometry matches brute-force tile simulation."""
+    from solver.cost_model import _assign_busiest_worker
+    from solver.schedule import ceildiv
+
+    def bruteforce_grid2d(
+        hw: HardwareSpec, prob: Problem, sched: Schedule
+    ) -> tuple[float, float, float, float, float, float]:
+        m, n = prob.m, prob.n
+        nr = sched.effective_nr(hw)
+        lanes = hw.lanes(sched.compute_dtype)
+        workers = sched.active_workers()
+        num_cols = ceildiv(n, nr)
+        num_mp = ceildiv(m, sched.mr)
+        unit_cols = 16 if sched.engine == "amx" else lanes
+        col_vecs = sched.nr_full_vecs + sched.nr_half_vecs
+        last_n_cols = n - (num_cols - 1) * nr
+        last_vecs = ceildiv(last_n_cols, unit_cols)
+        last_m_rows = m - (num_mp - 1) * sched.mr
+
+        tile_costs = [
+            col_vecs if (idx // num_mp) < (num_cols - 1) else last_vecs
+            for idx in range(num_cols * num_mp)
+        ]
+        total_cost = sum(tile_costs)
+
+        def tile_at(cost: int) -> int:
+            acc = 0
+            for idx, tc in enumerate(tile_costs):
+                if acc >= cost:
+                    return idx
+                acc += tc
+            return len(tile_costs)
+
+        max_fma_weight = 0.0
+        max_full = max_tm = max_tn = 0.0
+        max_cols = 1
+        for w in range(workers):
+            s_idx = tile_at(total_cost * w // workers)
+            e_idx = tile_at(total_cost * (w + 1) // workers)
+            if s_idx >= e_idx:
+                continue
+            cols_touched = (e_idx - 1) // num_mp - (s_idx // num_mp) + 1
+            max_cols = max(max_cols, cols_touched)
+            w_weight = 0.0
+            w_full = w_tm = w_tn = 0
+            for idx in range(s_idx, e_idx):
+                cp, rp = divmod(idx, num_mp)
+                full_m = rp < (num_mp - 1) or last_m_rows == sched.mr
+                full_n = cp < (num_cols - 1) or last_n_cols == nr
+                rows = sched.mr if full_m else last_m_rows
+                vecs = col_vecs if cp < (num_cols - 1) else last_vecs
+                w_weight += float(vecs * rows)
+                if not full_n:
+                    w_tn += 1
+                elif full_m:
+                    w_full += 1
+                else:
+                    w_tm += 1
+            if w_weight > max_fma_weight:
+                max_fma_weight = w_weight
+                max_full = float(w_full)
+                max_tm = float(w_tm)
+                max_tn = float(w_tn)
+        ideal = float(m) * float(ceildiv(n, unit_cols)) / float(workers)
+        packed = float(min(n, max_cols * nr))
+        return (
+            max_full,
+            max_tm,
+            max_tn,
+            packed,
+            packed,
+            max(1.0, max_fma_weight / max(1.0, ideal)),
+        )
+
+    gnr = granite_rapids_4c()
+    hsw = haswell_2c()
+    cases = [
+        (hsw, Problem(64, 96, 64, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=64, nc=24, loop_order="grid2d_col", pm=1, pn=2, pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_panel")),
+        (gnr, Problem(127, 513, 301, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=6, nr_full_vecs=4, nr_half_vecs=1, ku=2, kc=301, mc=48, nc=80, loop_order="grid2d_rowblock", pm=2, pn=2, pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_group")),
+        (gnr, Problem(490, 490, 512, DType.BF16), Schedule(engine="amx", compute_dtype=DType.BF16, mr=32, nr_full_vecs=2, ku=1, kc=512, mc=32, nc=128, loop_order="grid2d_rowblock", pm=2, pn=2, pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_group")),
+        (gnr, Problem(17, 17, 64, DType.BF16), Schedule(engine="amx", compute_dtype=DType.BF16, mr=16, nr_full_vecs=1, ku=1, kc=64, mc=16, nc=16, loop_order="grid2d_rowblock", pm=2, pn=2, pk=1, grid_2d=True, pack_a="none", pack_b="per_worker_group")),
+    ]
+    for hw, prob, sched in cases:
+        g = _assign_busiest_worker(hw, prob, sched)
+        bf = bruteforce_grid2d(hw, prob, sched)
+        assert g.full_tiles == pytest.approx(bf[0], abs=1e-12)
+        assert g.tail_m_tiles == pytest.approx(bf[1], abs=1e-12)
+        assert g.tail_n_tiles == pytest.approx(bf[2], abs=1e-12)
+        assert g.cols_packed == pytest.approx(bf[3], abs=1e-12)
+        assert g.n_w == pytest.approx(bf[4], abs=1e-12)
+        assert g.imbalance == pytest.approx(bf[5], abs=1e-12)
+
+
+def test_decode_gemv_emitted_equiv_dedup() -> None:
+    """Verify decode GEMV schedules collapse non-emitted blocking differences while keeping prefetch and split distinct."""
+    from dataclasses import replace
+
+    from solver.optimize import _emitted_equiv_key
+
+    gnr = granite_rapids_4c()
+    prob = Problem(1, 4096, 2048, DType.F32)
+    s_base = Schedule(
+        engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=6, ku=4,
+        kc=64, mc=1, nc=256, loop_order="kc_mc_nc", pm=1, pn=4, pk=1,
+        pack_a="none", pack_b="none", sw_prefetch_b=False,
+    )
+    assert s_base.uses_decode_gemv(prob)
+    s_diff_nc_ku = replace(s_base, nc=512, ku=2, nr_full_vecs=4)
+    assert _emitted_equiv_key(prob, s_base, gnr) == _emitted_equiv_key(prob, s_diff_nc_ku, gnr)
+    s_pf = replace(s_base, sw_prefetch_b=True)
+    s_pn2 = replace(s_base, pn=2)
+    assert _emitted_equiv_key(prob, s_base, gnr) != _emitted_equiv_key(prob, s_pf, gnr)
+    assert _emitted_equiv_key(prob, s_base, gnr) != _emitted_equiv_key(prob, s_pn2, gnr)
+
+
+def test_eval_pack_b_prefetch_matches_codegen_pfl() -> None:
+    """Verify Schedule.compute_pfl agrees with codegen helper and zero pfl gives no prefetch delta."""
+    from dataclasses import replace
+
+    from solver.codegen import _compute_pfl
+    from solver.cost_model import evaluate
+
+    gnr = granite_rapids_4c()
+    hsw = haswell_2c()
+    cases = [
+        (gnr, Problem(384, 384, 384, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=384, mc=384, nc=96, loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none", pack_b="per_worker_panel", sw_prefetch_b=True)),
+        (gnr, Problem(512, 512, 512, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=6, nr_full_vecs=4, ku=2, kc=128, mc=512, nc=96, loop_order="nc_kc_mc", pm=1, pn=4, pk=1, pack_a="none", pack_b="per_worker_panel", sw_prefetch_b=True)),
+        (hsw, Problem(64, 64, 128, DType.BF16), Schedule(engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=2, ku=2, kc=64, mc=64, nc=32, loop_order="nc_kc_mc", pm=1, pn=2, pk=1, pack_a="none", pack_b="per_worker_panel", sw_prefetch_b=True)),
+        (hsw, Problem(71, 83, 135, DType.F64), Schedule(engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2, kc=64, mc=71, nc=24, loop_order="nc_kc_mc", pm=1, pn=2, pk=1, pack_a="per_worker", pack_b="per_worker_panel", sweep_order="b_panel_major", sw_prefetch_b=True)),
+    ]
+    for hw, prob, sched in cases:
+        pfl = sched.compute_pfl(hw, prob)
+        assert pfl == _compute_pfl(hw, prob, sched)
+        if pfl == 0:
+            s_off = replace(sched, sw_prefetch_b=False)
+            assert evaluate(hw, prob, sched).total_ns == evaluate(hw, prob, s_off).total_ns
+
+
+def test_emit_test_file_forwards_allow_fast_tol() -> None:
+    """Verify emit_test_file forwards allow_fast when choosing verification tolerances."""
+    from solver.codegen import emit_test_file
+
+    hsw = haswell_2c()
+    sched = Schedule(
+        engine="simd", compute_dtype=DType.F32, mr=4, nr_full_vecs=3, ku=2,
+        kc=64, mc=32, nc=24, loop_order="nc_kc_mc", pm=1, pn=2, pk=1,
+        pack_a="none", pack_b="per_worker_panel",
+    )
+    fast_src = emit_test_file([("fast_f32", hsw, Problem(32, 32, 64, DType.F32, allow_fast=True), sched)])
+    strict_src = emit_test_file([("strict_f32", hsw, Problem(32, 32, 64, DType.F32, allow_fast=False), sched)])
+    assert "_verify_match('fast_f32', c, ref_m, 0.05, True, False)" in fast_src
+    assert "_verify_match('strict_f32', c, ref_m, 0.0002, True, False)" in strict_src
 
 

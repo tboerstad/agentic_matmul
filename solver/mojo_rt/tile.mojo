@@ -1,5 +1,9 @@
 """Architecture-parametric Mojo register-tile, packing, and row-dot primitives."""
 
+from max.algorithm import parallelize
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from solver.mojo_rt.workspace import Workspace
 from std.collections import Array
 from std.sys import simd_width_of, size_of
 from std.sys.intrinsics import (
@@ -8,6 +12,50 @@ from std.sys.intrinsics import (
     masked_store,
     prefetch,
 )
+
+
+@always_inline
+def _lane_iota[W: Int]() -> SIMD[DType.int32, W]:
+    """Return lane indices `[0, 1, ..., W - 1]` as an int32 SIMD vector."""
+    var lane = SIMD[DType.int32, W]()
+    comptime for e in range(W):
+        lane[e] = Int32(e)
+    return lane
+
+
+@always_inline
+def _store_row_vecs[
+    cdtype: DType,
+    sd_c: DType,
+    NV: Int,
+    N_ACC: Int,
+    co: MutOrigin,
+](
+    c_row: Pointer[Scalar[sd_c], co],
+    acc: Array[SIMD[cdtype, simd_width_of[cdtype]()], N_ACC],
+    row_base: Int,
+    cols: Int,
+    accumulate: Bool,
+    lane: SIMD[DType.int32, simd_width_of[cdtype]()],
+):
+    """Store one row of `NV` accumulator vectors with full/masked tail handling."""
+    comptime W = simd_width_of[cdtype]()
+    comptime for v in range(NV):
+        var col0 = v * W
+        var dst = c_row.unsafe_offset(col0)
+        var val = acc[row_base + v]
+        if col0 + W <= cols:
+            if accumulate:
+                val = dst.unsafe_load[width=W]().cast[cdtype]() + val
+            dst.unsafe_store(val.cast[sd_c]())
+        elif col0 < cols:
+            var mask = lane.lt(SIMD[DType.int32, W](Int32(cols - col0)))
+            if accumulate:
+                var prev = masked_load[W](
+                    dst, mask, SIMD[sd_c, W](0)
+                ).cast[cdtype]()
+                val = prev + val
+            masked_store[W](val.cast[sd_c](), dst, mask=mask)
 
 
 @always_inline
@@ -255,33 +303,17 @@ def tile_core[
                 c, c_rs, acc, acc_h, accumulate
             )
         else:
-            var lane = SIMD[DType.int32, W]()
-            comptime for e in range(W):
-                lane[e] = Int32(e)
+            var lane = _lane_iota[W]()
             comptime for r in range(MR):
                 comptime if NV > 0:
-                    comptime for v in range(NV):
-                        var col0 = v * W
-                        var dst = c.unsafe_offset(r * c_rs + col0)
-                        if col0 + W <= cols:
-                            var val = acc[r * NV + v]
-                            if accumulate:
-                                val = (
-                                    dst.unsafe_load[width=W]().cast[cdtype]()
-                                    + val
-                                )
-                            dst.unsafe_store(val.cast[sd_c]())
-                        elif col0 < cols:
-                            var mask = lane.lt(
-                                SIMD[DType.int32, W](Int32(cols - col0))
-                            )
-                            var val = acc[r * NV + v]
-                            if accumulate:
-                                var prev = masked_load[W](
-                                    dst, mask, SIMD[sd_c, W](0)
-                                ).cast[cdtype]()
-                                val = prev + val
-                            masked_store[W](val.cast[sd_c](), dst, mask)
+                    _store_row_vecs[cdtype, sd_c, NV](
+                        c.unsafe_offset(r * c_rs),
+                        acc,
+                        r * NV,
+                        cols,
+                        accumulate,
+                        lane,
+                    )
                 comptime if NH == 1:
                     var col_h = NV * W
                     var dst_h = c.unsafe_offset(r * c_rs + col_h)
@@ -331,9 +363,9 @@ def tile_mul[
     cols: Int,
     accumulate: Bool,
 ):
-    var none = Array[Scalar[sd_b], 1](fill=0)
+    var b_imm = b.as_imm()
     tile_core[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU, 0, BPF, FULL_N](
-        c, c_rs, a, a_rs, a_ks, b, b_ks, kc, cols, accumulate, none.unsafe_ptr(), 0
+        c, c_rs, a, a_rs, a_ks, b_imm, b_ks, kc, cols, accumulate, b_imm, 0
     )
 
 
@@ -461,9 +493,7 @@ def _masked_tile[
 ):
     """Thread-safe ragged right-edge tile over unpacked B via lane masks."""
     comptime W = simd_width_of[cdtype]()
-    var lane = SIMD[DType.int32, W]()
-    comptime for e in range(W):
-        lane[e] = Int32(e)
+    var lane = _lane_iota[W]()
     var masks = Array[SIMD[DType.bool, W], NV](uninitialized=True)
     comptime for v in range(NV):
         masks[v] = lane.lt(SIMD[DType.int32, W](Int32(cols - v * W)))
@@ -494,22 +524,9 @@ def _masked_tile[
         p += 1
 
     comptime for r in range(R):
-        comptime for v in range(NV):
-            var col0 = v * W
-            var dst = c.unsafe_offset(r * c_rs + col0)
-            if col0 + W <= cols:
-                var val = acc[r * NV + v]
-                if accumulate:
-                    val = dst.unsafe_load[width=W]().cast[cdtype]() + val
-                dst.unsafe_store(val.cast[sd_c]())
-            elif col0 < cols:
-                var val = acc[r * NV + v]
-                if accumulate:
-                    var prev = masked_load[W](
-                        dst, masks[v], SIMD[sd_c, W](0)
-                    ).cast[cdtype]()
-                    val = prev + val
-                masked_store[W](val.cast[sd_c](), dst, mask=masks[v])
+        _store_row_vecs[cdtype, sd_c, NV](
+            c.unsafe_offset(r * c_rs), acc, r * NV, cols, accumulate, lane
+        )
 
 
 def tile_edge[
@@ -636,88 +653,47 @@ def pack_a_panel[
 ):
     """Pack `rows` (<= MR) x `kc` of A into [k][MR] layout, casting `sdtype` -> `pdtype`."""
     if rows == MR:
-        comptime if (sdtype == DType.float16 or sdtype == DType.bfloat16) and pdtype != sdtype:
-            var p = 0
-            comptime if MR % 2 == 0:
-                while p + 8 <= kc:
-                    comptime for g in range(MR // 2):
-                        var v0 = (
-                            a_row0.unsafe_offset((2 * g) * a_rs + p)
-                            .unsafe_load[width=8]()
-                            .cast[pdtype]()
-                        )
-                        var v1 = (
-                            a_row0.unsafe_offset((2 * g + 1) * a_rs + p)
-                            .unsafe_load[width=8]()
-                            .cast[pdtype]()
-                        )
-                        var iv = v0.interleave(v1)
-                        comptime for e in range(8):
-                            dst.unsafe_offset((p + e) * MR + 2 * g).unsafe_store(
-                                iv.slice[2, offset = 2 * e]()
-                            )
-                    p += 8
-            else:
-                while p + 8 <= kc:
-                    comptime for r in range(MR):
-                        var v = (
-                            a_row0.unsafe_offset(r * a_rs + p)
-                            .unsafe_load[width=8]()
-                            .cast[pdtype]()
-                        )
-                        comptime for e in range(8):
-                            dst[unsafe_offset = (p + e) * MR + r] = v[e]
-                    p += 8
-            while p < kc:
-                comptime for r in range(MR):
-                    dst[unsafe_offset = p * MR + r] = (
-                        a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
-                    )
-                p += 1
-        elif MR % 2 == 0:
-            var p = 0
-            while p + 4 <= kc:
+        comptime VEC = 8 if (
+            (sdtype == DType.float16 or sdtype == DType.bfloat16)
+            and pdtype != sdtype
+        ) else 4
+        var p = 0
+        comptime if MR % 2 == 0:
+            while p + VEC <= kc:
                 comptime for g in range(MR // 2):
                     var v0 = (
                         a_row0.unsafe_offset((2 * g) * a_rs + p)
-                        .unsafe_load[width=4]()
+                        .unsafe_load[width=VEC]()
                         .cast[pdtype]()
                     )
                     var v1 = (
                         a_row0.unsafe_offset((2 * g + 1) * a_rs + p)
-                        .unsafe_load[width=4]()
+                        .unsafe_load[width=VEC]()
                         .cast[pdtype]()
                     )
                     var iv = v0.interleave(v1)
-                    comptime for e in range(4):
+                    comptime for e in range(VEC):
                         dst.unsafe_offset((p + e) * MR + 2 * g).unsafe_store(
                             iv.slice[2, offset = 2 * e]()
                         )
-                p += 4
-            while p < kc:
-                comptime for r in range(MR):
-                    dst[unsafe_offset = p * MR + r] = (
-                        a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
-                    )
-                p += 1
+                p += VEC
         else:
-            var p = 0
-            while p + 4 <= kc:
+            while p + VEC <= kc:
                 comptime for r in range(MR):
                     var v = (
                         a_row0.unsafe_offset(r * a_rs + p)
-                        .unsafe_load[width=4]()
+                        .unsafe_load[width=VEC]()
                         .cast[pdtype]()
                     )
-                    comptime for e in range(4):
+                    comptime for e in range(VEC):
                         dst[unsafe_offset = (p + e) * MR + r] = v[e]
-                p += 4
-            while p < kc:
-                comptime for r in range(MR):
-                    dst[unsafe_offset = p * MR + r] = (
-                        a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
-                    )
-                p += 1
+                p += VEC
+        while p < kc:
+            comptime for r in range(MR):
+                dst[unsafe_offset = p * MR + r] = (
+                    a_row0[unsafe_offset = r * a_rs + p].cast[pdtype]()
+                )
+            p += 1
     else:
         for p in range(kc):
             for r in range(MR):
@@ -844,6 +820,7 @@ def gemv_row_block[
                 comptime for v in range(4, 8):
                     acc[v] = SIMD[cdtype, W](0)
 
+                comptime LPE = 64 // size_of[Scalar[sd_b]]()
                 comptime for u in range(KU_G):
                     comptime CHAIN = (u & 1) * 4
                     var av = SIMD[cdtype, W](
@@ -851,13 +828,13 @@ def gemv_row_block[
                     )
                     var brow = b.unsafe_offset((p + u) * n + j)
                     comptime if PF > 0:
-                        comptime for v in range(4):
+                        comptime for o in range(0, STEP, LPE):
                             prefetch[
                                 PrefetchOptions()
                                 .for_read()
                                 .high_locality()
                                 .to_data_cache()
-                            ](b.unsafe_offset((p + u + PF) * n + j + v * W))
+                            ](b.unsafe_offset((p + u + PF) * n + j + o))
                     comptime for v in range(4):
                         acc[CHAIN + v] = av.fma(
                             brow.unsafe_load[width=W](offset=v * W).cast[
@@ -932,4 +909,175 @@ def gemv_row_block[
             p += 1
 
         jb += blk
+
+
+@always_inline
+def cast_range[
+    src_dt: DType,
+    dst_dt: DType,
+    W: Int,
+    dst_o: MutOrigin,
+    src_o: Origin,
+](
+    dst: Pointer[Scalar[dst_dt], dst_o],
+    src: Pointer[Scalar[src_dt], src_o],
+    count: Int,
+):
+    """Elementwise cast of `count` elements from `src` to `dst` using SIMD width `W`."""
+    var idx = 0
+    while idx + W <= count:
+        dst.unsafe_store(
+            offset=idx, val=src.unsafe_load[width=W](offset=idx).cast[dst_dt]()
+        )
+        idx += W
+    while idx < count:
+        dst[unsafe_offset=idx] = src[unsafe_offset=idx].cast[dst_dt]()
+        idx += 1
+
+
+def rowdot_driver[
+    SDT: DType,
+    CDT: DType,
+    R: Int,
+    NC: Int,
+    KU: Int,
+    TRANSPOSE: Bool,
+    NW_CAP: Int,
+    LAUNCHER: Int,
+](
+    mut c: Matrix[SDT],
+    a: Matrix[SDT],
+    b: Matrix[SDT],
+    mut ws: Workspace,
+):
+    """Execute a K-vectorized row-dot GEMM with optional B transpose and multi-threading."""
+    var m = a.rows
+    var n = b.cols
+    var k = a.cols
+    if m == 0 or n == 0:
+        return
+    var c_ptr = c.data.unsafe_ptr().unsafe_as_noalias()
+    var a_ptr = a.data.unsafe_ptr().as_imm().unsafe_as_noalias()
+    var b_ptr = b.data.unsafe_ptr().as_imm().unsafe_as_noalias()
+    if k == 0:
+        for i in range(m * n):
+            c_ptr[unsafe_offset=i] = Scalar[SDT](0)
+        return
+    var groups = (m + R - 1) // R
+    var nw = min(NW_CAP, groups)
+    comptime if not TRANSPOSE:
+        def worker(
+            wid: Int,
+        ) {mut c_ptr, imm a_ptr, imm b_ptr, imm m, imm n, imm k, imm groups, imm nw}:
+            var g0 = (wid * groups) // nw
+            var g1 = ((wid + 1) * groups) // nw
+            for g in range(g0, g1):
+                var i0 = g * R
+                var rows = min(R, m - i0)
+                rowdot_tile[CDT, SDT, SDT, SDT, R, NC, KU](
+                    c_ptr.unsafe_offset(i0 * n),
+                    n,
+                    a_ptr.unsafe_offset(i0 * k),
+                    k,
+                    b_ptr,
+                    k,
+                    k,
+                    rows,
+                )
+
+        comptime if LAUNCHER == 2:
+            if nw <= 1:
+                worker(0)
+            else:
+                parallelize(worker, nw, nw)
+        elif LAUNCHER == 0:
+            worker(0)
+        else:
+            if nw <= 1:
+                worker(0)
+            else:
+                fork_join(worker, nw)
+    else:
+        var bt_elems = NC * k
+        var phase_off = ((bt_elems * size_of[Scalar[SDT]]() + 63) // 64) * 64
+        var scratch = ws.reserve(phase_off + 64)
+        var bt = scratch.unsafe_bitcast[Scalar[SDT]]()
+        var phase = scratch.unsafe_offset(phase_off).unsafe_bitcast[Int]()
+        var ph0_w = min(nw, max(1, k // 256))
+        var serial_t = bt_elems * size_of[Scalar[SDT]]() <= 65536 or ph0_w <= 1
+        if serial_t:
+            for p in range(k):
+                var row = b_ptr.unsafe_offset(p * n)
+                comptime for j in range(NC):
+                    if j < n:
+                        bt[unsafe_offset = j * k + p] = row[unsafe_offset=j]
+            phase[unsafe_offset=0] = 1
+        else:
+            phase[unsafe_offset=0] = 0
+
+        def run_phase(
+            wid: Int,
+        ) {
+            mut c_ptr,
+            mut bt,
+            imm a_ptr,
+            imm b_ptr,
+            imm phase,
+            imm m,
+            imm n,
+            imm k,
+            imm groups,
+            imm nw,
+            imm ph0_w,
+        }:
+            if phase[unsafe_offset=0] == 0:
+                var p0 = (wid * k) // ph0_w
+                var p1 = ((wid + 1) * k) // ph0_w
+                for p in range(p0, p1):
+                    var row = b_ptr.unsafe_offset(p * n)
+                    for j in range(min(n, NC)):
+                        bt[unsafe_offset = j * k + p] = row[unsafe_offset=j]
+                return
+            var g0 = (wid * groups) // nw
+            var g1 = ((wid + 1) * groups) // nw
+            for g in range(g0, g1):
+                var i0 = g * R
+                var rows = min(R, m - i0)
+                rowdot_tile[CDT, SDT, SDT, SDT, R, NC, KU](
+                    c_ptr.unsafe_offset(i0 * n),
+                    n,
+                    a_ptr.unsafe_offset(i0 * k),
+                    k,
+                    bt,
+                    k,
+                    k,
+                    rows,
+                )
+
+        if not serial_t:
+            comptime if LAUNCHER == 2:
+                if ph0_w <= 1:
+                    run_phase(0)
+                else:
+                    parallelize(run_phase, ph0_w, ph0_w)
+            elif LAUNCHER == 0:
+                run_phase(0)
+            else:
+                if ph0_w <= 1:
+                    run_phase(0)
+                else:
+                    fork_join(run_phase, ph0_w)
+            phase[unsafe_offset=0] = 1
+        comptime if LAUNCHER == 2:
+            if nw <= 1:
+                run_phase(0)
+            else:
+                parallelize(run_phase, nw, nw)
+        elif LAUNCHER == 0:
+            run_phase(0)
+        else:
+            if nw <= 1:
+                run_phase(0)
+            else:
+                fork_join(run_phase, nw)
 

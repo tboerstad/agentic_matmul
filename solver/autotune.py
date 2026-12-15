@@ -200,36 +200,14 @@ def _parse_measured_rows(
     return by_name
 
 
-def measure_candidates(
-    hw: HardwareSpec,
-    prob: Problem,
-    candidates: list[CandidateResult],
-    epochs: int = 5,
-    runs: int = 8,
-    mojo_bin: str | Path | None = None,
-    tournament: bool = True,
-    skip_sol_probe: bool = False,
-) -> list[MeasuredCandidate]:
-    """Compile and run an interleaved round-robin tournament or sequential benchmark."""
+def _compile_and_run_mojo(
+    src: str, stem: str, mojo_bin: str | Path | None
+) -> str:
     repo_root = Path(__file__).resolve().parent.parent
     mojo = str(mojo_bin) if mojo_bin is not None else _default_mojo_bin()
-    cal_sol = calibrated_sol_tuple(hw) if skip_sol_probe else None
-    specs = [
-        BenchSpec(name=f"s{i}", hw=hw, prob=prob, sched=cand.schedule)
-        for i, cand in enumerate(candidates)
-    ]
-    if tournament:
-        src = emit_tournament_file(
-            hw, prob, specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
-        )
-    else:
-        src = emit_bench_file(
-            specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
-        )
-
     with tempfile.TemporaryDirectory() as tmp:
-        src_path = Path(tmp) / "autotune_bench.mojo"
-        bin_path = Path(tmp) / "autotune_bench"
+        src_path = Path(tmp) / f"{stem}.mojo"
+        bin_path = Path(tmp) / stem
         src_path.write_text(src, encoding="utf-8")
         subprocess.run(
             [mojo, "build", "-I", str(repo_root), str(src_path), "-o", str(bin_path)],
@@ -245,14 +223,72 @@ def measure_candidates(
             capture_output=True,
             text=True,
         )
+    return run_proc.stdout
 
+
+def _lookup_cached_result(
+    hw: HardwareSpec,
+    prob: Problem,
+    eff_policy: str,
+    cache: WisdomCache | None,
+) -> AutotuneResult | None:
+    if cache is None:
+        return None
+    cached_sched = cache.get(hw, prob, policy=eff_policy)
+    if cached_sched is None or not can_emit(hw, prob, cached_sched):
+        return None
+    c_cost = evaluate(hw, prob, cached_sched)
+    if not c_cost.feasible:
+        return None
+    c_cand = CandidateResult(
+        schedule=cached_sched,
+        cost=c_cost,
+        kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
+    )
+    return AutotuneResult(
+        problem=prob,
+        hardware=hw,
+        mode="autotune",
+        picked=c_cand,
+        rank1=c_cand,
+        shortlist=(c_cand,),
+        policy_used=eff_policy,
+    )
+
+
+def measure_candidates(
+    hw: HardwareSpec,
+    prob: Problem,
+    candidates: list[CandidateResult],
+    epochs: int = 5,
+    runs: int = 8,
+    mojo_bin: str | Path | None = None,
+    tournament: bool = True,
+    skip_sol_probe: bool = False,
+) -> list[MeasuredCandidate]:
+    """Compile and run an interleaved round-robin tournament or sequential benchmark."""
+    cal_sol = calibrated_sol_tuple(hw) if skip_sol_probe else None
+    specs = [
+        BenchSpec(name=f"s{i}", hw=hw, prob=prob, sched=cand.schedule)
+        for i, cand in enumerate(candidates)
+    ]
+    if tournament:
+        src = emit_tournament_file(
+            hw, prob, specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
+        )
+    else:
+        src = emit_bench_file(
+            specs, epochs=epochs, runs=runs, calibrated_sol=cal_sol
+        )
+
+    stdout = _compile_and_run_mojo(src, "autotune_bench", mojo_bin)
     cand_map = {f"s{i}": cand for i, cand in enumerate(candidates)}
-    by_name = _parse_measured_rows(run_proc.stdout, cand_map)
+    by_name = _parse_measured_rows(stdout, cand_map)
 
     missing = [f"s{i}" for i in range(len(candidates)) if f"s{i}" not in by_name]
     if missing:
         raise RuntimeError(
-            f"missing benchmark rows for candidates {missing}; stdout={run_proc.stdout!r}"
+            f"missing benchmark rows for candidates {missing}; stdout={stdout!r}"
         )
     return [by_name[f"s{i}"] for i in range(len(candidates))]
 
@@ -405,25 +441,9 @@ def select_kernel(
             worst_case_regret_pct=res.worst_case_regret_pct,
         )
 
-    if cache is not None:
-        cached_sched = cache.get(hw, prob, policy=eff_policy)
-        if cached_sched is not None and can_emit(hw, prob, cached_sched):
-            c_cost = evaluate(hw, prob, cached_sched)
-            if c_cost.feasible:
-                c_cand = CandidateResult(
-                    schedule=cached_sched,
-                    cost=c_cost,
-                    kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
-                )
-                return AutotuneResult(
-                    problem=prob,
-                    hardware=hw,
-                    mode="autotune",
-                    picked=c_cand,
-                    rank1=c_cand,
-                    shortlist=(c_cand,),
-                    policy_used=eff_policy,
-                )
+    cached_res = _lookup_cached_result(hw, prob, eff_policy, cache)
+    if cached_res is not None:
+        return cached_res
 
     shortlist = select_diverse_shortlist(
         hw,
@@ -480,26 +500,10 @@ def select_kernels_batch(
                 hw, prob, mode="zero-shot", allow_amx=allow_amx, policy=eff_policy
             )
             continue
-        if cache is not None:
-            cached_sched = cache.get(hw, prob, policy=eff_policy)
-            if cached_sched is not None and can_emit(hw, prob, cached_sched):
-                c_cost = evaluate(hw, prob, cached_sched)
-                if c_cost.feasible:
-                    c_cand = CandidateResult(
-                        schedule=cached_sched,
-                        cost=c_cost,
-                        kernel_name=map_to_repo_kernel(hw, prob, cached_sched),
-                    )
-                    results[idx] = AutotuneResult(
-                        problem=prob,
-                        hardware=hw,
-                        mode="autotune",
-                        picked=c_cand,
-                        rank1=c_cand,
-                        shortlist=(c_cand,),
-                        policy_used=eff_policy,
-                    )
-                    continue
+        cached_res = _lookup_cached_result(hw, prob, eff_policy, cache)
+        if cached_res is not None:
+            results[idx] = cached_res
+            continue
         sl = select_diverse_shortlist(
             hw,
             prob,
@@ -512,8 +516,6 @@ def select_kernels_batch(
         pending.append((idx, prob, sl))
 
     if pending:
-        repo_root = Path(__file__).resolve().parent.parent
-        mojo = str(mojo_bin) if mojo_bin is not None else _default_mojo_bin()
         cal_sol = calibrated_sol_tuple(hw) if skip_sol_probe else None
         cand_map: dict[str, CandidateResult] = {}
         shape_groups: list[tuple[str, Problem, list[BenchSpec]]] = []
@@ -528,31 +530,14 @@ def select_kernels_batch(
         src = emit_batch_tournament_file(
             hw, shape_groups, epochs=epochs, runs=runs, calibrated_sol=cal_sol
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            src_path = Path(tmp) / "batch_autotune.mojo"
-            bin_path = Path(tmp) / "batch_autotune"
-            src_path.write_text(src, encoding="utf-8")
-            subprocess.run(
-                [mojo, "build", "-I", str(repo_root), str(src_path), "-o", str(bin_path)],
-                cwd=repo_root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            run_proc = subprocess.run(
-                [str(bin_path)],
-                cwd=repo_root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+        stdout = _compile_and_run_mojo(src, "batch_autotune", mojo_bin)
 
-        by_name = _parse_measured_rows(run_proc.stdout, cand_map)
+        by_name = _parse_measured_rows(stdout, cand_map)
         for g_pos, (p_idx, prob, sl) in enumerate(pending):
             missing = [f"g{g_pos}_s{s_i}" for s_i in range(len(sl)) if f"g{g_pos}_s{s_i}" not in by_name]
             if missing:
                 raise RuntimeError(
-                    f"missing benchmark rows for batch candidates {missing}; stdout={run_proc.stdout!r}"
+                    f"missing benchmark rows for batch candidates {missing}; stdout={stdout!r}"
                 )
             measured = [by_name[f"g{g_pos}_s{s_i}"] for s_i in range(len(sl))]
             results[p_idx] = _finalize_autotune_result(

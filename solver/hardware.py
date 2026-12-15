@@ -71,11 +71,6 @@ class CacheLevel:
             return 1
         return max(1, self.capacity_bytes // (self.associativity * self.line_bytes))
 
-    @property
-    def set_stride_bytes(self) -> int:
-        """Address stride that maps consecutive rows onto the exact same cache set."""
-        return self.num_sets * self.line_bytes
-
 
 @dataclass(frozen=True)
 class TlbSpec:
@@ -204,11 +199,29 @@ class HardwareSpec:
     def lanes(self, dtype: DType) -> int:
         return self.vec_bytes // dtype.bytes
 
+    def supports_half_vec(self, compute_dtype: DType) -> bool:
+        """True when mixed full+half-vector tiles avoid full-rate FMA penalties."""
+        return self.half_vec_fma_cost < 1.0 and self.lanes(compute_dtype) >= 8
+
+    def effective_ghz(self, engine: str, active_cores: int) -> float:
+        """Effective sustained clock in GHz for the active engine and core count."""
+        if engine == "amx" and self.amx is not None and self.amx.allcore_ghz > 0.0 and active_cores > 1:
+            return min(self.ghz, self.amx.allcore_ghz)
+        return self.ghz
+
     def tile_efficiency_for(self, compute_dtype: DType) -> float:
         """Measured register-tile FMA efficiency for `compute_dtype`."""
         if compute_dtype == DType.F32 and self.tile_efficiency_f32 > 0.0:
             return self.tile_efficiency_f32
         return self.tile_efficiency
+
+    def achievable_efficiency(self, engine: str, compute_dtype: DType) -> float:
+        """Achievable fraction of peak compute throughput for `(engine, compute_dtype)`."""
+        if engine == "amx" and self.amx is not None:
+            return self.amx.tdp_cycles / (
+                self.amx.tdp_cycles + 1024.0 / max(1.0, self.amx.tile_load_bpc)
+            )
+        return max(0.5, min(1.0, self.tile_efficiency_for(compute_dtype)))
 
     def effective_handoff_bpc(self, active_cores: int) -> float:
         """Effective per-reader transfer rate for cross-core Modified->Shared data."""
@@ -216,11 +229,6 @@ class HardwareSpec:
             return self.coherency_handoff_bpc
         base = min(self.l2.bw_per_core_bpc, self.l3.effective_bw_bpc(max(2, active_cores)))
         return max(1.0, 0.45 * base)
-
-    def max_acc_regs(self, widen_in_loop: bool = False) -> int:
-        """Maximum accumulator registers usable alongside operand staging."""
-        reserve = 3 if widen_in_loop else 2
-        return max(1, self.vec_regs - reserve)
 
     def peak_flops_per_cycle_per_core(
         self, compute_dtype: DType, engine: str = "simd"
@@ -240,17 +248,6 @@ class HardwareSpec:
             * self.ghz
             * self.peak_flops_per_cycle_per_core(compute_dtype, engine)
         )
-
-    def level(self, name: str) -> CacheLevel:
-        if name == "L1":
-            return self.l1
-        if name == "L2":
-            return self.l2
-        if name == "L3":
-            return self.l3
-        if name == "DRAM":
-            return self.dram
-        raise ValueError(f"unknown cache level: {name}")
 
     def to_dict(self) -> dict:
         return asdict(self)

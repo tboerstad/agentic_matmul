@@ -176,15 +176,8 @@ def compute_achievable_sol(
         hw, prob, engine=engine, compute_dtype=compute_dtype, warm_inputs=warm_inputs
     )
     flops = prob.flops()
-    if engine == "amx" and hw.amx is not None:
-        # Best-case 2x2 AMX tile step shares 2 A tiles + 2 B tiles (4096 B) across
-        # 4 tdp ops (= 1024 B/tdp) at the L1 tile load rate.
-        flops_per_tdp = 2.0 * hw.amx.tile_m * hw.amx.tile_n * hw.amx.k_elems
-        cycles_per_tdp = hw.amx.tdp_cycles + 1024.0 / max(1.0, hw.amx.tile_load_bpc)
-        ach_compute = flops / (float(hw.cores) * (flops_per_tdp / cycles_per_tdp))
-    else:
-        eff = max(0.5, min(1.0, hw.tile_efficiency_for(lb.compute_dtype)))
-        ach_compute = lb.compute_cycles / eff
+    eff = hw.achievable_efficiency(engine, lb.compute_dtype)
+    ach_compute = lb.compute_cycles / eff
 
     candidates = [
         ("compute", ach_compute),
@@ -194,9 +187,7 @@ def compute_achievable_sol(
         ("DRAM", lb.dram_cycles),
     ]
     bound_by, total_cycles = max(candidates, key=lambda kv: kv[1])
-    eff_ghz = hw.ghz
-    if engine == "amx" and hw.amx is not None and hw.amx.allcore_ghz > 0.0 and hw.cores > 1:
-        eff_ghz = min(hw.ghz, hw.amx.allcore_ghz)
+    eff_ghz = hw.effective_ghz(engine, hw.cores)
     total_ns = total_cycles / eff_ghz
     ach_gf = flops / total_ns if total_ns > 0.0 else float("inf")
     return AchievableSOL(

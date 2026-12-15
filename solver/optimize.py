@@ -59,7 +59,7 @@ class SolveResult:
     quiet_best: CandidateResult | None = None
 
 
-def _parallel_configs(hw: HardwareSpec, prob: Problem) -> list[tuple[int, int, int, bool]]:
+def _parallel_configs(hw: HardwareSpec) -> list[tuple[int, int, int, bool]]:
     """All principled parallel partitions `(pm, pn, pk, grid_2d)` up to `hw.cores`."""
     configs: list[tuple[int, int, int, bool]] = [(1, 1, 1, False)]
     p = hw.cores
@@ -83,7 +83,6 @@ def _simd_tiles(
     hw: HardwareSpec, prob: Problem, cdt: DType, use_z3_tiles: bool = True
 ) -> list[tuple[str, int, int, int, int]]:
     """Return `(vec_axis, mr, nr_full, nr_half, ku)` candidates from hardware rules."""
-    lanes = hw.lanes(cdt)
     m, n, k = prob.m, prob.n, prob.k
     tiles: list[tuple[str, int, int, int, int]] = []
 
@@ -212,17 +211,10 @@ def _admissible_tile_worker_lb_ns(
     prob: Problem,
     engine: EngineKind,
     cdt: DType,
-    mr: int,
-    nr_cols: int,
-    pm: int,
-    pn: int,
-    pk: int,
-    grid_2d: bool,
+    active: int,
     base_lb: LowerBound,
 ) -> float:
-    """Admissible lower bound on time for a given tile + parallelism assignment."""
-    active = pm * pn * pk
-    m, n, k = prob.m, prob.n, prob.k
+    """Admissible lower bound on time for a given tile and worker allocation."""
     peak_core_fpc = hw.peak_flops_per_cycle_per_core(cdt, engine)
     worker_flops = prob.flops() / float(active)
     compute_lb_cy = worker_flops / peak_core_fpc
@@ -275,7 +267,6 @@ def _gen_amx_candidates(
     cdt: DType,
     lb: LowerBound,
     par_configs: list[tuple[int, int, int, bool]],
-    seen: set[Schedule],
 ) -> Iterable[tuple[float, Schedule]]:
     if hw.amx is None:
         return
@@ -302,45 +293,42 @@ def _gen_amx_candidates(
             if grid_2d or pk > 1 or (pm > 1 and pn > 1):
                 continue
             tile_lb = _admissible_tile_worker_lb_ns(
-                hw, prob, "amx", cdt, mr, nr, pm, pn, pk, grid_2d, lb
+                hw, prob, "amx", cdt, pm * pn * pk, lb
             )
             launcher = "serial" if pm * pn * pk == 1 else "spin_pool"
             for kc in kcs:
                 max_grp = max(1, (hw.l2.capacity_bytes * 3 // 8) // max(1, kc * nr * 2))
                 grp_nc = min(n, max_grp * nr)
                 for pa in pa_opts:
+                    if grp_nc > nr and pm == 1:
+                        yield tile_lb, Schedule(
+                            engine="amx",
+                            compute_dtype=cdt,
+                            vec_axis="n",
+                            mr=mr,
+                            nr_full_vecs=tn,
+                            nr_half_vecs=0,
+                            ku=1,
+                            kc=kc,
+                            mc=mr,
+                            nc=grp_nc,
+                            loop_order="grid2d_rowblock",
+                            pm=pm,
+                            pn=pn,
+                            pk=pk,
+                            grid_2d=True,
+                            pack_a=pa,
+                            pack_b="per_worker_group",
+                            sw_prefetch_b=False,
+                            stage_c_f32=kc < k,
+                            sw_prefetch_a=False,
+                            launcher=launcher,
+                        )
                     for pb, lo, mc, nc in (
                         ("per_worker_group", "nc_kc_mc", min(m, 32), grp_nc),
                         ("per_worker_panel", "nc_kc_mc", m, nr),
                     ):
-                        if pb == "per_worker_group" and grp_nc > nr and pm == 1:
-                            s_grp = Schedule(
-                                engine="amx",
-                                compute_dtype=cdt,
-                                vec_axis="n",
-                                mr=mr,
-                                nr_full_vecs=tn,
-                                nr_half_vecs=0,
-                                ku=1,
-                                kc=kc,
-                                mc=mr,
-                                nc=grp_nc,
-                                loop_order="grid2d_rowblock",
-                                pm=pm,
-                                pn=pn,
-                                pk=pk,
-                                grid_2d=True,
-                                pack_a=pa,
-                                pack_b="per_worker_group",
-                                sw_prefetch_b=False,
-                                stage_c_f32=kc < k,
-                                sw_prefetch_a=False,
-                                launcher=launcher,
-                            )
-                            if s_grp not in seen:
-                                seen.add(s_grp)
-                                yield tile_lb, s_grp
-                        s = Schedule(
+                        yield tile_lb, Schedule(
                             engine="amx",
                             compute_dtype=cdt,
                             vec_axis="n",
@@ -362,9 +350,6 @@ def _gen_amx_candidates(
                             stage_c_f32=kc < k,
                             launcher=launcher,
                         )
-                        if s not in seen:
-                            seen.add(s)
-                            yield tile_lb, s
 
 
 def _gen_simd_candidates(
@@ -373,7 +358,6 @@ def _gen_simd_candidates(
     cdt: DType,
     lb: LowerBound,
     par_configs: list[tuple[int, int, int, bool]],
-    seen: set[Schedule],
     use_z3_tiles: bool,
 ) -> Iterable[tuple[float, Schedule]]:
     m, n, k = prob.m, prob.n, prob.k
@@ -387,7 +371,7 @@ def _gen_simd_candidates(
             for pm, pn, pk, grid_2d in par_configs:
                 if grid_2d or pn > 1 or pk > 1:
                     continue
-                s = Schedule(
+                yield lb.total_ns, Schedule(
                     engine="simd",
                     compute_dtype=cdt,
                     vec_axis="k",
@@ -409,9 +393,6 @@ def _gen_simd_candidates(
                     stage_c_f32=False,
                     launcher="serial" if pm == 1 else "spin_pool",
                 )
-                if s not in seen:
-                    seen.add(s)
-                    yield lb.total_ns, s
             continue
 
         nr_cols = nv_f * lanes + nv_h * (lanes // 2)
@@ -422,7 +403,7 @@ def _gen_simd_candidates(
                 continue
 
             tile_lb = _admissible_tile_worker_lb_ns(
-                hw, prob, "simd", cdt, mr, nr_cols, pm, pn, pk, grid_2d, lb
+                hw, prob, "simd", cdt, pm * pn * pk, lb
             )
 
             # 1) N-parallel / serial Goto packed BLIS family (nc_kc_mc).
@@ -465,7 +446,7 @@ def _gen_simd_candidates(
                                             mc_list.append(mc_blk)
                                     mc_opts = tuple(mc_list)
                                     for mc_v in mc_opts:
-                                        s = Schedule(
+                                        yield tile_lb, Schedule(
                                             engine="simd",
                                             compute_dtype=cdt,
                                             vec_axis="n",
@@ -488,9 +469,6 @@ def _gen_simd_candidates(
                                             sweep_order=sw_ord,  # type: ignore[arg-type]
                                             launcher="serial" if pn == 1 else "spin_pool",
                                         )
-                                        if s not in seen:
-                                            seen.add(s)
-                                            yield tile_lb, s
 
             # 2) 2D grid pack-B-only family (grid2d_col & grid2d_rowblock).
             if grid_2d:
@@ -498,7 +476,7 @@ def _gen_simd_candidates(
                     nc_grp = nr_cols if lo == "grid2d_col" else min(
                         n, nr_cols * max(2, (hw.l2.capacity_bytes // 2) // max(1, k * nr_cols * cdt.bytes))
                     )
-                    s = Schedule(
+                    yield tile_lb, Schedule(
                         engine="simd",
                         compute_dtype=cdt,
                         vec_axis="n",
@@ -520,9 +498,6 @@ def _gen_simd_candidates(
                         stage_c_f32=False,
                         launcher="serial" if pm * pn == 1 else "spin_pool",
                     )
-                    if s not in seen:
-                        seen.add(s)
-                        yield tile_lb, s
 
             # 3) M-parallel / serial nopack & pack_b_all_msplit (mc_kc_nc).
             if not grid_2d and pn == 1 and pk == 1:
@@ -541,7 +516,7 @@ def _gen_simd_candidates(
                     for pa, pb in pb_pairs:
                         if pb == "shared_all" and pm == 1:
                             continue
-                        s = Schedule(
+                        yield tile_lb, Schedule(
                             engine="simd",
                             compute_dtype=cdt,
                             vec_axis="n",
@@ -563,9 +538,6 @@ def _gen_simd_candidates(
                             stage_c_f32=False,
                             launcher="serial" if pm == 1 else "spin_pool",
                         )
-                        if s not in seen:
-                            seen.add(s)
-                            yield tile_lb, s
                 if (
                     pm > 1
                     and m > 2 * mr
@@ -578,7 +550,7 @@ def _gen_simd_candidates(
                     )
                     if kc_l1 < k:
                         for pb_l1 in ("none", "shared_all"):
-                            s = Schedule(
+                            yield tile_lb, Schedule(
                                 engine="simd",
                                 compute_dtype=cdt,
                                 vec_axis="n",
@@ -600,9 +572,6 @@ def _gen_simd_candidates(
                                 stage_c_f32=widen_needed,
                                 launcher="spin_pool",
                             )
-                            if s not in seen:
-                                seen.add(s)
-                                yield tile_lb, s
 
             # 4) Column-split (pn > 1, pm == 1, pk == 1) nopack & prefetch_ncols.
             if not grid_2d and pn > 1 and pm == 1 and pk == 1:
@@ -614,7 +583,7 @@ def _gen_simd_candidates(
                 for kc in kcs_col:
                     for pf in (False, True):
                         for pa in (("none", "widen_per_worker") if widen_needed else ("none",)):
-                            s = Schedule(
+                            yield tile_lb, Schedule(
                                 engine="simd",
                                 compute_dtype=cdt,
                                 vec_axis="n",
@@ -636,9 +605,6 @@ def _gen_simd_candidates(
                                 stage_c_f32=False,
                                 launcher="spin_pool",
                             )
-                            if s not in seen:
-                                seen.add(s)
-                                yield tile_lb, s
 
             # 5) K-split family (pk > 1).
             if not grid_2d and pk > 1 and pm == 1 and pn == 1:
@@ -667,7 +633,7 @@ def _gen_simd_candidates(
                         )
                     )
                     for pb, pa, lo, kc_val, pf_b in opts:
-                        s = Schedule(
+                        yield tile_lb, Schedule(
                             engine="simd",
                             compute_dtype=cdt,
                             vec_axis="n",
@@ -689,9 +655,6 @@ def _gen_simd_candidates(
                             stage_c_f32=widen_needed,
                             launcher="spin_pool",
                         )
-                        if s not in seen:
-                            seen.add(s)
-                            yield tile_lb, s
 
 
 def generate_candidates(
@@ -707,7 +670,7 @@ def generate_candidates(
     if not allow_amx:
         modes = [mode for mode in modes if mode[0] != "amx"]
 
-    par_configs = _parallel_configs(hw, prob)
+    par_configs = _parallel_configs(hw)
     seen: set[Schedule] = set()
 
     for engine, cdt in modes:
@@ -716,18 +679,18 @@ def generate_candidates(
             if mode_lbs is not None and (engine, cdt) in mode_lbs
             else compute_lower_bound(hw, prob, engine=engine, compute_dtype=cdt, warm_inputs=warm_inputs)
         )
-        if engine == "amx":
-            yield from _gen_amx_candidates(hw, prob, cdt, lb, par_configs, seen)
-        else:
-            yield from _gen_simd_candidates(hw, prob, cdt, lb, par_configs, seen, use_z3_tiles)
+        gen = (
+            _gen_amx_candidates(hw, prob, cdt, lb, par_configs)
+            if engine == "amx"
+            else _gen_simd_candidates(hw, prob, cdt, lb, par_configs, use_z3_tiles)
+        )
+        for lb_ns, s in gen:
+            if s not in seen:
+                seen.add(s)
+                yield lb_ns, s
 
 
 def _arch_family_key(prob: Problem, s: Schedule) -> tuple:
-    mc_pack_a = (
-        s.loop_order == "nc_kc_mc"
-        and s.mc < prob.m
-        and s.pack_a in ("per_worker", "widen_per_worker")
-    )
     return (
         s.engine,
         s.loop_order,
@@ -737,27 +700,14 @@ def _arch_family_key(prob: Problem, s: Schedule) -> tuple:
         s.grid_2d,
         s.pack_a,
         s.pack_b,
-        mc_pack_a,
+        s.uses_mc_pack_a(prob),
     )
 
 
 def _structural_family_key(prob: Problem, s: Schedule) -> tuple:
-    mc_pack_a = (
-        s.loop_order == "nc_kc_mc"
-        and s.mc < prob.m
-        and s.pack_a in ("per_worker", "widen_per_worker")
-    )
     return (
-        s.engine,
-        s.loop_order,
+        _arch_family_key(prob, s),
         s.sweep_order,
-        s.pm,
-        s.pn,
-        s.pk,
-        s.grid_2d,
-        s.pack_a,
-        s.pack_b,
-        mc_pack_a,
         s.mr,
         s.nr_full_vecs,
         s.nr_half_vecs,
@@ -880,15 +830,39 @@ def _minimax_robust_ranking(
         _add_to_pool(c, track_family=False)
 
     regimes = vm_regimes(hw)
+    regime_lbs: dict[tuple[str, EngineKind, DType], LowerBound] = {}
+    for r_name, reg_hw in regimes:
+        if r_name == "nominal":
+            continue
+        for cand in pool:
+            key = (r_name, cand.schedule.engine, cand.schedule.compute_dtype)
+            if key not in regime_lbs:
+                regime_lbs[key] = compute_lower_bound(
+                    reg_hw,
+                    prob,
+                    engine=cand.schedule.engine,
+                    compute_dtype=cand.schedule.compute_dtype,
+                    warm_inputs=warm_inputs,
+                )
+
     per_cand_regimes: list[dict[str, float]] = []
     min_regime_ns: dict[str, float] = {name: float("inf") for name, _ in regimes}
 
     for cand in pool:
         reg_times: dict[str, float] = {}
         for r_name, reg_hw in regimes:
-            ev = cand.cost if r_name == "nominal" else evaluate(
-                reg_hw, prob, cand.schedule, warm_inputs=warm_inputs
-            )
+            if r_name == "nominal":
+                ev = cand.cost
+            else:
+                key = (r_name, cand.schedule.engine, cand.schedule.compute_dtype)
+                ev = evaluate(
+                    reg_hw,
+                    prob,
+                    cand.schedule,
+                    warm_inputs=warm_inputs,
+                    lb=regime_lbs[key],
+                    check=False,
+                )
             t_ns = ev.total_ns if ev.feasible else float("inf")
             reg_times[r_name] = t_ns
             if t_ns < min_regime_ns[r_name]:
@@ -935,6 +909,17 @@ def _minimax_robust_ranking(
     )
 
 
+@dataclass(slots=True)
+class _CandidateSearch:
+    evaluated_cands: list[CandidateResult]
+    distinct_best: dict[str, CandidateResult]
+    best_cand: CandidateResult
+    evaluated: int
+    pruned: int
+    modes: list[tuple[EngineKind, DType]]
+    mode_lbs: dict[tuple[EngineKind, DType], LowerBound]
+
+
 def _evaluate_candidates(
     hw: HardwareSpec,
     prob: Problem,
@@ -946,15 +931,7 @@ def _evaluate_candidates(
     min_before_prune: int = 5,
     count_distinct_for_prune: bool = False,
     repo_only: bool = False,
-) -> tuple[
-    list[CandidateResult],
-    dict[str, CandidateResult],
-    CandidateResult,
-    int,
-    int,
-    list[tuple[EngineKind, DType]],
-    dict[tuple[EngineKind, DType], LowerBound],
-]:
+) -> _CandidateSearch:
     modes = prob.legal_compute_modes(hw)
     if not allow_amx:
         modes = [mode for mode in modes if mode[0] != "amx"]
@@ -1014,10 +991,20 @@ def _evaluate_candidates(
             distinct_best[kname] = cand
 
     assert best_cand is not None, f"no feasible schedule found for {prob} on {hw.name}"
-    return evaluated_cands, distinct_best, best_cand, evaluated, pruned, modes, mode_lbs
+    return _CandidateSearch(
+        evaluated_cands=evaluated_cands,
+        distinct_best=distinct_best,
+        best_cand=best_cand,
+        evaluated=evaluated,
+        pruned=pruned,
+        modes=modes,
+        mode_lbs=mode_lbs,
+    )
 
 
-def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
+def _emitted_equiv_key(
+    prob: Problem, s: Schedule, hw: HardwareSpec | None = None
+) -> tuple:
     """Normalize schedule fields that compile to identical generated Mojo code."""
     if s.engine == "amx":
         eff_nc = s.nr_full_vecs * 16 if s.pack_b == "per_worker_panel" else s.nc
@@ -1036,24 +1023,34 @@ def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
             s.pack_b,
             s.launcher,
         )
-    single_slab = (
-        s.loop_order == "nc_kc_mc"
-        and s.pk <= 1
-        and s.kc >= prob.k
-        and ceildiv(prob.n, max(1, s.nc)) <= max(1, s.pn)
-    )
-    eff_pf = (
-        False
-        if (
-            s.loop_order == "nc_kc_mc"
-            and s.pk <= 1
-            and (prob.storage_dtype != s.compute_dtype or single_slab)
+    if s.uses_decode_gemv(prob):
+        return (
+            "decode_gemv",
+            s.compute_dtype,
+            s.pn,
+            s.pk,
+            s.sw_prefetch_b,
+            s.needs_c_stage(prob),
+            s.launcher,
         )
-        else s.sw_prefetch_b
-    )
+    is_packed_blis = s.loop_order == "nc_kc_mc" and s.pk <= 1
+    if is_packed_blis and hw is not None:
+        eff_pf = s.compute_pfl(hw, prob) > 0
+        eff_nc = s.packed_nc(hw)
+    else:
+        single_slab = (
+            is_packed_blis
+            and s.kc >= prob.k
+            and ceildiv(prob.n, max(1, s.nc)) <= max(1, s.pn)
+        )
+        eff_pf = (
+            False
+            if (is_packed_blis and (prob.storage_dtype != s.compute_dtype or single_slab))
+            else s.sw_prefetch_b
+        )
+        eff_nc = s.packed_nc(hw) if (hw is not None and s.loop_order == "grid2d_rowblock") else s.nc
     uses_mc_blk = (
-        s.loop_order == "nc_kc_mc"
-        and s.pk <= 1
+        is_packed_blis
         and (
             (s.sweep_order == "b_panel_major" and not eff_pf)
             or s.pack_a in ("per_worker", "widen_per_worker")
@@ -1074,7 +1071,7 @@ def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
         s.ku,
         s.kc,
         eff_mc,
-        s.nc,
+        eff_nc,
         s.loop_order,
         s.sweep_order,
         s.pm,
@@ -1113,7 +1110,7 @@ def select_diverse_shortlist(
         return []
     eff_policy = resolve_policy(hw, policy)
     lb_mult = 1.25 if eff_policy == "robust" else 1.0
-    evaluated_cands, _, _, _, _, _, _ = _evaluate_candidates(
+    search = _evaluate_candidates(
         hw,
         prob,
         allow_amx=allow_amx,
@@ -1124,6 +1121,7 @@ def select_diverse_shortlist(
         min_before_prune=k,
         count_distinct_for_prune=False,
     )
+    evaluated_cands = search.evaluated_cands
     evaluated_cands.sort(key=lambda c: c.cost.total_ns)
 
     chosen: list[CandidateResult] = []
@@ -1134,7 +1132,7 @@ def select_diverse_shortlist(
     seen_blocking: set[tuple] = set()
 
     def _try_add(cand: CandidateResult, require: str | None = None) -> None:
-        ek = _emitted_equiv_key(prob, cand.schedule)
+        ek = _emitted_equiv_key(prob, cand.schedule, hw)
         if len(chosen) >= k or cand.schedule in seen_scheds or ek in seen_emitted:
             return
         ak = _arch_family_key(prob, cand.schedule)
@@ -1178,7 +1176,7 @@ def select_diverse_shortlist(
     if prob.storage_dtype in (DType.F64, DType.F32) and k >= 4:
         if not any(_is_clean_simd_baseline(c.schedule) for c in chosen):
             for cand in evaluated_cands:
-                if _is_clean_simd_baseline(cand.schedule) and _emitted_equiv_key(prob, cand.schedule) not in seen_emitted:
+                if _is_clean_simd_baseline(cand.schedule) and _emitted_equiv_key(prob, cand.schedule, hw) not in seen_emitted:
                     if len(chosen) < k:
                         chosen.append(cand)
                     else:
@@ -1202,7 +1200,7 @@ def solve(
     """Find the optimal Schedule for `(hw, prob)` using bare-metal or robust minimax policy."""
     eff_policy = resolve_policy(hw, policy)
     prune_mult = 1.25 if eff_policy == "robust" else 1.0
-    evaluated_cands, distinct_best, best_cand, evaluated, pruned, modes, mode_lbs = _evaluate_candidates(
+    search = _evaluate_candidates(
         hw,
         prob,
         allow_amx=allow_amx,
@@ -1214,6 +1212,13 @@ def solve(
         count_distinct_for_prune=True,
         repo_only=repo_only,
     )
+    evaluated_cands = search.evaluated_cands
+    distinct_best = search.distinct_best
+    best_cand = search.best_cand
+    evaluated = search.evaluated
+    pruned = search.pruned
+    modes = search.modes
+    mode_lbs = search.mode_lbs
 
     simd_modes = [m for m in modes if m[0] == "simd"]
     simd_lb = (

@@ -8,8 +8,8 @@ against documented machine tables in docs/SOL.md.
 
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass
-from typing import Callable
 
 from solver.cost_model import evaluate
 from solver.hardware import (
@@ -30,11 +30,6 @@ class CrossoverResult:
     name: str
     passed: bool
     detail: str
-
-
-def _median(vals: list[float]) -> float:
-    s = sorted(vals)
-    return s[len(s) // 2]
 
 
 def run_crossovers() -> list[CrossoverResult]:
@@ -371,7 +366,7 @@ def compare_documented_tables(mode: str = "optimal") -> str:
             tbl.append(
                 f"{name:8s}{dt_cell} {m:4d} {n:5d} {k:5d} | {gf:9.1f} | {doc_gf:6d} | {err:+5.1f} | {res.best.cost.pct_sol:4.0f} | {res.best.kernel_name}"
             )
-        tbl.append(f"median |err| = {_median(errs):.1f}% (mean = {sum(errs)/len(errs):.1f}%)")
+        tbl.append(f"median |err| = {statistics.median(errs):.1f}% (mean = {sum(errs)/len(errs):.1f}%)")
         return tbl
 
     gnr_f64_rows = [

@@ -88,6 +88,18 @@ class Problem:
         return modes
 
 
+def simd_vec_regs_for(
+    mr: int, nr_full_vecs: int, nr_half_vecs: int, ku: int, widen_reg: int
+) -> int:
+    """Vector registers needed in an N-vectorized SIMD inner loop."""
+    nv = nr_full_vecs + nr_half_vecs
+    # A 1-row reduction kernel (GEMV) keeps ku vector accumulators across K.
+    acc_regs = (ku * nv) if mr == 1 else (mr * nv)
+    b_regs = nv * (2 if (ku >= 4 and mr > 6) else 1)
+    a_regs = mr if (ku > 1 and mr > 6) else 1
+    return acc_regs + b_regs + a_regs + widen_reg
+
+
 @dataclass(frozen=True)
 class Schedule:
     """One complete GEMM execution schedule."""
@@ -128,21 +140,89 @@ class Schedule:
         lanes = hw.lanes(self.compute_dtype)
         return self.nr_full_vecs * lanes + self.nr_half_vecs * (lanes // 2)
 
+    def packed_nc(self, hw: HardwareSpec) -> int:
+        """Column chunk width rounded up to whole register-tile panels."""
+        nr = max(1, self.effective_nr(hw))
+        return max(nr, ceildiv(max(1, self.nc), nr) * nr)
+
+    def uses_mc_pack_a(self, prob: Problem) -> bool:
+        """True when nc_kc_mc packs an MC x KC block of A per worker into L2."""
+        return (
+            self.engine == "simd"
+            and self.loop_order == "nc_kc_mc"
+            and self.pk <= 1
+            and self.pack_a in ("per_worker", "widen_per_worker")
+            and self.mc < prob.m
+        )
+
+    def needs_c_stage(self, prob: Problem) -> bool:
+        """True when narrowed storage C requires an f32 accumulation staging buffer."""
+        if self.engine == "amx" or prob.storage_dtype == self.compute_dtype:
+            return False
+        if self.stage_c_f32 or self.pk > 1 or self.pack_a == "widen_shared":
+            return True
+        if prob.m == 1 and self.mr == 1 and self.loop_order == "kc_mc_nc":
+            return True
+        return self.kc < prob.k and self.loop_order in (
+            "nc_kc_mc",
+            "kc_mc_nc",
+            "mc_kc_nc",
+            "grid2d_col",
+            "grid2d_rowblock",
+        )
+
+    def compute_pfl(self, hw: HardwareSpec, prob: Problem) -> int:
+        """Lines per K step to prefetch from the next packed-B slab (0 when disabled)."""
+        if (
+            not self.sw_prefetch_b
+            or self.engine != "simd"
+            or self.loop_order != "nc_kc_mc"
+            or self.pack_b != "per_worker_panel"
+            or self.pk > 1
+            or prob.storage_dtype != self.compute_dtype
+            or prob.m <= 0
+            or prob.n <= 0
+            or prob.k <= 0
+        ):
+            return 0
+        nr = max(1, self.effective_nr(hw))
+        mr = max(1, self.mr)
+        kc = min(prob.k, max(1, self.kc))
+        nc_blk = self.packed_nc(hw)
+        if kc >= prob.k and ceildiv(prob.n, nc_blk) <= max(1, self.pn):
+            return 0
+        nc = min(prob.n, nc_blk)
+        row_lines = max(1, ceildiv(nc * prob.storage_dtype.bytes, 64))
+        full_calls = max(1, (prob.m // mr) * ceildiv(nc, nr))
+        steps = max(1, kc // max(1, self.ku))
+        pfl = ceildiv(kc * row_lines, full_calls * steps)
+        return max(1, min(8, pfl))
+
+    def uses_decode_gemv(self, prob: Problem) -> bool:
+        """True when the schedule routes to the L1-blocked gemv_row_block path."""
+        return (
+            self.engine == "simd"
+            and self.vec_axis == "n"
+            and self.loop_order == "kc_mc_nc"
+            and prob.m == 1
+            and self.mr == 1
+            and self.pm == 1
+            and self.pack_a == "none"
+            and self.pack_b == "none"
+        )
+
     def required_vec_regs(self, prob: Problem) -> int:
         """Vector registers needed in the SIMD inner loop."""
         if self.engine != "simd":
             return 0
         if self.vec_axis == "k":
             return self.mr * self.nr_full_vecs * self.ku + self.nr_full_vecs + 1
-        nv = self.nr_full_vecs + self.nr_half_vecs
-        # A 1-row reduction kernel (GEMV) keeps ku vector accumulators across K.
-        acc_regs = (self.ku * nv) if self.mr == 1 else (self.mr * nv)
-        b_regs = nv * (2 if (self.ku >= 4 and self.mr > 6) else 1)
-        a_regs = self.mr if (self.ku > 1 and self.mr > 6) else 1
         a_widens = prob.storage_dtype != self.compute_dtype and self.pack_a == "none"
         b_widens = prob.storage_dtype != self.compute_dtype and self.pack_b == "none"
         widen_reg = 1 if (a_widens or b_widens) else 0
-        return acc_regs + b_regs + a_regs + widen_reg
+        return simd_vec_regs_for(
+            self.mr, self.nr_full_vecs, self.nr_half_vecs, self.ku, widen_reg
+        )
 
     def required_amx_tiles(self, hw: HardwareSpec) -> int:
         """AMX TMM tile registers needed (C accumulators + A + B operands)."""
@@ -230,9 +310,8 @@ def check_feasibility(
             if sched.nr_full_vecs + sched.nr_half_vecs < 1:
                 errors.append("SIMD vec_axis='n' requires at least one output vector")
             lanes = hw.lanes(sched.compute_dtype)
-            if sched.nr_half_vecs == 1:
-                if hw.half_vec_fma_cost >= 1.0 or lanes < 8:
-                    errors.append("half-vector mixed tile requires AVX-512 width and fused port split")
+            if sched.nr_half_vecs == 1 and not hw.supports_half_vec(sched.compute_dtype):
+                errors.append("half-vector mixed tile requires AVX-512 width and fused port split")
             n_vecs_cap = max(1, (prob.n + lanes - 1) // lanes) * lanes
             if sched.nr_full_vecs > 1 and sched.nr_full_vecs * lanes > n_vecs_cap:
                 errors.append(

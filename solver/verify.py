@@ -24,7 +24,7 @@ import z3
 from solver.cost_model import CostBreakdown, evaluate
 from solver.hardware import DType, HardwareSpec
 from solver.lower_bound import compute_lower_bound
-from solver.schedule import Problem, Schedule, ceildiv
+from solver.schedule import Problem, Schedule, ceildiv, simd_vec_regs_for
 
 
 @dataclass(frozen=True)
@@ -52,12 +52,26 @@ class VerificationReport:
     smt2: str
 
 
+def _z3_simd_reg_expr(
+    mr_var: z3.ArithRef,
+    nv_full_var: z3.ArithRef,
+    nv_half_var: z3.ArithRef,
+    ku: int | z3.ArithRef,
+    widen_reg: int,
+) -> z3.ArithRef:
+    """Symbolic Z3 vector-register demand matching `simd_vec_regs_for`."""
+    nv_total = nv_full_var + nv_half_var
+    acc_regs = z3.If(mr_var == 1, ku * nv_total, mr_var * nv_total)
+    b_regs = z3.If(z3.And(ku >= 4, mr_var > 6), 2 * nv_total, nv_total)
+    a_regs = z3.If(z3.And(ku > 1, mr_var > 6), mr_var, 1)
+    return acc_regs + b_regs + a_regs + widen_reg
+
+
 def _tile_objective(
     hw: HardwareSpec,
     compute_dtype: DType,
     m: int,
     n: int,
-    k: int,
     mr: int,
     nv_full: int,
     nv_half: int,
@@ -70,12 +84,13 @@ def _tile_objective(
     nr_cols = nv_full * lanes + nv_half * half_lanes
     if nr_cols <= 0:
         return 1e18
+    supports_hv = hw.supports_half_vec(compute_dtype)
 
     def _panel_step(rows: int, p_vf: int, p_vh: int) -> float:
         p_nv_eff = float(p_vf) + hw.half_vec_fma_cost * float(p_vh)
         u_fma = float(rows) * p_nv_eff
         t_fma = u_fma / hw.fma_units
-        t_lat = (hw.fma_latency / float(ku)) if rows == 1 else hw.fma_latency
+        t_lat = (hw.fma_latency / float(max(1, ku))) if rows == 1 else hw.fma_latency
         widen_cy = (
             (float(rows) * hw.widen_scalar_alu_cost if widen_in_loop else 0.0)
             + (float(p_vf + p_vh) * hw.widen_vec_alu_cost if widen_in_loop else 0.0)
@@ -96,16 +111,7 @@ def _tile_objective(
         n_rem = n - full_n_cnt * nr_cols
         tail_vf = n_rem // lanes
         rem_after = n_rem - tail_vf * lanes
-        tail_vh = (
-            1
-            if (
-                rem_after > 0
-                and rem_after <= half_lanes
-                and hw.half_vec_fma_cost < 1.0
-                and lanes >= 8
-            )
-            else 0
-        )
+        tail_vh = 1 if (0 < rem_after <= half_lanes and supports_hv) else 0
         if rem_after > 0 and tail_vh == 0:
             tail_vf += 1
 
@@ -141,8 +147,10 @@ def prove_register_tile_optimum(
     ku: int = 1,
 ) -> TileOptResult:
     """Optimize discrete SIMD register tile `(mr, nr_full_vecs, nr_half_vecs)` in Z3."""
+    _ = k
     lanes = hw.lanes(compute_dtype)
     half_lanes = lanes // 2
+    supports_hv = hw.supports_half_vec(compute_dtype)
 
     mr_var = z3.Int("mr")
     nv_full_var = z3.Int("nv_full")
@@ -154,9 +162,6 @@ def prove_register_tile_optimum(
 
     # Symbolic hardware vector + scalar GPR constraints matching Schedule.
     nv_total = nv_full_var + nv_half_var
-    acc_regs = z3.If(mr_var == 1, ku * nv_total, mr_var * nv_total)
-    b_regs = z3.If(z3.And(ku >= 4, mr_var > 6), 2 * nv_total, nv_total)
-    a_regs = z3.If(z3.And(ku > 1, mr_var > 6), mr_var, 1)
     widen_reg = 1 if widen_in_loop else 0
 
     hard_constraints = [
@@ -168,9 +173,9 @@ def prove_register_tile_optimum(
         nv_half_var >= 0,
         nv_half_var <= 1,
         nv_total >= 1,
-        acc_regs + b_regs + a_regs + widen_reg <= hw.vec_regs,
+        _z3_simd_reg_expr(mr_var, nv_full_var, nv_half_var, ku, widen_reg) <= hw.vec_regs,
     ]
-    if hw.half_vec_fma_cost >= 1.0 or lanes < 8:
+    if not supports_hv:
         hard_constraints.append(nv_half_var == 0)
 
     # Verify that an unbounded tile (MR = M, NV = ceil(N/lanes)) is UNSAT
@@ -189,19 +194,13 @@ def prove_register_tile_optimum(
     for r in range(1, max_mr + 1):
         max_vf_r = min(max_nv, hw.vec_regs // max(1, r) + 1)
         for vf in range(0, max_vf_r + 1):
-            for vh in (0, 1):
-                if vh == 1 and (hw.half_vec_fma_cost >= 1.0 or lanes < 8):
-                    continue
+            for vh in ((0, 1) if supports_hv else (0,)):
                 if vf + vh < 1:
                     continue
-                nv_t = vf + vh
-                a_r = r if (ku > 1 and r > 6) else 1
-                b_r = 2 * nv_t if (ku >= 4 and r > 6) else nv_t
-                acc_r = ku * nv_t if r == 1 else r * nv_t
-                if acc_r + b_r + a_r + widen_reg > hw.vec_regs:
+                if simd_vec_regs_for(r, vf, vh, ku, widen_reg) > hw.vec_regs:
                     continue
                 obj = _tile_objective(
-                    hw, compute_dtype, m, n, k, r, vf, vh, widen_in_loop, ku
+                    hw, compute_dtype, m, n, r, vf, vh, widen_in_loop, ku
                 )
                 cases.append(
                     z3.And(
@@ -322,13 +321,10 @@ def verify_schedule(
             a_w = prob.storage_dtype != sched.compute_dtype and sched.pack_a == "none"
             b_w = prob.storage_dtype != sched.compute_dtype and sched.pack_b == "none"
             w_reg = 1 if (a_w or b_w) else 0
-            acc = z3.If(mr == 1, ku * nv, mr * nv)
-            b_r = z3.If(z3.And(ku >= 4, mr > 6), 2 * nv, nv)
-            a_r = z3.If(z3.And(ku > 1, mr > 6), mr, 1)
             s.add(nv_h >= 0, nv_h <= 1, nv >= 1, mr + 4 <= 16)
-            if hw.half_vec_fma_cost >= 1.0 or hw.lanes(sched.compute_dtype) < 8:
+            if not hw.supports_half_vec(sched.compute_dtype):
                 s.add(nv_h == 0)
-            s.add(acc + b_r + a_r + w_reg <= hw.vec_regs)
+            s.add(_z3_simd_reg_expr(mr, nv_f, nv_h, ku, w_reg) <= hw.vec_regs)
 
     if math.isfinite(cost.total_ns):
         s.add(t_model == z3.RealVal(f"{cost.total_ns:.12f}"))

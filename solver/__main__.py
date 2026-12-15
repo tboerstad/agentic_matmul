@@ -148,7 +148,7 @@ def _cmd_crossovers(_: argparse.Namespace) -> int:
         tag = "PASS" if r.passed else "FAIL"
         print(f"[{tag}] {r.idx:2d}. {r.name}: {r.detail}")
     print(f"\nPassed {passed} / {len(res)} empirical crossovers")
-    return 0 if passed >= len(res) - 2 else 1
+    return 0 if passed == len(res) else 1
 
 
 def _cmd_compare_doc(args: argparse.Namespace) -> int:
@@ -178,9 +178,10 @@ def _cmd_codegen(args: argparse.Namespace) -> int:
     elif args.adaptive:
         safe_s = res.contended_best.schedule if res.contended_best is not None else res.best.schedule
         fast_s = res.quiet_best.schedule if res.quiet_best is not None else res.best.schedule
-        code = emit_module_header() + "\n" + emit_adaptive_kernel(hw, prob, safe_s, fast_s, fn_name)
+        has_amx = safe_s.engine == "amx" or fast_s.engine == "amx"
+        code = emit_module_header(include_bench=False, include_amx=has_amx) + "\n" + emit_adaptive_kernel(hw, prob, safe_s, fast_s, fn_name)
     else:
-        code = emit_module_header() + "\n" + emit_kernel_fn(hw, prob, res.best.schedule, fn_name)
+        code = emit_module_header(include_bench=False, include_amx=(res.best.schedule.engine == "amx")) + "\n" + emit_kernel_fn(hw, prob, res.best.schedule, fn_name)
     if args.out is not None:
         Path(args.out).write_text(code, encoding="utf-8")
         print(f"wrote {args.out}")
