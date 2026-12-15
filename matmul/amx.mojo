@@ -1153,6 +1153,27 @@ def _amx_tile_dtype[dtype: DType]() -> DType:
     return DType.bfloat16
 
 
+def _amx_split_2d(
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """Whether 4 workers split C two by two (row halves times column halves)
+    in place of the column split, which leaves some workers a whole j-tile
+    more than others when the j-tiles do not divide by 4 (sq320: 10 j-tiles
+    go 3/3/2/2). Two by two, the largest share must be at least a tenth
+    smaller than under the column split."""
+    if split_m or num_workers != 4 or mblocks < 2 or num_j_tiles < 2:
+        return False
+    if num_j_tiles > 24:
+        return False
+    # Each worker packs half of B in place of a quarter, which smaller
+    # products do not pay back.
+    if mblocks * num_j_tiles * k < 48000:
+        return False
+    var one_d = ceildiv(num_j_tiles, 4) * mblocks
+    var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
+    return two_d * 10 <= one_d * 9
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -1256,6 +1277,8 @@ def amx_bf16_gemm_geo[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
+    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+        per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
     # every tile load straddles two lines: a K step took 84 ns at the
@@ -1340,6 +1363,16 @@ def amx_bf16_gemm_geo[
     # +8-10%, 69x368x1133 +12%, 332x8180x58 +11%).
     var tile_elems = kc_len * 32 + 64
     var bp_per_worker = group * tile_elems
+    # Each worker packs into its own 2 MB slot of the workspace whatever the
+    # call needs, so that from call to call a worker writes the lines it
+    # wrote last time, which sit in its own L2. With slots sized per call, a
+    # call after one with larger slots (a row split packs all of B per
+    # worker) had its workers write lines that another core held modified:
+    # Granite Rapids, 4 cores, f16 300x1000x288 right after 845x459x1159
+    # 0.83-0.93x on the row split, 1.04x with fixed slots; 128x128x512 right
+    # after 512x2048x4096 0.85x, 0.98x.
+    if num_workers > 1:
+        bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces) else 0
@@ -1483,6 +1516,13 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
+    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+        var wr = worker_id // 2
+        var wc = worker_id % 2
+        jt0 = (wc * num_j_tiles) // 2
+        jt1 = ((wc + 1) * num_j_tiles) // 2
+        mb0 = (wr * mblocks) // 2
+        mb1 = ((wr + 1) * mblocks) // 2
     if jt0 >= num_j_tiles or mb0 >= mblocks:
         return
     if m_rem > 0 and pad_in_worker and mb1 == mblocks:
