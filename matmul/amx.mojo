@@ -1137,7 +1137,14 @@ def amx_bf16_gemm[
     # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols)
-        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, g[3], g[4])
+        var piece = g[3]
+        comptime if dtype == DType.float16:
+            # Tall f16 over at most 512 columns keeps the hinted loads but
+            # not the pieces (4096x512x1024 0.86x in review; 2048x512x1024
+            # and 4096x512x768 level without them).
+            if a.rows >= 2048 and b.cols <= 512:
+                piece = 0
+        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
