@@ -420,8 +420,33 @@ def _thin_n[
             # f32 10x2 +15% (3000x30x3000 374 -> 430 GFLOPS, MKL 428), 12x2
             # spills; f64 6x4 +10-20%.
             comptime if NELTS == 8:
+                var nvec = ceildiv(n, NELTS)
                 if n == 2 * NELTS:
                     nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+                elif (
+                    dtype == DType.float64 and nvec == 2 and n % 8 >= 5
+                    and not _thin_kblock[dtype](a.cols, n)
+                ):
+                    # f64 13-15 columns: two vectors on 10 rows of chains
+                    # (3000x14x3000 1.1x, 5000x15x500 1.12x; 9-12 columns
+                    # lost, 3000x12x3000 0.89-0.98x).
+                    nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
+                elif (
+                    dtype == DType.float64
+                    and (
+                        (nvec == 3 and (n % 8 == 0 or n % 8 >= 5))
+                        or nvec == 5
+                        or nvec == 6
+                    )
+                    and not _thin_kblock[dtype](a.cols, n)
+                ):
+                    # f64 21-24 and 33-48 columns: 8 rows x 3 vectors, which
+                    # the 6x4 tile ran with a masked or half-empty last pass
+                    # (3000x24x3000 1.1x, 1500x48x1500 1.08x, 4000x36x1000
+                    # 1.06x, 3000x33x3000 1.05x). 17-20 columns lost
+                    # (3000x17x3000 0.84-0.93x), and 25-32 columns stay on
+                    # 6x4 (8x3 0.94-0.97x there).
+                    nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 elif _thin_kblock[dtype](a.cols, n):
                     nopack_gemm[dtype, 6, 4, FAST=FAST, KC=1024](c, a, b)
                 else:
@@ -1294,16 +1319,16 @@ def matmul_dispatch[
         # columns it lost in process (80x176x800 0.87x, 100x140x700 0.84x). On
         # whole 32-column tiles under K 800 the grid route held its own
         # (180x160x600 0.93-0.95x, 220x160x600 0.92-0.94x).
-        # The same split at 64-255 rows, 193-300 columns, K 700-2048 (under K
+        # The same split at 64-199 rows, 193-299 columns, K 700-2048 (under K
         # 1000 only under 160 rows): 100x250x1000 1.4x, 150x220x700 1.43x,
         # 64x250x1000 1.33x, 100x193x700 1.26x, 64x300x2000 1.21x,
         # 128x256x2048 1.13x, 150x288x1000 1.08x. It lost at 256-300 rows and
         # 160-255 rows under K 1000 (300x250x800 0.94x, 255x300x700 0.95x,
         # 160x260x700 0.98x),
         # under 64 rows (33x256x2000 0.96x, 40x193x700 0.96x) and from 300
-        # columns (64x384x1500 0.95x, 100x300x1500 0.90x). From 200 rows on
-        # whole 32-column tiles the grid route held its own (255x288x1000
-        # 0.81x, 230x288x1800 0.87x, 200x256x1500 0.92x, 200x200x2000 0.92x).
+        # columns (64x384x1500 0.95x, 100x300x1500 0.90x). From 200 rows the
+        # grid route held its own (255x288x1000 0.81x, 230x288x1800 0.87x,
+        # 200x256x1500 0.92x, 200x200x2000 0.89x, 200x250x1500 0.92x).
         if (
             (
                 65 <= m < 256 and 129 <= n <= 192
@@ -1313,9 +1338,8 @@ def matmul_dispatch[
                 )
             )
             or (
-                64 <= m < 256 and 193 <= n < 300 and 700 <= k <= 2048
+                64 <= m < 200 and 193 <= n < 300 and 700 <= k <= 2048
                 and (k >= 1000 or m < 160)
-                and (m < 200 or n % 32 != 0)
             )
         ) and ceildiv(k, 64) >= num_physical_cores():
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
@@ -1339,6 +1363,17 @@ def matmul_dispatch[
             and 4 * num_physical_cores() * m * n * 8 <= (256 << 20)
             and ceildiv(k, 64) >= num_physical_cores()
         ):
+            # From about 200K C elements (16 partial C's of 24 MB and up)
+            # at up to 128 columns, one K group per core with 512-row
+            # pieces ran ahead (in process, Granite Rapids, 4 cores:
+            # 3106x65x8172 1.11-1.16x, 3000x70x8000 1.18x, 4000x80x6000
+            # 1.11x, 6000x48x6000 1.12x, 5000x50x5000 1.09x, 3000x96x7000
+            # 1.04x, 2048x128x5000 1.03x). Smaller C's and wider N were
+            # mixed (1500x70x9000 0.94x, 1200x90x7000 1.15x, 1600x160x6000
+            # 0.90x).
+            if m * n >= 196608 and n <= 128:
+                ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
+                return
             ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
             return
 
