@@ -566,6 +566,43 @@ def _gen_simd_candidates(
                         if s not in seen:
                             seen.add(s)
                             yield tile_lb, s
+                if (
+                    pm > 1
+                    and m > 2 * mr
+                    and row_bytes <= hw.l1.capacity_bytes // 4
+                    and k * row_bytes > hw.l1.capacity_bytes // 2
+                ):
+                    kc_l1 = max(
+                        64,
+                        ((hw.l1.capacity_bytes // 2) // max(1, row_bytes) // max(1, ku)) * max(1, ku),
+                    )
+                    if kc_l1 < k:
+                        for pb_l1 in ("none", "shared_all"):
+                            s = Schedule(
+                                engine="simd",
+                                compute_dtype=cdt,
+                                vec_axis="n",
+                                mr=mr,
+                                nr_full_vecs=nv_f,
+                                nr_half_vecs=nv_h,
+                                ku=ku,
+                                kc=kc_l1,
+                                mc=m,
+                                nc=n,
+                                loop_order="kc_mc_nc",
+                                pm=pm,
+                                pn=1,
+                                pk=1,
+                                grid_2d=False,
+                                pack_a="none",
+                                pack_b=pb_l1,  # type: ignore[arg-type]
+                                sw_prefetch_b=False,
+                                stage_c_f32=widen_needed,
+                                launcher="spin_pool",
+                            )
+                            if s not in seen:
+                                seen.add(s)
+                                yield tile_lb, s
 
             # 4) Column-split (pn > 1, pm == 1, pk == 1) nopack & prefetch_ncols.
             if not grid_2d and pn > 1 and pm == 1 and pk == 1:
@@ -685,7 +722,31 @@ def generate_candidates(
             yield from _gen_simd_candidates(hw, prob, cdt, lb, par_configs, seen, use_z3_tiles)
 
 
-def _structural_family_key(s: Schedule) -> tuple:
+def _arch_family_key(prob: Problem, s: Schedule) -> tuple:
+    mc_pack_a = (
+        s.loop_order == "nc_kc_mc"
+        and s.mc < prob.m
+        and s.pack_a in ("per_worker", "widen_per_worker")
+    )
+    return (
+        s.engine,
+        s.loop_order,
+        s.pm,
+        s.pn,
+        s.pk,
+        s.grid_2d,
+        s.pack_a,
+        s.pack_b,
+        mc_pack_a,
+    )
+
+
+def _structural_family_key(prob: Problem, s: Schedule) -> tuple:
+    mc_pack_a = (
+        s.loop_order == "nc_kc_mc"
+        and s.mc < prob.m
+        and s.pack_a in ("per_worker", "widen_per_worker")
+    )
     return (
         s.engine,
         s.loop_order,
@@ -696,11 +757,11 @@ def _structural_family_key(s: Schedule) -> tuple:
         s.grid_2d,
         s.pack_a,
         s.pack_b,
+        mc_pack_a,
         s.mr,
         s.nr_full_vecs,
         s.nr_half_vecs,
         s.ku,
-        s.sw_prefetch_b,
     )
 
 
@@ -802,7 +863,7 @@ def _minimax_robust_ranking(
             pool.append(c)
             seen_scheds.add(c.schedule)
             if track_family:
-                seen_families.add(_structural_family_key(c.schedule))
+                seen_families.add(_structural_family_key(prob, c.schedule))
 
     for c in sorted_nom[:24]:
         _add_to_pool(c)
@@ -810,7 +871,7 @@ def _minimax_robust_ranking(
     for c in sorted_nom:
         if len(pool) >= pool_limit or c.cost.total_ns > best_nom_ns * 1.25:
             break
-        if _structural_family_key(c.schedule) not in seen_families:
+        if _structural_family_key(prob, c.schedule) not in seen_families:
             _add_to_pool(c)
 
     for c in sorted_nom:
@@ -975,11 +1036,26 @@ def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
             s.pack_b,
             s.launcher,
         )
+    single_slab = (
+        s.loop_order == "nc_kc_mc"
+        and s.pk <= 1
+        and s.kc >= prob.k
+        and ceildiv(prob.n, max(1, s.nc)) <= max(1, s.pn)
+    )
+    eff_pf = (
+        False
+        if (
+            s.loop_order == "nc_kc_mc"
+            and s.pk <= 1
+            and (prob.storage_dtype != s.compute_dtype or single_slab)
+        )
+        else s.sw_prefetch_b
+    )
     uses_mc_blk = (
         s.loop_order == "nc_kc_mc"
         and s.pk <= 1
         and (
-            (s.sweep_order == "b_panel_major" and not s.sw_prefetch_b)
+            (s.sweep_order == "b_panel_major" and not eff_pf)
             or s.pack_a in ("per_worker", "widen_per_worker")
         )
     )
@@ -1007,7 +1083,7 @@ def _emitted_equiv_key(prob: Problem, s: Schedule) -> tuple:
         s.grid_2d,
         s.pack_a,
         s.pack_b,
-        s.sw_prefetch_b,
+        eff_pf,
         s.stage_c_f32,
         s.launcher,
     )
@@ -1053,6 +1129,7 @@ def select_diverse_shortlist(
     chosen: list[CandidateResult] = []
     seen_scheds: set[Schedule] = set()
     seen_emitted: set[tuple] = set()
+    seen_arch: set[tuple] = set()
     seen_struct: set[tuple] = set()
     seen_blocking: set[tuple] = set()
 
@@ -1060,8 +1137,11 @@ def select_diverse_shortlist(
         ek = _emitted_equiv_key(prob, cand.schedule)
         if len(chosen) >= k or cand.schedule in seen_scheds or ek in seen_emitted:
             return
-        sk = _structural_family_key(cand.schedule)
-        bk = (sk, cand.schedule.kc, cand.schedule.mc, cand.schedule.nc)
+        ak = _arch_family_key(prob, cand.schedule)
+        sk = _structural_family_key(prob, cand.schedule)
+        bk = (sk, cand.schedule.kc, cand.schedule.mc, cand.schedule.nc, cand.schedule.sw_prefetch_b)
+        if require == "arch" and ak in seen_arch:
+            return
         if require == "struct" and sk in seen_struct:
             return
         if require == "blocking" and bk in seen_blocking:
@@ -1069,6 +1149,7 @@ def select_diverse_shortlist(
         chosen.append(cand)
         seen_scheds.add(cand.schedule)
         seen_emitted.add(ek)
+        seen_arch.add(ak)
         seen_struct.add(sk)
         seen_blocking.add(bk)
 
@@ -1088,7 +1169,7 @@ def select_diverse_shortlist(
 
     cutoff = evaluated_cands[0].cost.total_ns * (1.0 + slack)
     within_cutoff = [c for c in candidate_stream if c.cost.total_ns <= cutoff]
-    for req, stream in (("struct", within_cutoff), ("blocking", within_cutoff), ("blocking", candidate_stream)):
+    for req, stream in (("arch", within_cutoff), ("struct", within_cutoff), ("blocking", within_cutoff), ("blocking", candidate_stream)):
         for cand in stream:
             if len(chosen) >= k:
                 break

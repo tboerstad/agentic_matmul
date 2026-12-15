@@ -1961,3 +1961,374 @@ def test_amx_graniterapids_asm_codegen(tmp_path: Path) -> None:
                     loop_label = None
     assert checked_loops >= len(sweep_fns)
 
+
+def test_shortlist_diversity_and_dead_prefetch_dedup() -> None:
+    """Verify two-tier shortlist diversity includes MC-blocked pack_a and collapses dead prefetch."""
+    from dataclasses import replace
+
+    from solver.codegen import _compute_pfl, can_emit
+    from solver.optimize import _emitted_equiv_key, select_diverse_shortlist
+
+    gnr = granite_rapids_4c()
+    gnr_vm = replace(gnr, host=replace(gnr.host, is_virtualized=True))
+
+    p_2048_f32 = Problem(2048, 2048, 2048, DType.F32)
+    sl_2048 = select_diverse_shortlist(
+        gnr_vm, p_2048_f32, k=6, filter_fn=can_emit, policy="auto"
+    )
+    assert len(sl_2048) == 6
+    assert any(
+        c.schedule.loop_order == "nc_kc_mc"
+        and c.schedule.pack_a == "per_worker"
+        and c.schedule.mc < 2048
+        for c in sl_2048
+    ), sl_2048
+    assert len({replace(c.schedule, sw_prefetch_b=False) for c in sl_2048}) == len(sl_2048)
+
+    p_384_f64 = Problem(384, 384, 384, DType.F64)
+    sl_384 = select_diverse_shortlist(
+        gnr_vm, p_384_f64, k=6, filter_fn=can_emit, policy="auto"
+    )
+    assert len(sl_384) == 6
+    assert len({_emitted_equiv_key(p_384_f64, c.schedule) for c in sl_384}) == 6
+
+    s_single_pf_off = Schedule(
+        engine="simd",
+        compute_dtype=DType.F64,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=384,
+        mc=384,
+        nc=96,
+        loop_order="nc_kc_mc",
+        pn=4,
+        pack_a="none",
+        pack_b="per_worker_panel",
+        sw_prefetch_b=False,
+    )
+    s_single_pf_on = replace(s_single_pf_off, sw_prefetch_b=True)
+    assert _compute_pfl(gnr, p_384_f64, s_single_pf_on) == 0
+    assert _emitted_equiv_key(p_384_f64, s_single_pf_off) == _emitted_equiv_key(
+        p_384_f64, s_single_pf_on
+    )
+
+
+def test_gemv_rowdot_msplit_and_vectorized_codegen_emissions() -> None:
+    """Verify codegen emits gemv_row_block, M-split kc_mc_nc, serial rowdot transpose, and SIMD helpers."""
+    from solver.codegen import can_emit, emit_kernel_fn
+
+    gnr = granite_rapids_4c()
+
+    s_rowdot = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        vec_axis="k",
+        mr=8,
+        nr_full_vecs=2,
+        ku=1,
+        kc=2048,
+        mc=8,
+        nc=2,
+        loop_order="mc_kc_nc",
+        pm=4,
+        pn=1,
+        pk=1,
+        pack_a="none",
+        pack_b="transpose_cols",
+    )
+    rowdot_src = emit_kernel_fn(gnr, Problem(1024, 2, 2048, DType.F32), s_rowdot, "k_rd")
+    assert "bt_elems * size_of[Scalar[SDT]]() <= 65536" in rowdot_src
+
+    s_ks = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        mr=1,
+        nr_full_vecs=6,
+        ku=4,
+        kc=64,
+        mc=1,
+        nc=11008,
+        loop_order="kc_mc_nc",
+        pm=1,
+        pn=1,
+        pk=4,
+        pack_a="none",
+        pack_b="none",
+    )
+    ks_src = emit_kernel_fn(gnr, Problem(1, 11008, 2048, DType.F32), s_ks, "k_ks")
+    assert "gemv_row_block[CDT," in ks_src
+    assert "unsafe_load[width=W]" in ks_src
+
+    s_widen = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        mr=6,
+        nr_full_vecs=4,
+        ku=2,
+        kc=128,
+        mc=6,
+        nc=128,
+        loop_order="mc_kc_nc",
+        pm=4,
+        pn=1,
+        pk=1,
+        pack_a="widen_shared",
+        pack_b="widen_shared",
+        stage_c_f32=True,
+    )
+    widen_src = emit_kernel_fn(gnr, Problem(128, 128, 256, DType.F16), s_widen, "k_wd")
+    assert "a_ptr.unsafe_load[width=W](offset=idx).cast[CDT]()" in widen_src
+    assert "c_work.unsafe_load[width=W](offset=idx).cast[SDT]()" in widen_src
+
+    s_gemv = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        mr=1,
+        nr_full_vecs=6,
+        ku=4,
+        kc=32,
+        mc=1,
+        nc=96,
+        loop_order="kc_mc_nc",
+        pm=1,
+        pn=4,
+        pk=1,
+        pack_a="none",
+        pack_b="none",
+        sw_prefetch_b=True,
+    )
+    gemv_src = emit_kernel_fn(gnr, Problem(1, 11008, 2048, DType.F32), s_gemv, "k_gv")
+    assert "gemv_row_block[CDT, CT, SDT, SDT, BPF]" in gemv_src
+
+    p_thin = Problem(3000, 24, 640, DType.F32)
+    for pb in ("none", "shared_all"):
+        s_ms = Schedule(
+            engine="simd",
+            compute_dtype=DType.F32,
+            mr=10,
+            nr_full_vecs=1,
+            nr_half_vecs=1,
+            ku=2,
+            kc=256,
+            mc=3000,
+            nc=24,
+            loop_order="kc_mc_nc",
+            pm=4,
+            pn=1,
+            pk=1,
+            pack_a="none",
+            pack_b=pb,  # type: ignore[arg-type]
+        )
+        assert can_emit(gnr, p_thin, s_ms)
+        ms_src = emit_kernel_fn(gnr, p_thin, s_ms, f"k_ms_{pb}")
+        idx_pc = ms_src.index("while pc < k:")
+        idx_ip = ms_src.index("for ip in range(ip0, ip1):")
+        assert idx_pc < idx_ip
+
+
+def test_gemv_msplit_pack_a_and_rowdot_mojo_execution(tmp_path: Path) -> None:
+    """Compile and verify gemv_row_block, M-split kc_mc_nc, f16 pack_a_panel, rowdot, and BPF."""
+    from solver.codegen import emit_test_file
+
+    gnr = granite_rapids_4c()
+    cases = [
+        (
+            "gemv_f32_nopf",
+            gnr,
+            Problem(1, 257, 129, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
+                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
+                pack_b="none", sw_prefetch_b=False,
+            ),
+        ),
+        (
+            "gemv_f32_pf",
+            gnr,
+            Problem(1, 257, 129, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
+                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
+                pack_b="none", sw_prefetch_b=True,
+            ),
+        ),
+        (
+            "gemv_f32_ksplit",
+            gnr,
+            Problem(1, 257, 129, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
+                kc=64, mc=1, nc=257, loop_order="kc_mc_nc", pn=1, pk=2,
+                pack_a="none", pack_b="none",
+            ),
+        ),
+        (
+            "gemv_f32_short_k",
+            gnr,
+            Problem(1, 257, 7, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
+                kc=7, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
+                pack_b="none", sw_prefetch_b=False,
+            ),
+        ),
+        (
+            "gemv_bf16_stage_c",
+            gnr,
+            Problem(1, 131, 97, DType.BF16),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=1, nr_full_vecs=4, ku=4,
+                kc=32, mc=1, nc=128, loop_order="kc_mc_nc", pn=2, pack_a="none",
+                pack_b="none", sw_prefetch_b=False,
+            ),
+        ),
+        (
+            "msplit_kcmcnc_f32_none",
+            gnr,
+            Problem(65, 24, 160, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1,
+                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
+                pm=2, pn=1, pk=1, pack_a="none", pack_b="none",
+            ),
+        ),
+        (
+            "msplit_kcmcnc_f32_sharedb",
+            gnr,
+            Problem(65, 24, 160, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=10, nr_full_vecs=1,
+                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
+                pm=2, pn=1, pk=1, pack_a="none", pack_b="shared_all",
+            ),
+        ),
+        (
+            "msplit_kcmcnc_f16_stagec",
+            gnr,
+            Problem(65, 24, 160, DType.F16),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=8, nr_full_vecs=1,
+                nr_half_vecs=1, ku=2, kc=64, mc=65, nc=24, loop_order="kc_mc_nc",
+                pm=2, pn=1, pk=1, pack_a="none", pack_b="none", stage_c_f32=True,
+            ),
+        ),
+        (
+            "rowdot_serial_t_f32",
+            gnr,
+            Problem(67, 2, 135, DType.F32),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, vec_axis="k", mr=4,
+                nr_full_vecs=2, ku=2, kc=135, mc=4, nc=2, loop_order="mc_kc_nc",
+                pm=2, pn=1, pk=1, pack_a="none", pack_b="transpose_cols",
+            ),
+        ),
+        (
+            "pack_a_f16_even_mr",
+            gnr,
+            Problem(67, 65, 73, DType.F16),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=2, ku=2,
+                kc=32, mc=67, nc=32, loop_order="nc_kc_mc", pn=2,
+                pack_a="per_worker", pack_b="per_worker_panel", stage_c_f32=True,
+            ),
+        ),
+        (
+            "kcmcnc_f64_bpf_row_ahead",
+            gnr,
+            Problem(65, 63, 131, DType.F64),
+            Schedule(
+                engine="simd", compute_dtype=DType.F64, mr=4, nr_full_vecs=3, ku=2,
+                kc=64, mc=65, nc=24, loop_order="kc_mc_nc", pn=2,
+                pack_a="none", pack_b="none", sw_prefetch_b=True,
+            ),
+        ),
+    ]
+    src_path = tmp_path / "exec_new_paths.mojo"
+    bin_path = tmp_path / "exec_new_paths"
+    src_path.write_text(emit_test_file(cases), encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [mojo_bin, "build", "-I", str(REPO_ROOT), str(src_path), "-o", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc = subprocess.run([str(bin_path)], check=True, capture_output=True, text=True)
+    for name, _, _, _ in cases:
+        assert f"PASS {name}" in proc.stdout
+    assert "ALL CODEGEN TESTS PASSED" in proc.stdout
+
+
+def test_gemv_graniterapids_asm_no_prefetch_or_spills(tmp_path: Path) -> None:
+    """Verify Granite Rapids ASM for pf=False gemv_row_block has zero spills or prefetches in the FMA loop."""
+    from solver.codegen import emit_kernel_fn, emit_module_header
+
+    gnr = granite_rapids_4c()
+    s_gemv = Schedule(
+        engine="simd",
+        compute_dtype=DType.F32,
+        mr=1,
+        nr_full_vecs=6,
+        ku=4,
+        kc=64,
+        mc=1,
+        nc=11008,
+        loop_order="kc_mc_nc",
+        pm=1,
+        pn=4,
+        pk=1,
+        pack_a="none",
+        pack_b="none",
+        sw_prefetch_b=False,
+    )
+    k_src = emit_kernel_fn(gnr, Problem(1, 11008, 2048, DType.F32), s_gemv, "gemv_gr")
+    full_src = (
+        emit_module_header()
+        + "\n"
+        + k_src
+        + "\ndef main():\n"
+        + "    var ws = Workspace()\n"
+        + "    var a = Matrix[DType.float32](1, 2048)\n"
+        + "    var b = Matrix[DType.float32](2048, 11008)\n"
+        + "    var c = Matrix[DType.float32](1, 11008)\n"
+        + "    gemv_gr(c, a, b, ws)\n"
+    )
+    src_path = tmp_path / "gnr_gemv.mojo"
+    asm_path = tmp_path / "gnr_gemv.s"
+    src_path.write_text(full_src, encoding="utf-8")
+    mojo_bin = _resolve_mojo_bin()
+    subprocess.run(
+        [
+            mojo_bin,
+            "build",
+            "-I",
+            str(REPO_ROOT),
+            "--target-cpu",
+            "graniterapids",
+            "--emit",
+            "asm",
+            str(src_path),
+            "-o",
+            str(asm_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    asm = asm_path.read_text(encoding="utf-8")
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in asm.splitlines():
+        if line.startswith(".LBB"):
+            blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    blocks.append(cur)
+    best_blk = max(blocks, key=lambda b: sum("vfmadd" in x for x in b))
+    assert sum("vfmadd" in x for x in best_blk) >= 16
+    assert sum("prefetch" in x for x in best_blk) == 0
+    assert not any("(%rsp)" in x for x in best_blk), best_blk
+
+

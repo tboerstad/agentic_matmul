@@ -10,6 +10,7 @@ from solver.mojo_rt.amx_rt import (
     amx_store_c_tile,
 )
 from solver.mojo_rt.tile import (
+    gemv_row_block,
     pack_a_panel,
     pack_b_slab,
     rowdot_tile,

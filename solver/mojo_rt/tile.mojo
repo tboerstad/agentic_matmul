@@ -27,6 +27,7 @@ def _tile_k_step[
     ak: Pointer[Scalar[sd_a], ao],
     a_rs: Int,
     bk: Pointer[Scalar[sd_b], bo],
+    b_ks: Int,
     mut acc: Array[SIMD[cdtype, simd_width_of[cdtype]()], max(1, MR * NV * SETS)],
     mut acc_h: Array[
         SIMD[
@@ -46,7 +47,7 @@ def _tile_k_step[
         comptime for v in range((NR + LPE - 1) // LPE):
             prefetch[
                 PrefetchOptions().for_read().high_locality().to_data_cache()
-            ](bk.unsafe_offset((v + BPF) * LPE))
+            ](bk.unsafe_offset(BPF * b_ks + v * LPE))
     comptime if NV > 0:
         comptime for v in range(NV):
             bv[v] = (
@@ -218,6 +219,7 @@ def tile_core[
                 a.unsafe_offset((p + u) * a_ks),
                 a_rs,
                 b.unsafe_offset((p + u) * b_ks),
+                b_ks,
                 acc,
                 acc_h,
                 bv,
@@ -229,6 +231,7 @@ def tile_core[
             a.unsafe_offset(p * a_ks),
             a_rs,
             b.unsafe_offset(p * b_ks),
+            b_ks,
             acc,
             acc_h,
             bv,
@@ -635,16 +638,36 @@ def pack_a_panel[
     if rows == MR:
         comptime if (sdtype == DType.float16 or sdtype == DType.bfloat16) and pdtype != sdtype:
             var p = 0
-            while p + 8 <= kc:
-                comptime for r in range(MR):
-                    var v = (
-                        a_row0.unsafe_offset(r * a_rs + p)
-                        .unsafe_load[width=8]()
-                        .cast[pdtype]()
-                    )
-                    comptime for e in range(8):
-                        dst[unsafe_offset = (p + e) * MR + r] = v[e]
-                p += 8
+            comptime if MR % 2 == 0:
+                while p + 8 <= kc:
+                    comptime for g in range(MR // 2):
+                        var v0 = (
+                            a_row0.unsafe_offset((2 * g) * a_rs + p)
+                            .unsafe_load[width=8]()
+                            .cast[pdtype]()
+                        )
+                        var v1 = (
+                            a_row0.unsafe_offset((2 * g + 1) * a_rs + p)
+                            .unsafe_load[width=8]()
+                            .cast[pdtype]()
+                        )
+                        var iv = v0.interleave(v1)
+                        comptime for e in range(8):
+                            dst.unsafe_offset((p + e) * MR + 2 * g).unsafe_store(
+                                iv.slice[2, offset = 2 * e]()
+                            )
+                    p += 8
+            else:
+                while p + 8 <= kc:
+                    comptime for r in range(MR):
+                        var v = (
+                            a_row0.unsafe_offset(r * a_rs + p)
+                            .unsafe_load[width=8]()
+                            .cast[pdtype]()
+                        )
+                        comptime for e in range(8):
+                            dst[unsafe_offset = (p + e) * MR + r] = v[e]
+                    p += 8
             while p < kc:
                 comptime for r in range(MR):
                     dst[unsafe_offset = p * MR + r] = (
@@ -771,3 +794,142 @@ def pack_b_slab[
                     dst[unsafe_offset=j] = src[unsafe_offset=j].cast[pdtype]()
                 else:
                     dst[unsafe_offset=j] = Scalar[pdtype](0)
+
+
+@always_inline
+def gemv_row_block[
+    cdtype: DType,
+    sd_c: DType,
+    sd_a: DType,
+    sd_b: DType,
+    PF: Int,
+    co: MutOrigin,
+    ao: Origin,
+    bo: Origin,
+](
+    c: Pointer[Scalar[sd_c], co],
+    a: Pointer[Scalar[sd_a], ao],
+    b: Pointer[Scalar[sd_b], bo],
+    n: Int,
+    j_lo: Int,
+    j_hi: Int,
+    k_lo: Int,
+    k_hi: Int,
+):
+    """L1-blocked GEMV over columns [j_lo, j_hi) and rows [k_lo, k_hi)."""
+    if j_lo >= j_hi or k_lo >= k_hi:
+        return
+    comptime W = simd_width_of[cdtype]()
+    comptime STEP = 4 * W
+    comptime KU_G = 8
+    var blk = max(STEP, (16384 // size_of[Scalar[sd_c]]() // STEP) * STEP)
+    var jb = j_lo
+    while jb < j_hi:
+        var jend = min(j_hi, jb + blk)
+        var p = k_lo
+        while p + KU_G <= k_hi:
+            var first = p == k_lo
+            var j = jb
+            while j + STEP <= jend:
+                var acc = Array[SIMD[cdtype, W], 8](uninitialized=True)
+                if first:
+                    comptime for v in range(4):
+                        acc[v] = SIMD[cdtype, W](0)
+                else:
+                    comptime for v in range(4):
+                        acc[v] = (
+                            c.unsafe_load[width=W](offset=j + v * W)
+                            .cast[cdtype]()
+                        )
+                comptime for v in range(4, 8):
+                    acc[v] = SIMD[cdtype, W](0)
+
+                comptime for u in range(KU_G):
+                    comptime CHAIN = (u & 1) * 4
+                    var av = SIMD[cdtype, W](
+                        a[unsafe_offset = p + u].cast[cdtype]()
+                    )
+                    var brow = b.unsafe_offset((p + u) * n + j)
+                    comptime if PF > 0:
+                        comptime for v in range(4):
+                            prefetch[
+                                PrefetchOptions()
+                                .for_read()
+                                .high_locality()
+                                .to_data_cache()
+                            ](b.unsafe_offset((p + u + PF) * n + j + v * W))
+                    comptime for v in range(4):
+                        acc[CHAIN + v] = av.fma(
+                            brow.unsafe_load[width=W](offset=v * W).cast[
+                                cdtype
+                            ](),
+                            acc[CHAIN + v],
+                        )
+
+                comptime for v in range(4):
+                    acc[v] += acc[4 + v]
+                    c.unsafe_store(
+                        offset=j + v * W, val=acc[v].cast[sd_c]()
+                    )
+                j += STEP
+
+            while j + W <= jend:
+                var acc_t0 = SIMD[cdtype, W](0)
+                if not first:
+                    acc_t0 = c.unsafe_load[width=W](offset=j).cast[cdtype]()
+                var acc_t1 = SIMD[cdtype, W](0)
+                comptime for u in range(KU_G):
+                    var av = SIMD[cdtype, W](
+                        a[unsafe_offset = p + u].cast[cdtype]()
+                    )
+                    var bv = (
+                        b.unsafe_offset((p + u) * n + j)
+                        .unsafe_load[width=W]()
+                        .cast[cdtype]()
+                    )
+                    comptime if (u & 1) == 0:
+                        acc_t0 = av.fma(bv, acc_t0)
+                    else:
+                        acc_t1 = av.fma(bv, acc_t1)
+                c.unsafe_store(offset=j, val=(acc_t0 + acc_t1).cast[sd_c]())
+                j += W
+
+            while j < jend:
+                var s = Scalar[cdtype](0)
+                if not first:
+                    s = c[unsafe_offset=j].cast[cdtype]()
+                comptime for u in range(KU_G):
+                    s += (
+                        a[unsafe_offset = p + u].cast[cdtype]()
+                        * b[unsafe_offset = (p + u) * n + j].cast[cdtype]()
+                    )
+                c[unsafe_offset=j] = s.cast[sd_c]()
+                j += 1
+
+            p += KU_G
+
+        while p < k_hi:
+            var first = p == k_lo
+            var av_s = a[unsafe_offset=p].cast[cdtype]()
+            var av = SIMD[cdtype, W](av_s)
+            var brow = b.unsafe_offset(p * n)
+            var j = jb
+            while j + W <= jend:
+                var cur = SIMD[cdtype, W](0)
+                if not first:
+                    cur = c.unsafe_load[width=W](offset=j).cast[cdtype]()
+                var bv = brow.unsafe_load[width=W](offset=j).cast[cdtype]()
+                c.unsafe_store(offset=j, val=av.fma(bv, cur).cast[sd_c]())
+                j += W
+            while j < jend:
+                var cur_s = Scalar[cdtype](0)
+                if not first:
+                    cur_s = c[unsafe_offset=j].cast[cdtype]()
+                c[unsafe_offset=j] = (
+                    cur_s + av_s * brow[unsafe_offset=j].cast[cdtype]()
+                ).cast[sd_c]()
+                j += 1
+            p += 1
+
+        jb += blk
+

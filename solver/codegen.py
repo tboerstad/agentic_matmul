@@ -87,9 +87,18 @@ def can_emit(hw: HardwareSpec, prob: Problem, sched: Schedule) -> bool:
         )
 
     if sched.loop_order == "kc_mc_nc":
+        if sched.grid_2d:
+            return False
+        if sched.pm > 1:
+            return (
+                sched.pn == 1
+                and sched.pk == 1
+                and sched.pack_a == "none"
+                and sched.pack_b in ("none", "shared_all")
+                and not sched.sw_prefetch_b
+            )
         return (
-            not sched.grid_2d
-            and sched.pack_b == "none"
+            sched.pack_b == "none"
             and sched.pack_a in ("none", "widen_per_worker", "per_worker")
             and sched.pm == 1
             and (sched.pk == 1 or sched.pn == 1)
@@ -121,6 +130,8 @@ def _needs_c_stage(prob: Problem, sched: Schedule) -> bool:
         return False
     if sched.stage_c_f32 or sched.pk > 1 or sched.pack_a == "widen_shared":
         return True
+    if prob.m == 1 and sched.mr == 1 and sched.loop_order == "kc_mc_nc":
+        return True
     return sched.kc < prob.k and sched.loop_order in (
         "nc_kc_mc",
         "kc_mc_nc",
@@ -141,6 +152,8 @@ def _compute_pfl(hw: HardwareSpec, prob: Problem, sched: Schedule) -> int:
     mr = max(1, sched.mr)
     kc = min(prob.k, max(1, sched.kc))
     nc = min(prob.n, max(nr, sched.nc))
+    if kc >= prob.k and (prob.n + nc - 1) // nc <= max(1, sched.pn):
+        return 0
     row_lines = max(1, (nc * prob.storage_dtype.bytes + 63) // 64)
     full_calls = max(1, (prob.m // mr) * ((nc + nr - 1) // nr))
     steps = max(1, kc // max(1, sched.ku))
@@ -152,8 +165,8 @@ def _bpf_for_schedule(hw: HardwareSpec, prob: Problem, sched: Schedule) -> int:
     if not sched.sw_prefetch_b:
         return 0
     if prob.n * prob.storage_dtype.bytes >= 4096:
-        return 32
-    return max(4, (max(1, sched.effective_nr(hw)) * prob.storage_dtype.bytes + 63) // 64 + 2)
+        return 8
+    return 4
 
 
 def _align64_elems(expr: str, es: str = "ES_CDT") -> str:
@@ -252,8 +265,13 @@ def _emit_c_narrow_phase(phase_id: int) -> list[str]:
         "            var tot = m * n",
         "            var lo = (wid * tot) // nw",
         "            var hi = ((wid + 1) * tot) // nw",
-        "            for idx in range(lo, hi):",
+        "            var idx = lo",
+        "            while idx + W <= hi:",
+        "                c_ptr.unsafe_store(offset=idx, val=c_work.unsafe_load[width=W](offset=idx).cast[SDT]())",
+        "                idx += W",
+        "            while idx < hi:",
         "                c_ptr[unsafe_offset=idx] = c_work[unsafe_offset=idx].cast[SDT]()",
+        "                idx += 1",
         "            return",
     ]
 
@@ -302,8 +320,17 @@ def _emit_rowdot(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
             "    var scratch = ws.reserve(bt_elems * size_of[Scalar[SDT]]() + 128)",
             "    var bt = scratch.unsafe_bitcast[Scalar[SDT]]()",
             f"    var phase = scratch.unsafe_offset({_align64_bytes('bt_elems * size_of[Scalar[SDT]]()')}).unsafe_bitcast[Int]()",
-            "    phase[unsafe_offset=0] = 0",
             "    var ph0_w = min(nw, max(1, k // 256))",
+            "    var serial_t = bt_elems * size_of[Scalar[SDT]]() <= 65536 or ph0_w <= 1",
+            "    if serial_t:",
+            "        for p in range(k):",
+            "            var row = b_ptr.unsafe_offset(p * n)",
+            "            comptime for j in range(NC):",
+            "                if j < n:",
+            "                    bt[unsafe_offset = j * k + p] = row[unsafe_offset=j]",
+            "        phase[unsafe_offset=0] = 1",
+            "    else:",
+            "        phase[unsafe_offset=0] = 0",
             "    def run_phase(wid: Int) {mut c_ptr, mut bt, imm a_ptr, imm b_ptr, imm phase, imm m, imm n, imm k, imm groups, imm nw, imm ph0_w}:",
             "        if phase[unsafe_offset=0] == 0:",
             "            var p0 = (wid * k) // ph0_w",
@@ -321,8 +348,9 @@ def _emit_rowdot(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str)
             "            rowdot_tile[CDT, SDT, SDT, SDT, R, NC, KU](",
             "                c_ptr.unsafe_offset(i0 * n), n, a_ptr.unsafe_offset(i0 * k), k, bt, k, k, rows",
             "            )",
-            _launch_block(sched.launcher, "run_phase", "ph0_w").rstrip("\n"),
-            "    phase[unsafe_offset=0] = 1",
+            "    if not serial_t:",
+            _launch_block(sched.launcher, "run_phase", "ph0_w", indent="        ").rstrip("\n"),
+            "        phase[unsafe_offset=0] = 1",
             _launch_block(sched.launcher, "run_phase", "nw").rstrip("\n"),
         ]
     return "\n".join(lines) + "\n"
@@ -775,7 +803,25 @@ def _emit_ksplit(
             "                jc += nc",
         ]
     else:
+        gemv_ks_lines: list[str] = []
+        if prob.m == 1 and sched.mr == 1 and not pack_a_pw:
+            if stage_c:
+                gemv_ks_lines = [
+                    "            if m == 1:",
+                    "                gemv_row_block[CDT, CDT, SDT, SDT, BPF](parts.unsafe_offset(wid * mn), a_ptr, b_ptr, n, 0, n, k0, k1)",
+                    "                return",
+                ]
+            else:
+                gemv_ks_lines = [
+                    "            if m == 1:",
+                    "                if write_direct_c:",
+                    "                    gemv_row_block[CDT, SDT, SDT, SDT, BPF](c_ptr, a_ptr, b_ptr, n, 0, n, k0, k1)",
+                    "                else:",
+                    "                    gemv_row_block[CDT, CDT, SDT, SDT, BPF](parts.unsafe_offset((wid - 1) * mn), a_ptr, b_ptr, n, 0, n, k0, k1)",
+                    "                return",
+                ]
         lines += [
+            *gemv_ks_lines,
             "            var pc = k0",
             "            var first = True",
             "            while pc < k1:",
@@ -804,21 +850,37 @@ def _emit_ksplit(
         "            return",
         "        var lo = (wid * mn) // nact",
         "        var hi = ((wid + 1) * mn) // nact",
-        "        for idx in range(lo, hi):",
+        "        var idx = lo",
     ]
     if stage_c:
         lines += [
+            "        while idx + W <= hi:",
+            "            var sv = parts.unsafe_load[width=W](offset=idx)",
+            "            for w in range(1, nact):",
+            "                sv += parts.unsafe_load[width=W](offset = w * mn + idx)",
+            "            c_ptr.unsafe_store(offset=idx, val=sv.cast[SDT]())",
+            "            idx += W",
+            "        while idx < hi:",
             "            var s = parts[unsafe_offset=idx]",
             "            for w in range(1, nact):",
             "                s += parts[unsafe_offset = w * mn + idx]",
             "            c_ptr[unsafe_offset=idx] = s.cast[SDT]()",
+            "            idx += 1",
         ]
     else:
         lines += [
+            "        while idx + W <= hi:",
+            "            var sv = c_ptr.unsafe_load[width=W](offset=idx).cast[CDT]()",
+            "            for p in range(1, nact):",
+            "                sv += parts.unsafe_load[width=W](offset = (p - 1) * mn + idx)",
+            "            c_ptr.unsafe_store(offset=idx, val=sv.cast[SDT]())",
+            "            idx += W",
+            "        while idx < hi:",
             "            var s = c_ptr[unsafe_offset=idx].cast[CDT]()",
             "            for p in range(1, nact):",
             "                s += parts[unsafe_offset = (p - 1) * mn + idx]",
             "            c_ptr[unsafe_offset=idx] = s.cast[SDT]()",
+            "            idx += 1",
         ]
     launch_many = (
         "        parallelize(job, nact, nact)"
@@ -1063,8 +1125,14 @@ def _emit_mc_kc_nc(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: st
             lines += [
                 "            var i0 = (wid * m) // nw",
                 "            var i1 = ((wid + 1) * m) // nw",
-                "            for idx in range(i0 * k, i1 * k):",
+                "            var idx = i0 * k",
+                "            var end_a = i1 * k",
+                "            while idx + W <= end_a:",
+                "                ap_all.unsafe_store(offset=idx, val=a_ptr.unsafe_load[width=W](offset=idx).cast[CDT]())",
+                "                idx += W",
+                "            while idx < end_a:",
                 "                ap_all[unsafe_offset=idx] = a_ptr[unsafe_offset=idx].cast[CDT]()",
+                "                idx += 1",
             ]
         lines.append("            return")
     if stage_c:
@@ -1151,8 +1219,118 @@ def _emit_mc_kc_nc(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: st
     return "\n".join(lines) + "\n"
 
 
+def _emit_kc_mc_nc_msplit(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) -> str:
+    """Emit M-parallel kc-outer L1-B-blocked path for thin-N shapes."""
+    sdt = _MOJO_DTYPE[prob.storage_dtype]
+    cdt = _MOJO_DTYPE[sched.compute_dtype]
+    pm_cap = max(1, sched.pm)
+    shared_b = sched.pack_b == "shared_all"
+    stage_c = _needs_c_stage(prob, sched)
+    needs_phase = shared_b or stage_c
+    ct_str = cdt if stage_c else sdt
+    sd_b_t = cdt if shared_b else sdt
+
+    lines = _emit_simd_prologue(prob, sched, fn_name, ct_str=ct_str)
+    lines += [
+        "    var n_mp = (m + MR - 1) // MR",
+        f"    var nw = min({pm_cap}, n_mp)",
+        "    var kc_eff = min(KC, k)",
+    ]
+    if shared_b:
+        lines.append("    var npan = (n + NR - 1) // NR")
+    if needs_phase:
+        lines += [
+            f"    var bp_all_elems = {_align64_elems('npan * k * NR')}" if shared_b else "    var bp_all_elems = 0",
+            "    var buf_bytes = bp_all_elems * ES_CDT",
+            f"    var c_stage_bytes = {_align64_bytes('m * n * ES_CT')}" if stage_c else "    var c_stage_bytes = 0",
+            "    var scratch = ws.reserve(max(64, buf_bytes + c_stage_bytes + 128))",
+        ]
+        if shared_b:
+            lines.append("    var bp_all = scratch.unsafe_bitcast[Scalar[CDT]]()")
+        lines.append("    var c_work = scratch.unsafe_offset(buf_bytes).unsafe_bitcast[Scalar[CT]]()" if stage_c else "    var c_work = c_ptr")
+        lines += [
+            "    var phase = scratch.unsafe_offset(buf_bytes + c_stage_bytes).unsafe_bitcast[Int]()",
+            "    phase[unsafe_offset=0] = 0",
+        ]
+    else:
+        lines.append("    var c_work = c_ptr")
+
+    captures = ["mut c_ptr", "mut c_work"] if stage_c else ["mut c_work"]
+    if shared_b:
+        captures.append("mut bp_all")
+    captures.extend(["imm a_ptr", "imm b_ptr"])
+    if needs_phase:
+        captures.append("imm phase")
+    captures.extend(["imm m", "imm n", "imm k", "imm n_mp", "imm nw", "imm kc_eff"])
+    if shared_b:
+        captures.append("imm npan")
+
+    lines.append(f"    def run_phase(wid: Int) {{{', '.join(captures)}}}:")
+    compute_phase = 1 if shared_b else 0
+    if shared_b:
+        lines += [
+            "        if phase[unsafe_offset=0] == 0:",
+            "            var k0 = (wid * k) // nw",
+            "            var k1 = ((wid + 1) * k) // nw",
+            "            pack_b_slab[SDT, CDT, NV, NH, False](b_ptr.unsafe_offset(k0 * n), n, bp_all.unsafe_offset(k0 * NR), k1 - k0, n, k)",
+            "            return",
+        ]
+    if stage_c:
+        lines.extend(_emit_c_narrow_phase(compute_phase + 1))
+
+    lines += [
+        "        var ip0 = (wid * n_mp) // nw",
+        "        var ip1 = ((wid + 1) * n_mp) // nw",
+        "        var pc = 0",
+        "        while pc < k:",
+        "            var kcur = min(kc_eff, k - pc)",
+        "            var acc = pc > 0",
+        "            for ip in range(ip0, ip1):",
+        "                var i0 = ip * MR",
+        "                var rows = min(MR, m - i0)",
+    ]
+    a_arg = "a_ptr.unsafe_offset(i0 * k + pc), k, 1"
+    if shared_b:
+        lines += [
+            "                for jp in range(npan):",
+            "                    var cols = min(NR, n - jp * NR)",
+            "                    var bpan = bp_all.unsafe_offset(jp * k * NR + pc * NR)",
+            "                    var dst = c_work.unsafe_offset(i0 * n + jp * NR)",
+            *_emit_tile_call("                    ", "CT", "SDT", sd_b_t, "dst", a_arg, "bpan", "NR"),
+        ]
+    else:
+        lines += [
+            "                var j = 0",
+            "                while j + NR <= n:",
+            "                    var dst = c_work.unsafe_offset(i0 * n + j)",
+            "                    if rows == MR:",
+            f"                        tile_mul[CDT, CT, SDT, {sd_b_t}, MR, NV, NH, KU, 0, True](dst, n, {a_arg}, b_ptr.unsafe_offset(pc * n + j), n, kcur, NR, acc)",
+            "                    else:",
+            f"                        tile_rows[CDT, CT, SDT, {sd_b_t}, MR, NV, NH, KU](rows, dst, n, {a_arg}, b_ptr.unsafe_offset(pc * n + j), n, kcur, NR, acc)",
+            "                    j += NR",
+            "                if j < n:",
+            f"                    tile_edge[CDT, CT, SDT, {sd_b_t}, MR, NV, NH, KU](rows, n - j, c_work.unsafe_offset(i0 * n + j), n, {a_arg}, b_ptr.unsafe_offset(pc * n + j), n, kcur, acc)",
+        ]
+    lines.append("            pc += kc_eff")
+
+    if shared_b:
+        lines += [
+            _launch_block(sched.launcher, "run_phase", "nw").rstrip("\n"),
+            "    phase[unsafe_offset=0] = 1",
+        ]
+    lines.append(_launch_block(sched.launcher, "run_phase", "nw").rstrip("\n"))
+    if stage_c:
+        lines += [
+            f"    phase[unsafe_offset=0] = {compute_phase + 1}",
+            _launch_block(sched.launcher, "run_phase", "nw").rstrip("\n"),
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def _emit_kc_mc_nc(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: str) -> str:
-    """Emit column-split nopack/prefetch_ncols kc_mc_nc."""
+    """Emit column-split nopack/prefetch_ncols kc_mc_nc, or M-split kc-outer thin-N path."""
+    if sched.pm > 1:
+        return _emit_kc_mc_nc_msplit(hw, prob, sched, fn_name)
     sdt = _MOJO_DTYPE[prob.storage_dtype]
     cdt = _MOJO_DTYPE[sched.compute_dtype]
     bpf = _bpf_for_schedule(hw, prob, sched)
@@ -1205,12 +1383,20 @@ def _emit_kc_mc_nc(hw: HardwareSpec, prob: Problem, sched: Schedule, fn_name: st
     lines.append(f"    def run_phase(wid: Int) {{{', '.join(rp_caps)}}}:")
     if stage_c:
         lines.extend(_emit_c_narrow_phase(1))
+    gemv_kc_lines: list[str] = []
+    if prob.m == 1 and sched.mr == 1 and not pack_a_pw and sched.pm == 1:
+        gemv_kc_lines = [
+            "        if m == 1:",
+            "            gemv_row_block[CDT, CT, SDT, SDT, BPF](c_work, a_ptr, b_ptr, n, j0, j1, 0, k)",
+            "            return",
+        ]
     a_arg = "ap_w.unsafe_offset((ir // MR) * kcur * MR), 1, MR" if pack_a_pw else "a_ptr.unsafe_offset(ir * k + pc), k, 1"
     lines += [
         "        var j0 = ((wid * vecs) // nw) * W",
         "        var j1 = min(n, (((wid + 1) * vecs) // nw) * W)",
         "        if j0 >= j1:",
         "            return",
+        *gemv_kc_lines,
         *(["        var ap_w = ap_buf.unsafe_offset(wid * ap_per)"] if pack_a_pw else []),
         "        var pc = 0",
         "        var first = True",
@@ -1574,6 +1760,7 @@ def emit_module_header() -> str:
         "    amx_pf_c,\n"
         "    amx_store_c_pair,\n"
         "    amx_store_c_tile,\n"
+        "    gemv_row_block,\n"
         "    pack_a_panel,\n"
         "    pack_b_slab,\n"
         "    rowdot_tile,\n"
