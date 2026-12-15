@@ -1415,7 +1415,11 @@ def amx_bf16_gemm_geo[
             ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1), mode,
         )
     scratch.release()
-    amx_stamp()
+    # Only calls past 2^21, the smallest the recency rule threads: the
+    # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
+    # (133x71x30 0.90x).
+    if m * n * k > (1 << 21):
+        amx_stamp()
 
 
 @always_inline
