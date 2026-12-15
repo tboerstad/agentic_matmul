@@ -518,7 +518,7 @@ comptime _AMX_GROUP_THIN = 32
 
 
 def _amx_thin_m(m: Int, n: Int, k: Int) -> Bool:
-    """Whether a bf16 shape takes the thin-M geometry: 256-deep K blocks over
+    """Whether a bf16 or f16 shape takes the thin-M geometry: 256-deep K blocks over
     a group of up to 32 j-tiles (512 KB of packed B), the whole M in one M
     block.
 
@@ -539,6 +539,10 @@ def _amx_thin_m(m: Int, n: Int, k: Int) -> Bool:
         (N = 4096: 1.13-1.28x at M = 64, 1.17-1.23x at M = 96-128), where
         the default pack's rows alias in the cache sets. Elsewhere it lost:
         0.97x on 64x4000x2048, 0.88x on 128x11008x4096.
+
+    f16 on AMX-FP16 takes the same rule (4-core Granite Rapids: 16x4096x4096
+    1.48x, 8x4096x4096 1.42x, 64x4096x4096 1.39x, 16x2048x2048 1.29x,
+    96x8192x2048 1.20x; 10x2847x2721 and 12x5000x3000 level).
     """
     if k < 1024 or n < 2048 or m > 128:
         return False
@@ -1132,10 +1136,9 @@ def amx_bf16_gemm[
     f32 runs here only under Precision.FAST: A and B are rounded to bf16 (A
     in a pre-pass, B as it packs), the products accumulate in f32, and C
     stays f32, like torch.set_float32_matmul_precision("medium")."""
-    comptime if _amx_tile_dtype[dtype]() == DType.bfloat16:
-        if _amx_thin_m(a.rows, b.cols, a.cols):
-            amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
-            return
+    if _amx_thin_m(a.rows, b.cols, a.cols):
+        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
+        return
     # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
     # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
