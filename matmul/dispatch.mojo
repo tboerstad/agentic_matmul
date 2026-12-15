@@ -1250,6 +1250,17 @@ def matmul_dispatch[
             and 4 * num_physical_cores() * m * n * 8 <= (256 << 20)
             and ceildiv(k, 64) >= num_physical_cores()
         ):
+            # From about 200K C elements (16 partial C's of 24 MB and up)
+            # at up to 128 columns, one K group per core with 512-row
+            # pieces ran ahead (in process, Granite Rapids, 4 cores:
+            # 3106x65x8172 1.11-1.16x, 3000x70x8000 1.18x, 4000x80x6000
+            # 1.11x, 6000x48x6000 1.12x, 5000x50x5000 1.09x, 3000x96x7000
+            # 1.04x, 2048x128x5000 1.03x). Smaller C's and wider N were
+            # mixed (1500x70x9000 0.94x, 1200x90x7000 1.15x, 1600x160x6000
+            # 0.90x).
+            if m * n >= 196608 and n <= 128:
+                ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
+                return
             ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
             return
 
