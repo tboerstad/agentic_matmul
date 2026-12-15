@@ -1167,6 +1167,23 @@ def matmul_dispatch[
             amx_bf16_gemm(c, a, b)
             return
 
+    # f32 with 193-520 columns over a K from 2000: the K split over packed B
+    # pieces (`ksplit_packed_gemm`, one K group per core) ran ahead of the
+    # packed and grid routes, which reread B unpacked from L3 per row
+    # block: 1444x278x5337 1.71x, 334x384x6690 1.47x, 475x345x2643 1.45x,
+    # 845x352x5560 1.36x, 463x355x6890 1.35x, 69x368x1133 1.27x,
+    # 2224x446x3509 1.25x, 41x232x4543 1.23x. Shallower K lost (523x307x1429
+    # 0.94x, 236x347x1725 0.93x), so did a wider N (542x834x3649 0.90x,
+    # 259x1000x7039 0.75x) and under 40 rows (24x400x3000 0.84x, 17x505x2965
+    # 0.87x, 32x400x3000 0.95x).
+    comptime if dtype == DType.float32 and not _IS_16_REG:
+        if (
+            m >= 40 and 193 <= n <= 520 and k >= 2000
+            and num_physical_cores() * m * n * 4 <= (256 << 20)
+        ):
+            ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
+            return
+
     # Two to four columns: the same row dots over a transposed copy of B.
     # Below 2^17 multiply-adds, K under 32, or too few rows the serial
     # kernel is faster (8x4x4096 0.61x, 100x4x40 0.68x, f64 16x4x4096 0.57x;
