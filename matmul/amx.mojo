@@ -637,6 +637,8 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     while serial still wins below (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
     0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
+    Those numbers are from loops of one shape; right after another AMX call
+    with the pool warm, both bf16 and f16 thread from 2^21 (see the body).
 
     f16 keeps the older rule (serial below 2^23, two workers from 64 rows
     up to 2^25) except that from 2^23 it takes all cores while the pool is
@@ -666,6 +668,19 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
             return 1
         return num_physical_cores()
     if m * n * k < (1 << 23):
+        # Above 2^21 at 32+ rows, all cores right after an AMX call (within
+        # 20 us) with the pool warm, as for bf16 (Granite Rapids, 4 cores,
+        # warm: 64x256x200 2.1-2.2x, 200x200x150 1.5-1.8x, 96x384x200 1.4x,
+        # 300x87x150 1.15-1.4x, 377x87x72 1.3x; after an f32 300^3 and cold
+        # level). The 60 us window bf16 takes read 0.88-0.91x on two shapes
+        # after the f32 call (noise not ruled out).
+        if (
+            m * n * k > (1 << 21)
+            and m >= 32
+            and amx_recent(20_000)
+            and pool_is_warm()
+        ):
+            return num_physical_cores()
         return 1
     if m * n * k < (1 << 25) and m >= 64:
         comptime if dtype == DType.float16:
