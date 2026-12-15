@@ -1300,8 +1300,10 @@ def matmul_dispatch[
         # 128x256x2048 1.13x, 150x288x1000 1.08x. It lost at 256-300 rows and
         # 160-255 rows under K 1000 (300x250x800 0.94x, 255x300x700 0.95x,
         # 160x260x700 0.98x),
-        # under 64 rows (33x256x2000 0.96x, 40x193x700 0.96x) and past 300
-        # columns (64x384x1500 0.95x).
+        # under 64 rows (33x256x2000 0.96x, 40x193x700 0.96x) and from 300
+        # columns (64x384x1500 0.95x, 100x300x1500 0.90x). From 200 rows on
+        # whole 32-column tiles the grid route held its own (255x288x1000
+        # 0.81x, 230x288x1800 0.87x, 200x256x1500 0.92x, 200x200x2000 0.92x).
         if (
             (
                 65 <= m < 256 and 129 <= n <= 192
@@ -1311,8 +1313,9 @@ def matmul_dispatch[
                 )
             )
             or (
-                64 <= m < 256 and 193 <= n <= 300 and 700 <= k <= 2048
+                64 <= m < 256 and 193 <= n < 300 and 700 <= k <= 2048
                 and (k >= 1000 or m < 160)
+                and (m < 200 or n % 32 != 0)
             )
         ) and ceildiv(k, 64) >= num_physical_cores():
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
