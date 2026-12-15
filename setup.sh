@@ -20,9 +20,9 @@ uv venv
 source .venv/bin/activate
 uv pip install "modular==27.1.0.dev2026121305" --index https://whl.modular.com/nightly/simple/ --prerelease allow
 
-# Install the Python benchmark deps (numpy/scipy/mkl) so `python bench/sota.py`
-# works out of the box, including the Intel MKL dgemm comparison.
-uv pip install numpy scipy mkl
+# Install Python benchmark, Z3 verification, and test dependencies so
+# `bench/sota.py` and `pytest tests/test_solver.py` work out of the box.
+uv pip install numpy scipy mkl z3-solver pytest
 
 echo ""
 echo "Setup complete! To get started:"
