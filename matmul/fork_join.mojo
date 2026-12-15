@@ -63,6 +63,7 @@ two apart with `dladdr`, which finds no loaded object for JIT memory.
 """
 
 from std.atomic import Atomic
+from std.bit import count_trailing_zeros
 from std.ffi import _Global, external_call
 from std.memory.alloc import unsafe_alloc
 from std.reflection import get_linkage_name
@@ -78,12 +79,16 @@ comptime _IDX_MASK = (1 << _IDX_BITS) - 1
 # The yield epoch's cell of `_Shared`, on its own cache line, away from the
 # claim word that every call hammers.
 comptime _EPOCH = 8
-# The live call's closure address, next to the claim word.
-comptime _ARG = 4
-# The sticky claim mask (see `_claim_bit`), used for jobs of at most
-# _STICKY_MAX items.
-comptime _MASK = 5
+# The live call's closure address and closure-type tag, on a line of their
+# own; the finished-item counter and the call lock on two more.
+comptime _ARG = 16
+comptime _TAG = 17
+comptime _DONE = 24
+comptime _LOCK = 32
+# A job of at most _STICKY_MAX items publishes its free items as a bit mask
+# in the low 40 bits of the claim word.
 comptime _STICKY_MAX = 40
+comptime _LOW = (1 << 40) - 1
 
 
 # --- The plain launcher (the fallback for overlapping calls) ----------------
@@ -117,13 +122,14 @@ def _fork_join_plain[FuncType: def(Int) -> None](
 
 
 struct _Shared(Movable):
-    """State every caller and helper shares. cells[0] is the claim word (job
-    generation << 40 | item count << 20 | next item), cells[1] the finished
-    item count, cells[2] the call lock, cells[3] the closure-type tag of the
-    live job, and cells[_ARG] the address of the live call's closure, which
-    lives in the caller's frame (a helper reads it only while it holds a
-    claimed item of that call, so the frame is alive). On the next cache
-    line, cells[_EPOCH] is the yield epoch (bumped by `release_spin_pools`).
+    """State every caller and helper shares, one cache line per role (see
+    the layout note below `_make_shared`): cells[0] the claim word, the only
+    line idle helpers poll besides the epoch; cells[_EPOCH] the yield epoch
+    (bumped by `release_spin_pools`); cells[_ARG] the address of the live
+    call's closure, which lives in the caller's frame (a helper reads it
+    only while it holds a claimed item of that call, so the frame is
+    alive), and cells[_TAG] its closure-type tag; cells[_DONE] the finished
+    items, a counter that is never reset; cells[_LOCK] the call lock.
     The cells are heap memory that is never freed, so a helper may use them
     after the runtime has gone. `spin_ns` is how long an idle helper waits
     for the next job; it is 0 under the JIT, where the pool is not used (see
@@ -139,8 +145,8 @@ struct _Shared(Movable):
     def __init__(out self):
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
         self.last_end = 0
-        var c = unsafe_alloc[Int64](16, alignment=64)
-        for i in range(16):
+        var c = unsafe_alloc[Int64](48, alignment=64)
+        for i in range(48):
             c[i] = 0
         self.cells = c.unsafe_bitcast[Atomic[Int64]]()
         self.gen = 0
@@ -237,22 +243,47 @@ def _pause():
         llvm_intrinsic["llvm.x86.sse2.pause", NoneType]()
 
 
+# Layout. One cache line each:
+#   cells[0]      claim word, the only word idle helpers poll besides the
+#                 epoch. gen << 40 | payload. Even gen: payload is a 40-bit
+#                 mask of unclaimed items (jobs of up to 40 items). Odd gen:
+#                 payload is count << 20 | next (larger jobs).
+#   cells[_EPOCH] yield epoch (polled, rarely written)
+#   cells[_ARG], cells[_TAG]  closure address and type tag, written (only
+#                 when they change) before the claim word is published
+#   cells[_DONE]  finished-item counter, never reset
+#   cells[_LOCK]  call lock, touched by callers only
+
+
 @always_inline
-def _try_claim(
-    cells: Pointer[Atomic[Int64], MutUntrackedOrigin], gen: Int64
+def _open(c: Int64) -> Bool:
+    if (c >> 40) & 1 == 0:
+        return (c & _LOW) != 0
+    return Int(c & _IDX_MASK) < Int((c >> _IDX_BITS) & _IDX_MASK)
+
+
+@always_inline
+def _claim2(
+    cells: Pointer[Atomic[Int64], MutUntrackedOrigin], gen: Int64, slot: Int
 ) -> Int:
-    """Claim the next item of job `gen` (of whatever job is live when `gen`
-    is negative). Returns the item index, or -1 when none is left."""
+    """Claim an item of the live job (of job `gen` when gen >= 0): `slot`
+    if it is still free, else the lowest free one. -1 when none is left."""
     while True:
         var c = cells[0].load()
         var g = c >> 40
-        var n = Int((c >> _IDX_BITS) & _IDX_MASK)
-        var i = Int(c & _IDX_MASK)
-        if (gen >= 0 and g != gen) or i >= n:
+        if (gen >= 0 and g != gen) or not _open(c):
             return -1
         var expected = c
-        if cells[0].compare_exchange(expected, c + 1):
-            return i
+        if g & 1 == 0:
+            var low = c & _LOW
+            var bit = Int64(1) << Int64(slot)
+            if slot < 0 or slot >= _STICKY_MAX or (low & bit) == 0:
+                bit = low & (-low)
+            if cells[0].compare_exchange(expected, c & ~bit):
+                return Int(count_trailing_zeros(Int(bit)))
+        else:
+            if cells[0].compare_exchange(expected, c + 1):
+                return Int(c & _IDX_MASK)
 
 
 async def _helper[FuncType: def(Int) -> None](
@@ -265,43 +296,26 @@ async def _helper[FuncType: def(Int) -> None](
 ):
     """One spinning helper. It touches only heap memory passed in (never a
     `_Global`): a helper can start after `main` has returned and the
-    runtime has freed its globals."""
+    runtime has freed its globals. It first tries its own `slot` of each
+    job, then the lowest free item."""
     var idle_start = perf_counter_ns()
     # The yield epoch at spawn (a helper can start after a release it must
     # still obey). It is never refreshed: any later bump sends the helper
     # away at its next idle moment, including one issued while it worked.
     var epoch = spawn_epoch
     var polls = 0
-    var pref_gen = Int64(-1)
     while True:
         var c = cells[0].load()
-        var open = Int(c & _IDX_MASK) < Int((c >> _IDX_BITS) & _IDX_MASK)
-        if open:
-            # Loads are ordered: the tag read here is at least as new as `c`,
-            # and the caller writes the tag before it publishes the job.
-            if cells[3].load() != tag:
+        if _open(c):
+            if cells[_TAG].load() != tag:
                 break  # another closure type's job: hand the thread over
-            var g = c >> 40
-            var n = Int((c >> _IDX_BITS) & _IDX_MASK)
-            var item = -1
-            if g != pref_gen:
-                # First look at this job: take this helper's own item.
-                pref_gen = g
-                if n <= _STICKY_MAX and slot < n and _claim_bit(cells, g, slot):
-                    item = slot
-            if item < 0:
-                var expected = c
-                if not cells[0].compare_exchange(expected, c + 1):
-                    continue
-                var i = Int(c & _IDX_MASK)
-                if n > _STICKY_MAX or _claim_bit(cells, g, i):
-                    item = i
+            var item = _claim2(cells, c >> 40, slot)
             if item >= 0:
                 var arg = Int(cells[_ARG].load())
                 Pointer[FuncType, MutUntrackedOrigin](
                     unsafe_from_address=arg
                 )[](item)
-                _ = cells[1].fetch_add(1)
+                _ = cells[_DONE].fetch_add(1)
                 idle_start = perf_counter_ns()
                 polls = 0
             continue
@@ -316,28 +330,6 @@ async def _helper[FuncType: def(Int) -> None](
 
 
 @always_inline
-def _claim_bit(
-    cells: Pointer[Atomic[Int64], MutUntrackedOrigin],
-    gen: Int64,
-    i: Int,
-) -> Bool:
-    """Claim item `i` of job `gen` in the sticky mask (job generation << 40 |
-    one bit per claimed item). False when the item is taken or the job is
-    gone; the generation check keeps a late claim from marking an item of
-    the next job."""
-    if i >= _STICKY_MAX:
-        return False  # past the mask: its bit would land in the generation
-    var bit = Int64(1) << Int64(i)
-    while True:
-        var m = cells[_MASK].load()
-        if (m >> 40) != gen or (m & bit) != 0:
-            return False
-        var expected = m
-        if cells[_MASK].compare_exchange(expected, m | bit):
-            return True
-
-
-@always_inline
 def _spawn_helpers[FuncType: def(Int) -> None](
     tp: Pointer[_TypePool, MutUntrackedOrigin],
     cells: Pointer[Atomic[Int64], MutUntrackedOrigin],
@@ -349,10 +341,6 @@ def _spawn_helpers[FuncType: def(Int) -> None](
     var live = Int(tp[].live[].load())
     while live < max_helpers:
         _ = tp[].live[].fetch_add(1)
-        # Helper slots 1, 2, ... prefer items 1, 2, ...; the caller takes 0.
-        # A respawn takes slot live + 1, which can repeat a live helper's
-        # slot after an out-of-order exit; the repeat only loses the
-        # preference (one of the two claims fails), never correctness.
         tp[].tg[].create_task(
             _helper[FuncType](
                 cells, tp[].live, tag, cells[_EPOCH].load(), spin_ns, live + 1
@@ -384,42 +372,43 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
         return
     var cells = sh[].cells
     var free = Int64(0)
-    if not cells[2].compare_exchange(free, 1):
+    if not cells[_LOCK].compare_exchange(free, 1):
         _fork_join_plain(func, num_workers)
         return
     var tag = Int64(Int(tp))
-    # Reap this type's finished helpers before the job starts, so the wait
-    # does not hold up a published job.
     if tp[].live[].load() == 0:
         tp[].tg[].wait()
-        # A TaskGroup keeps a record of every finished task until it is
-        # destroyed (~250 B per respawning call), so start a fresh one.
         tp[].tg.unsafe_deinit_pointee()
         tp[].tg.unsafe_write(init_with=_new_task_group)
     sh[].gen += 1
-    var gen = sh[].gen & ((1 << 23) - 1)
-    cells[_ARG].store(Int64(Int(Pointer(to=func))))
-    cells[1].store(0)
-    cells[3].store(tag)
-    cells[_MASK].store(gen << 40)
-    # Publishing the claim word starts the job; the closure and the tag come
-    # first.
-    cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
-    # Never more spinning helpers than the other cores.
+    var masked = num_workers <= _STICKY_MAX
+    var gen = ((sh[].gen << 1) | Int64(0 if masked else 1)) & ((1 << 23) - 1)
+    # The job's description goes to a line the idle helpers do not poll,
+    # and only when it changed (the same kernel called again from the same
+    # frame depth leaves both words as they are).
+    var arg = Int64(Int(Pointer(to=func)))
+    if cells[_ARG].load() != arg:
+        cells[_ARG].store(arg)
+    if cells[_TAG].load() != tag:
+        cells[_TAG].store(tag)
+    var done0 = Int(cells[_DONE].load())
+    # One store publishes the job; item 0 is the caller's and is never
+    # offered (mask mode).
+    if masked:
+        cells[0].store((gen << 40) | (((Int64(1) << Int64(num_workers)) - 1) & ~Int64(1)))
+    else:
+        cells[0].store((gen << 40) | (Int64(num_workers) << _IDX_BITS))
     var max_helpers = min(num_workers, num_physical_cores()) - 1
     _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
     var mine = 0
     var topped_up = False
-    var sticky = num_workers <= _STICKY_MAX
-    if sticky and _claim_bit(cells, gen, 0):
+    if masked:
         func(0)
         mine += 1
     while True:
-        var i = _try_claim(cells, gen)
+        var i = _claim2(cells, gen, -1)
         if i < 0:
             break
-        if sticky and not _claim_bit(cells, gen, i):
-            continue
         func(i)
         mine += 1
         if not topped_up:
@@ -431,7 +420,7 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
             # while items remain.
             topped_up = True
             _spawn_helpers[FuncType](tp, cells, tag, spin_ns, max_helpers)
-    while Int(cells[1].load()) + mine < num_workers:
+    while Int(cells[_DONE].load()) - done0 + mine < num_workers:
         _pause()
     sh[].last_end = perf_counter_ns()
-    cells[2].store(0)
+    cells[_LOCK].store(0)
