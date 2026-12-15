@@ -1238,12 +1238,16 @@ def matmul_dispatch[
         # 1.23x, 520x390x7265 1.22x, 454x291x7597 1.21x, 208x300x8413 1.18x,
         # 550x318x13054 1.18x, 700x400x14000 1.26x. Past 720 rows, or N
         # from 440 (192x440x6000 0.82x, 700x450x4600 0.88x, 655x494x6601
-        # 0.93x), and N = 256 (600x256x5000 0.95x) it lost.
-        if 192 <= m <= 1536 and 193 <= n <= 1000 and k > 2048:
-            if k <= 4200 and ceildiv(n, 4 * NELTS) % num_physical_cores() != 0:
+        # 0.93x), and on whole rounds of tiles it lost too (600x256x5000
+        # 0.95x, 260x366x5823 0.97x, 572x373x8965 0.98x: 12 tiles).
+        if (
+            192 <= m <= 1536 and 193 <= n <= 1000 and k > 2048
+            and ceildiv(n, 4 * NELTS) % num_physical_cores() != 0
+        ):
+            if k <= 4200:
                 pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
                 return
-            if k > 4200 and m <= 720 and n <= 432 and n != 256:
+            if m <= 720 and n <= 432:
                 ksplit_packed_gemm[dtype, 6, 4, 4](c, a, b, 384)
                 return
 
