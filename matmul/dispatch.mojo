@@ -1188,8 +1188,10 @@ def matmul_dispatch[
             # 40x520x2000 0.90x, 3000x480x2000 0.89x, 2048x256x2048 0.91x).
             and (m >= 64 or n <= 420 or k >= 4000)
             and not (m >= 2000 and n >= 256 and n % 16 == 0)
-            # From 1000 rows K starts at 2500 (1000x300x2000 0.94x).
-            and (m < 1000 or k >= 2500)
+            # From 400 rows K starts past 2048, where `_square_ish` stops
+            # taking the 2D grid (999x300x2000 0.88x, 500x400x2000 0.91x;
+            # 700x350x2200 1.27x, 900x300x2400 1.54x).
+            and (m < 400 or k > 2048)
             and num_physical_cores() * m * n * 4 <= (256 << 20)
         ):
             ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
