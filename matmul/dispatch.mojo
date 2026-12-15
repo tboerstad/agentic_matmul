@@ -1913,7 +1913,26 @@ def matmul_dispatch[
                         or (100 <= m < 256 and 900 <= k <= 4500)
                         or (64 <= m < 256 and n >= 160 and 512 <= k <= 4500)
                     )
-                if (512 <= k <= 4096 and m >= 256) or f64_grid:
+                # f32 with 129-192 columns from 65 rows, outside the grid's
+                # band (under 256 rows, or K under 512 or past 4096): the
+                # packed NR=32 fallback ran 180-260 GFLOPS here. From 160
+                # columns over K up to 2048 the prefetching column split in
+                # one K panel, else the K split over packed B with K groups
+                # on 4-step boundaries and the partial sums added in the same
+                # fork. Granite Rapids, 4 cores, 65 random shapes on this path:
+                # 2.05-3.5x (200x148x2048 3.0x, 128x160x1133 2.4x, 180x190x4184
+                # 2.85x, 252x131x5343 3.4x).
+                var f32_done = False
+                comptime if dtype == DType.float32 and not FAST:
+                    if n >= 129 and 65 <= m and (m < 256 or k < 512 or k > 4096):
+                        if n >= 160 and k <= 2048 and n % 512 != 0:
+                            prefetch_ncols_gemm[dtype, 9, 2048](c, a, b)
+                        else:
+                            ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 512)
+                        f32_done = True
+                if f32_done:
+                    pass
+                elif (512 <= k <= 4096 and m >= 256) or f64_grid:
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 else:
                     packed_gemm[dtype, 6, 2 * NELTS, 256, 4, 2 * NELTS, FAST=FAST](c, a, b)
