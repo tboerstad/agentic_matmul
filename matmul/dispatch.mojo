@@ -1033,14 +1033,21 @@ def matmul_dispatch[
     # it held (2x32x4000 0.65x, 2x40x6000 0.89x). f16 under ACCURATE takes
     # the same rule ahead of AMX-FP16 (2x64x8000 3.2x, 9x64x4000 1.24x,
     # 20x17x8000 1.12x, 20x64x6000 1.05-1.10x; 18x40x7562 and 10x90x10000
-    # level). Without AMX-FP16 f16 keeps the cascade's routes.
+    # level). Without AMX-FP16 f16 keeps the cascade's routes, and so it does
+    # while the pool is cold.
     comptime if (dtype == DType.bfloat16 or dtype == DType.float16) and not FAST and not _IS_16_REG:
         if (
             ((m == 2 and n >= 32 and (n >= 48 or k * n > 262144)) or 9 <= m <= 20)
             and k >= 4000
             and (n <= 64 or (n <= 85 and k >= 7000))
             and ceildiv(k, 64) >= num_physical_cores()
-            and (dtype == DType.bfloat16 or amx_usable[dtype]())
+            # f16 only on a warm pool: cold (one call per 20 ms) the split
+            # read 0.82-0.92x on 2x64x8000 in review. From 2^19, where no
+            # other gate of the same call asks (the cascade asks below it).
+            and (
+                dtype == DType.bfloat16
+                or (amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm())
+            )
         ):
             widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
