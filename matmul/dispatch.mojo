@@ -1175,7 +1175,8 @@ def matmul_dispatch[
     # 2224x446x3509 1.25x, 41x232x4543 1.23x; at 64-200 rows to 420 columns
     # from K = 1100 too (175x205x1919 1.54x, 174x197x1599 1.41x,
     # 151x264x1525 1.33x, 69x368x1133 1.09x). Shallower K lost (523x307x1429
-    # 0.94x, 236x347x1725 0.93x, 96x283x930 0.92x, 40x300x1500 0.86x), so did a wider N (542x834x3649 0.90x,
+    # 0.94x, 236x347x1725 0.93x, 96x283x930 0.92x, 40x300x1500 0.86x), so
+    # did a wider N (542x834x3649 0.90x,
     # 259x1000x7039 0.75x) and under 40 rows (24x400x3000 0.84x, 17x505x2965
     # 0.87x, 32x400x3000 0.95x).
     comptime if dtype == DType.float32 and not _IS_16_REG:
