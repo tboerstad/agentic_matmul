@@ -94,7 +94,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm
+from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -637,6 +637,8 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     while serial still wins below (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
     0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
+    Those numbers are from loops of one shape; right after another AMX call
+    with the pool warm, both bf16 and f16 thread from 2^21 (see the body).
 
     f16 keeps the older rule (serial below 2^23, two workers from 64 rows
     up to 2^25) except that from 2^23 it takes all cores while the pool is
@@ -649,10 +651,36 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k <= (1 << 22):
+        if m * n * k <= (1 << 21):
+            return 1
+        # From 2^21 to 2^22 all cores only right after an AMX call with the
+        # pool warm. The first tile product on a core that has run no AMX
+        # for ~100 us stalls 1.3-3.5 us, and a threaded call waits for the
+        # slowest of the four; the workers' shares are also still in their
+        # L1s then (Granite Rapids, 4 cores: warm 300x87x150 1.54x,
+        # 64x256x200 2.1x, 128x128x200 1.8x; right after an f32 300^3 level
+        # to 1.2x, cold level).
+        # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
+        # itself, and a second ask in the same call would find it warm.
+        if m * n * k <= (1 << 22) and not (
+            m >= 32 and amx_recent(60_000) and pool_is_warm()
+        ):
             return 1
         return num_physical_cores()
     if m * n * k < (1 << 23):
+        # Above 2^21 at 32+ rows, all cores right after an AMX call (within
+        # 20 us) with the pool warm, as for bf16 (Granite Rapids, 4 cores,
+        # warm: 64x256x200 2.1-2.2x, 200x200x150 1.5-1.8x, 96x384x200 1.4x,
+        # 300x87x150 1.15-1.4x, 377x87x72 1.3x; after an f32 300^3 and cold
+        # level). The 60 us window bf16 takes read 0.88-0.91x on two shapes
+        # after the f32 call (noise not ruled out).
+        if (
+            m * n * k > (1 << 21)
+            and m >= 32
+            and amx_recent(20_000)
+            and pool_is_warm()
+        ):
+            return num_physical_cores()
         return 1
     if m * n * k < (1 << 25) and m >= 64:
         comptime if dtype == DType.float16:
@@ -1425,6 +1453,11 @@ def amx_bf16_gemm_geo[
             ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1), mode,
         )
     scratch.release()
+    # Only calls past 2^21, the smallest the recency rule threads: the
+    # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
+    # (133x71x30 0.90x).
+    if m * n * k > (1 << 21):
+        amx_stamp()
 
 
 @always_inline
