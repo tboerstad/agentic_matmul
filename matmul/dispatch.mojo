@@ -1225,6 +1225,21 @@ def matmul_dispatch[
     # two whole 4-vector tiles on the old routes, lost (17x64x6000 0.65x,
     # 40x64x6000 0.86x).
     comptime if dtype == DType.float64 and not _IS_16_REG:
+        # 129-192 columns at 65-255 rows from K 1200 (and 180+ rows at up to
+        # 160 columns from K 600): the K split over packed B with K groups on
+        # 4-step boundaries and the partial sums added in the same fork.
+        # The grid and packed routes ran 130-300 GFLOPS here; Granite Rapids,
+        # 4 cores, 55 random shapes: 1.0-2.0x (240x136x800 2.0x, 180x150x600
+        # 1.8x, 110x166x1366 1.47x, 150x185x3900 1.37x, 230x192x2000 1.18x),
+        # one core 1.01-1.24x. Under K 1200 at fewer rows or over 160
+        # columns it lost in process (80x176x800 0.87x, 100x140x700 0.84x).
+        if (
+            65 <= m < 256 and 129 <= n <= 192
+            and (k >= 1200 or (m >= 180 and n <= 160 and k >= 600))
+            and ceildiv(k, 64) >= num_physical_cores()
+        ):
+            ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
+            return
         if (
             m >= 32 and 48 <= n <= 192 and n != 64
             and (k >= 5000 or (k >= 4000 and 33 <= m < 768))
