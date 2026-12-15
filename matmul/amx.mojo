@@ -530,18 +530,22 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
 
-    f16 takes the same rule. Re-measured on a 4-core Granite Rapids with
-    AMX-FP16 (the earlier rule ran serial below 2^23 and two workers to
-    2^25 from 64 rows): 64x512x512 1.6x, 96x384x384 1.56x, 300^3 1.34x,
-    256^3 1.33x, 128x256x256 1.3x, 200x400x300 1.27x, 128x128x512 1.24x,
-    192^3 1.15x."""
-    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
+    f16 keeps the older rule below 2^24: serial below 2^23, two workers from
+    64 rows up to 2^24. Four workers there won only when the pool was
+    already spinning; on a 4-core Granite Rapids with AMX-FP16, cold calls
+    (one per 20 ms) read 0.39-0.49x of serial between 2^22 and 2^23 and
+    0.80-0.86x of two workers at 2^23, and calls right after an f32 300^3
+    read 0.68-0.89x. From 2^24 all cores win warm, mixed and cold
+    (64x512x512 1.13-1.40x, 300^3 1.29x, 256^3 1.21x, 200x400x300 1.24x).
+    """
+    comptime if dtype == DType.bfloat16:
         if m * n * k <= (1 << 22):
             return 1
         return num_physical_cores()
+    var limit = (1 << 24) if dtype == DType.float16 else (1 << 25)
     if m * n * k < (1 << 23):
         return 1
-    if m * n * k < (1 << 25) and m >= 64:
+    if m * n * k < limit and m >= 64:
         return min(2, num_physical_cores())
     return num_physical_cores()
 
