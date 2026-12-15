@@ -530,9 +530,12 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
 
-    f16 keeps the earlier rule: its AMX path needs AMX-FP16, and no host
-    with it has re-measured the band since the spin pool."""
-    comptime if dtype == DType.bfloat16:
+    f16 takes the same rule. Re-measured on a 4-core Granite Rapids with
+    AMX-FP16 (the earlier rule ran serial below 2^23 and two workers to
+    2^25 from 64 rows): 64x512x512 1.6x, 96x384x384 1.56x, 300^3 1.34x,
+    256^3 1.33x, 128x256x256 1.3x, 200x400x300 1.27x, 128x128x512 1.24x,
+    192^3 1.15x."""
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if m * n * k <= (1 << 22):
             return 1
         return num_physical_cores()
