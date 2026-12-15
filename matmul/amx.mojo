@@ -921,9 +921,23 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     var kp = 32 * ceildiv(k, 32)
+    # When a C row is not a whole number of lines, the N split has two
+    # workers write the line at each column boundary of every row, so the
+    # row split pays from fewer A blocks, as long as a worker has at most 5
+    # j-tiles under the N split (Granite Rapids, 4 cores, f16 and bf16:
+    # 845x459x1159 1.24-1.29x, 704x634x671 1.4x, 640x333x1000 1.45x,
+    # 700x600x900 1.1x). At 5 blocks per worker with packed B past half the
+    # L2 it lost (640x633x1024 0.94-0.97x), so that takes 6, and with more
+    # j-tiles it lost too (640x1001x500
+    # 0.90x, 900x1100x400 0.90-0.93x); whole-line rows lost under 8 blocks
+    # (704x512x1024 0.9x, 832x640x640 0.9x).
+    var packed = kp * 64 * ceildiv(n, 32)
+    var min_blocks = 8 * workers
+    if (n * 2) % 64 != 0 and ceildiv(n, 32) <= 5 * workers:
+        min_blocks = (5 if packed <= l2_eff // 2 else 6) * workers
     return (
-        ceildiv(m, 32) >= 8 * workers
-        and kp * 64 * ceildiv(n, 32) <= (5 * l2_eff) // 8
+        ceildiv(m, 32) >= min_blocks
+        and packed <= (5 * l2_eff) // 8
     )
 
 
@@ -1173,7 +1187,21 @@ def amx_bf16_gemm[
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols)
         var piece = g[3]
-        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
+        var group = g[1]
+        # Up to 128 rows from K 1024 the call is bound by packing B, and a
+        # group of 3/8 of the L2 next to the B columns it is packed from no
+        # longer fits the L2, so take half the group (Granite Rapids, 4
+        # cores: 33x722x1907 1.12-1.22x, 64x1000x2040 1.2x, 128x1500x1024
+        # 1.1x, 100x1717x1559 1.06-1.1x; K 600 level, 160-240 rows mixed).
+        if (
+            a.rows <= 128
+            and a.cols >= 1024
+            and g[0] >= a.cols
+            and piece == 0
+            and group >= 6
+        ):
+            group = group // 2
+        amx_bf16_gemm_geo(c, a, b, g[0], group, g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
@@ -1340,6 +1368,16 @@ def amx_bf16_gemm_geo[
     # +8-10%, 69x368x1133 +12%, 332x8180x58 +11%).
     var tile_elems = kc_len * 32 + 64
     var bp_per_worker = group * tile_elems
+    # Each worker packs into its own 2 MB slot of the workspace whatever the
+    # call needs, so that from call to call a worker writes the lines it
+    # wrote last time, which sit in its own L2. With slots sized per call, a
+    # call after one with larger slots (a row split packs all of B per
+    # worker) had its workers write lines that another core held modified:
+    # Granite Rapids, 4 cores, f16 300x1000x288 right after 845x459x1159
+    # 0.83-0.93x on the row split, 1.04x with fixed slots; 128x128x512 right
+    # after 512x2048x4096 0.85x, 0.98x.
+    if num_workers > 1:
+        bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces) else 0
