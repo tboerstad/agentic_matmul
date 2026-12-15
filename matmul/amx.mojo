@@ -1340,6 +1340,16 @@ def amx_bf16_gemm_geo[
     # +8-10%, 69x368x1133 +12%, 332x8180x58 +11%).
     var tile_elems = kc_len * 32 + 64
     var bp_per_worker = group * tile_elems
+    # Each worker packs into its own 2 MB slot of the workspace whatever the
+    # call needs, so that from call to call a worker writes the lines it
+    # wrote last time, which sit in its own L2. With slots sized per call, a
+    # call after one with larger slots (a row split packs all of B per
+    # worker) had its workers write lines that another core held modified:
+    # Granite Rapids, 4 cores, f16 300x1000x288 right after 845x459x1159
+    # 0.83-0.93x on the row split, 1.04x with fixed slots; 128x128x512 right
+    # after 512x2048x4096 0.85x, 0.98x.
+    if num_workers > 1:
+        bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces) else 0
