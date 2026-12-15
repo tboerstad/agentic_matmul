@@ -94,7 +94,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm
+from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -649,7 +649,20 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k <= (1 << 22):
+        if m * n * k <= (1 << 21):
+            return 1
+        # From 2^21 to 2^22 all cores only right after an AMX call with the
+        # pool warm. The first tile product on a core that has run no AMX
+        # for ~100 us stalls 1.3-3.5 us, and a threaded call waits for the
+        # slowest of the four; the workers' shares are also still in their
+        # L1s then (Granite Rapids, 4 cores: warm 300x87x150 1.54x,
+        # 64x256x200 2.1x, 128x128x200 1.8x; right after an f32 300^3 level
+        # to 1.2x, cold level).
+        # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
+        # itself, and a second ask in the same call would find it warm.
+        if m * n * k <= (1 << 22) and not (
+            m >= 32 and amx_recent(60_000) and pool_is_warm()
+        ):
             return 1
         return num_physical_cores()
     if m * n * k < (1 << 23):
@@ -1387,6 +1400,7 @@ def amx_bf16_gemm_geo[
             ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1), mode,
         )
     scratch.release()
+    amx_stamp()
 
 
 @always_inline
