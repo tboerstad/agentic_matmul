@@ -1139,10 +1139,13 @@ def amx_bf16_gemm[
         var g = _amx_geometry_bf16(a.rows, a.cols)
         var piece = g[3]
         comptime if dtype == DType.float16:
-            # Tall f16 over at most 512 columns keeps the hinted loads but
-            # not the pieces (4096x512x1024 0.86x in review; 2048x512x1024
-            # and 4096x512x768 level without them).
-            if a.rows >= 2048 and b.cols <= 512:
+            # f16 over at most 640 columns at K up to 1152 keeps the hinted
+            # loads but not the pieces: few j-tiles per worker share each
+            # copied A piece (review: 4096x512x1024 0.86x, 1024x512x1024
+            # 0.90x, 2048x520x1024 0.97x; in process NT alone 1.06-1.18x at
+            # 512-640 columns, with pieces 0.97-1.05x). Deeper K still gains
+            # from them (2163x524x1433 1.17x, 768x512x1400 1.11x).
+            if b.cols <= 640 and a.cols <= 1152:
                 piece = 0
         amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
         return
