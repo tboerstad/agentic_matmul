@@ -305,6 +305,27 @@ def _tile_load[
 
 
 @always_inline
+def _tile_load_nt[
+    t: Int, dtype: DType, org: Origin
+](p: Pointer[Scalar[dtype], org], stride_bytes: Int):
+    """tileloaddt1: `_tile_load` with the non-temporal hint. The rows still
+    come through the cache hierarchy, but they do not displace what is
+    resident in the L1, so the packed B stream leaves the A block there."""
+    llvm_intrinsic["llvm.x86.tileloaddt164", NoneType](
+        Int8(t), p, Int64(stride_bytes)
+    )
+
+
+@always_inline
+def _tile_store_any[
+    t: Int, dtype: DType, org: MutOrigin
+](p: Pointer[Scalar[dtype], org], stride_bytes: Int):
+    llvm_intrinsic["llvm.x86.tilestored64", NoneType](
+        Int8(t), p, Int64(stride_bytes)
+    )
+
+
+@always_inline
 def _tile_dpbf16ps[dst: Int, src_a: Int, src_b: Int]():
     """tmm{dst} (16x16 f32) += tmm{src_a} (16x32 bf16) * tmm{src_b} (32x16
     bf16, pair-interleaved)."""
@@ -409,6 +430,87 @@ def _amx_geometry(k: Int) -> Tuple[Int, Int, Int]:
     if group >= 4:
         return (k, group, 1)
     return (_AMX_KC_TALL, max(1, budget // (_AMX_KC_TALL * 64)), 64)
+
+
+comptime _AMX_PIECE_STEPS = 16
+comptime _AMX_PIECE_MIN_STEPS = 25
+comptime _AMX_NT_MIN_STEPS = 9
+
+
+def _amx_geometry_bf16(m: Int, k: Int) -> Tuple[Int, Int, Int, Int, Int]:
+    """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
+    steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
+    (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
+    VM (48 KB L1D, 2 MB L2), old and new kernel interleaved in one process.
+
+    What bounds the K sweep is the L1. A 2x2 step loads 2 KB of A and 2 KB
+    of B; with both streaming from the L2 it takes 45 ns, with the A block
+    resident in the L1 and only B streaming 24-26 ns (microbenchmark, 1.4
+    against 2.6 TFLOPS). Plain tile loads of B push the A block out (33 ns
+    with a 32 KB A block); `tileloaddt1` for B leaves it in (26 ns, and 27.5
+    ns with a 48 KB block). So:
+
+      * From K = 288 (9 steps) a single K block loads the B panels with
+        `tileloaddt1`. Against plain loads, 1 core: 1024x1024xK 1.06-1.13x
+        at K = 288-352, 1.13x at 384, 1.2-1.3x at 512, 1.27x at 640, 1.19x
+        at 768; 300^3 1.14-1.16x. Shallower it lost 3-6% (K = 64, 128, 256:
+        the hinted load is a little slower than the plain one and the L1
+        already holds the A block), and on the K block path 2-3%
+        (1024x1024x4096, 512x512x11008), so both keep plain loads.
+      * From K = 769 (25 steps, a 32-row A block past the 48 KB L1) the
+        single K block is swept in pieces of at most 16 steps. Each piece
+        runs over every j-tile of the group before the next piece; its
+        first j-tile stores the A tiles it loaded to a contiguous 32 KB
+        block that the other j-tiles read (that also takes the tile rows
+        off the 2 KB and 4 KB row strides of K = 1024 and 2048, which alias
+        in the L1 sets, and stands in for `pack_a`); the accumulators park
+        in the scratch between pieces, one tile load and store each. That
+        round trip is why shorter pieces or a lower threshold lose:
+        1024x1024xK in pieces against one piece, both with `tileloaddt1`:
+        K = 640 1.06 against 1.27x, 768 1.12 against 1.19x, 832 1.12 against
+        1.02x, 960 1.15 against 1.0x, 1024 1.18-1.26 against 1.08x. Pieces
+        of 22-24 steps lost at 2048^3 (0.8-0.95x of 16).
+      * In pieces the group grows from 3/8 to half the L2 (16 j-tiles at
+        K = 1024, 8 at 2048) when A does not fit the L2 beside it: every
+        group streams all of A from the L3, about 2.5 ns a line on this
+        part whatever the access pattern, and B no longer competes for the
+        L1 (2048^3 1.10-1.18x against 1.03-1.12x at 6 j-tiles; 1024^3 past
+        1.25 MB falls off: 0.86-0.95x). A group that size depends on which
+        physical pages the pack buffer got (2048^3 ran 0.96-1.09x from
+        process to process on 4 KB pages, 1.11-1.12x on a huge page), so
+        the workspace asks for transparent huge pages.
+
+    Tried on top and dropped: copying each piece of A row by row before the
+    sweep (a per-piece copy and a whole-block copy both cost more than the
+    tile stores of the fused form), and prefetching the next piece of A into
+    the L2, in a burst per j-tile or a few lines per K step (0.93-0.95x)."""
+    var geo = _amx_geometry(k)
+    var steps = ceildiv(k, 32)
+    if geo[0] < k:
+        return (geo[0], geo[1], geo[2], 0, 0)
+    # Under 192 rows past K 768 the hinted B load lost on 4 cores
+    # (128x2048x1024 0.89x, 64x640x3072 0.97x; 128x4096x512 1.03x), and past
+    # K 1536 under 2048 rows too (1024x2048x2048 0.95x, 768x2048x2048 0.96x,
+    # 384x4096x2048 0.96x).
+    var nt = 1 if (
+        steps >= _AMX_NT_MIN_STEPS
+        and (m >= 192 or k <= 768)
+        and (k <= 1536 or m >= 2048)
+    ) else 0
+    # The pieces need 192 rows, and past K 1536 2048 rows: under that, on 4
+    # cores, 96x11008x2048 0.96x, 384x4096x2048 0.89x, 768x2048x2048 0.95x,
+    # 1024x2048x2048 0.98x, 128x2048x1024 0.93x, 64x640x3072 0.90-0.97x.
+    if steps >= _AMX_PIECE_MIN_STEPS and m >= 192 and (k <= 1536 or m >= 2048):
+        var l2 = l2_cache_size()
+        var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+        var group = geo[1]
+        # The larger group only pays when A does not fit the L2 next to the
+        # group; the pack writes one store stream per panel, and a small M
+        # is bound by the pack (77x2000x900 0.92x at 18 j-tiles, 1.08x at 13).
+        if m * k * 2 > l2_eff // 2:
+            group = max(group, (l2_eff // 2) // (k * 64))
+        return (geo[0], group, geo[2], _AMX_PIECE_STEPS, nt)
+    return (geo[0], geo[1], geo[2], 0, nt)
 
 
 comptime _AMX_KC_THIN = 256
@@ -791,7 +893,8 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 
 @always_inline
 def _amx_k_step[
-    dtype: DType, a_org: Origin, b_org: Origin
+    dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin, //,
+    NT: Bool = False, FUSE: Bool = False,
 ](
     a0: Pointer[Scalar[dtype], a_org],
     a_half: Int,
@@ -800,6 +903,7 @@ def _amx_k_step[
     b_half: Int,
     two_tall: Bool,
     two_wide: Bool,
+    d0: Pointer[Scalar[dtype], d_org],
 ):
     """One 32-deep K step of a 32x32 C block: load the two 16x32 A tiles
     (rows `a_stride` bytes apart, the lower tile `a_half` elements on) and
@@ -811,19 +915,84 @@ def _amx_k_step[
     the Mojo nightlies from mid-October 2026 on (tighter address code in
     the K loop) lost 5-9% on a core whenever the A rows straddle cache
     lines (K % 32 != 0: 845x459x1159, 2163x524x1433 bf16, 1-core GNR); with
-    the A loads first that is level or better again, aligned K unchanged."""
+    the A loads first that is level or better again, aligned K unchanged.
+
+    NT loads the B panels with `tileloaddt1`. FUSE also stores the two A
+    tiles just loaded to `d0` as contiguous tiles (rows 64 bytes apart, the
+    lower tile 512 elements on): the first j-tile of a K piece reads A from
+    its source and leaves the L1-resident copy that the other j-tiles of the
+    group load (`d0` is unused otherwise)."""
     _tile_load[4](a0, a_stride)
+    comptime if FUSE:
+        _tile_store_any[4](d0, 64)
     if two_tall:
         _tile_load[5](a0 + a_half, a_stride)
-    _tile_load[6](b0, 64)
+        comptime if FUSE:
+            _tile_store_any[5](d0 + 512, 64)
+    comptime if NT:
+        _tile_load_nt[6](b0, 64)
+    else:
+        _tile_load[6](b0, 64)
     _tile_dp[dtype, 0, 4, 6]()
     if two_tall:
         _tile_dp[dtype, 2, 5, 6]()
     if two_wide:
-        _tile_load[7](b0 + b_half, 64)
+        comptime if NT:
+            _tile_load_nt[7](b0 + b_half, 64)
+        else:
+            _tile_load[7](b0 + b_half, 64)
         _tile_dp[dtype, 1, 4, 7]()
         if two_tall:
             _tile_dp[dtype, 3, 5, 7]()
+
+
+@always_inline
+def _amx_k_run[
+    dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin
+](
+    a0: Pointer[Scalar[dtype], a_org],
+    a_half: Int,
+    a_stride: Int,
+    a_step: Int,
+    b0: Pointer[Scalar[dtype], b_org],
+    b_half: Int,
+    s_lo: Int,
+    s_hi: Int,
+    two_tall: Bool,
+    two_wide: Bool,
+    nt: Bool,
+    fuse: Bool,
+    d0: Pointer[Scalar[dtype], d_org],
+):
+    """K steps s_lo .. s_hi of a 32x32 C block. Step s reads its A tiles at
+    a0 + a_step * s and its packed B panels at b0 + 512 s. `nt` loads B
+    non-temporally; `fuse` leaves step s's A tiles at d0 + 1024 s (see
+    `_amx_k_step`)."""
+    if fuse:
+        if nt:
+            for s in range(s_lo, s_hi):
+                _amx_k_step[NT=True, FUSE=True](
+                    a0 + s * a_step, a_half, a_stride, b0 + s * 512, b_half,
+                    two_tall, two_wide, d0 + s * 1024,
+                )
+        else:
+            for s in range(s_lo, s_hi):
+                _amx_k_step[FUSE=True](
+                    a0 + s * a_step, a_half, a_stride, b0 + s * 512, b_half,
+                    two_tall, two_wide, d0 + s * 1024,
+                )
+    elif nt:
+        for s in range(s_lo, s_hi):
+            _amx_k_step[NT=True](
+                a0 + s * a_step, a_half, a_stride, b0 + s * 512, b_half,
+                two_tall, two_wide, d0,
+            )
+    else:
+        for s in range(s_lo, s_hi):
+            _amx_k_step(
+                a0 + s * a_step, a_half, a_stride, b0 + s * 512, b_half,
+                two_tall, two_wide, d0,
+            )
 
 
 def _amx_pad_a_tail[
@@ -963,6 +1132,10 @@ def amx_bf16_gemm[
         if _amx_thin_m(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
             return
+    comptime if dtype == DType.bfloat16:
+        var g = _amx_geometry_bf16(a.rows, a.cols)
+        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, g[3], g[4])
+        return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
 
@@ -977,12 +1150,19 @@ def amx_bf16_gemm_geo[
     group_req: Int,
     mbb_req: Int,
     workers_req: Int = 0,
+    piece_req: Int = 0,
+    nt_req: Int = 0,
 ):
     """`amx_bf16_gemm` at an explicit geometry (see `_amx_geometry`): K
     blocks of `kc_req` (rounded up to a multiple of 32, at least 32), groups
     of `group_req` j-tiles, M blocks of `mbb_req` 32-row A blocks, on
     `workers_req` threads (0 or less picks the count from the shape). Public
-    so a tuning sweep can A/B geometries in one process."""
+    so a tuning sweep can A/B geometries in one process.
+
+    `piece_req` > 0 sweeps a single K block in pieces of at most that many
+    32-deep steps (see `_amx_geometry_bf16`; storage-dtype tiles only), and
+    `nt_req` = 1 loads the packed B with `tileloaddt1`. Both default off,
+    which is the kernel as it was before them."""
     comptime assert (
         dtype == DType.bfloat16 or dtype == DType.float16 or dtype == DType.float32
     ), "AMX kernel is bf16/f16 (and f32 rounded to bf16) only"
@@ -1066,6 +1246,24 @@ def amx_bf16_gemm_geo[
             and m > 16
             and k <= _AMX_PACK_A_MAX_K
         )
+    # K pieces (single K block, tiles in the storage dtype): `np` pieces of
+    # at most `piece_req` steps; the first j-tile of each piece leaves the
+    # A tiles it loaded in the worker's contiguous block, which stands in
+    # for the line-aligned copy of `pack_a`.
+    var np = 1
+    comptime if not CONVERT_A:
+        # A group of one j-tile has no second j-tile to read the copy
+        # (1024x32x1024 0.93x in pieces, 1024x64x1024 1.11x).
+        if piece_req > 0 and num_kblocks == 1 and group >= 2:
+            np = ceildiv(kc_len // 32, piece_req)
+    var pieces = np > 1
+    if pieces:
+        pack_a = False
+        # Even groups: a ragged last group (1024x4096x1536, 32 j-tiles per
+        # worker in groups of 10, 10, 10, 2) ran 0.92x of the old kernel;
+        # four groups of 8 are level or better.
+        if not rows_own_c:
+            group = ceildiv(per, ceildiv(per, group))
     if pack_a:
         m_rem = 0
         k_rem = 0
@@ -1094,7 +1292,7 @@ def amx_bf16_gemm_geo[
     var bp_per_worker = group * tile_elems
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
-    var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a) else 0
+    var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces) else 0
     # Split by rows with one K block, the workers claim their work in
     # chunks of (A block, j-tile) units through one atomic cursor per worker
     # and group, and take from the other workers' cursors once their own
@@ -1110,7 +1308,12 @@ def amx_bf16_gemm_geo[
         + 2 * mt_elems
         + 2 * num_workers * ac_per_worker
     )
-    var scratch = Scratch(body_bytes + ctr_bytes)
+    # Pieces and hinted-load sweeps take the huge-page workspace; the plain
+    # sweep keeps the ordinary one (see `Scratch`).
+    var scratch = Scratch(
+        body_bytes + ctr_bytes,
+        huge=pieces or (nt_req == 1 and num_kblocks == 1),
+    )
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
@@ -1141,6 +1344,7 @@ def amx_bf16_gemm_geo[
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
             sc_per_worker, pf_c, pack_sub, False, ctr_a, ngroups, chunk,
+            1, nt_req == 1, 0,
         )
     else:
         # TDT is dtype here; the bitcasts only restate that for the parser.
@@ -1149,18 +1353,441 @@ def amx_bf16_gemm_geo[
         var mt_d = mt_buf.unsafe_bitcast[Scalar[dtype]]()
         if m_rem > 0 and not pad_in_worker:
             _amx_pad_a_tail(a_view, mt_d, kp)
+        # Mode 2: K pieces; 1: tileloaddt1 for B over a single K block;
+        # 0: the plain sweep.
+        var mode = 2 if pieces else (1 if (nt_req == 1 and num_kblocks == 1) else 0)
         _amx_sweep(
             c_view, a_view, b_view, b_view,
             ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
             pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
             split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
             tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
-            ctr_a, ngroups, chunk,
+            ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1), mode,
         )
     scratch.release()
 
 
 @always_inline
+def _amx_sweep_worker[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    CONVERT_A: Bool = False,
+    NT: Bool = False,
+    PIECES: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+):
+    """One worker of `_amx_sweep` (see there), specialized per mode."""
+    # Balanced column ranges: no worker more than one j-tile ahead
+    # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
+    var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
+    var jt1 = num_j_tiles if split_m else (
+        (worker_id + 1) * num_j_tiles
+    ) // num_workers
+    # Balanced row-block ranges: no worker more than one block ahead.
+    var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
+    var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
+    if jt0 >= num_j_tiles or mb0 >= mblocks:
+        return
+    if m_rem > 0 and pad_in_worker and mb1 == mblocks:
+        _amx_pad_a_tail(a_view, mt_buf, kp)
+
+    var bp = bp_buf + worker_id * bp_per_worker
+    var kt = kt_buf + worker_id * 1024
+    var sc = sc_buf + worker_id * sc_per_worker
+    var ablk = ac_buf + worker_id * 32 * kc_len
+    var a_stride = a_view.stride * 2  # bytes per A row
+    var half = tile_elems // 2  # bf16 elements per packed 16-column panel
+
+    _amx_configure()
+
+    var dyn = chunk > 0
+    # A second pass over the groups picks up what a slow worker has left
+    # in the groups this one already finished.
+    var passes = 2 if (dyn and ngroups > 1) else 1
+    var last_ib = -1
+    for _ in range(passes):
+        var jg = jt0
+        var gi = 0
+        while jg < jt1:
+            var tiles = min(group, jt1 - jg)
+            var packed = False
+            var own_done = False
+            var first = True
+            while True:
+                # The next range of units u0 .. u1 of this group's
+                # (A block, j-tile) grid: the whole static share once,
+                # or the next claimed chunk.
+                var u0 = mb0 * tiles
+                var u1 = mb1 * tiles
+                if dyn:
+                    var got = False
+                    # Own range first, from its front.
+                    while not own_done:
+                        var cell = ctr + (worker_id * ngroups + gi) * 8
+                        var cur = cell[].load()
+                        var lo = Int(cur) & 0xFFFFFFFF
+                        var hi = Int(cur) >> 32
+                        if lo >= hi:
+                            own_done = True
+                            break
+                        var nlo = min(lo + tiles, hi)
+                        if cell[].compare_exchange(cur, Int64((hi << 32) | nlo)):
+                            u0 = lo
+                            u1 = nlo
+                            got = True
+                            break
+                    # Then the back of the range with the most left, so
+                    # the units taken stay one run and meet the owner's
+                    # only where the two finish.
+                    while not got:
+                        var best = -1
+                        var best_left = 0
+                        for v in range(num_workers):
+                            var cv = Int((ctr + (v * ngroups + gi) * 8)[].load())
+                            var left = (cv >> 32) - (cv & 0xFFFFFFFF)
+                            if left > best_left:
+                                best_left = left
+                                best = v
+                        if best < 0:
+                            break
+                        var cell = ctr + (best * ngroups + gi) * 8
+                        var cur = cell[].load()
+                        var lo = Int(cur) & 0xFFFFFFFF
+                        var hi = Int(cur) >> 32
+                        if lo >= hi:
+                            continue
+                        var nhi = max(hi - tiles, lo)
+                        if cell[].compare_exchange(cur, Int64((nhi << 32) | lo)):
+                            u0 = nhi
+                            u1 = hi
+                            got = True
+                    if not got:
+                        break
+                elif not first:
+                    break
+                first = False
+                var icb1 = ceildiv(u1, tiles)
+                for ic in range(u0 // tiles, icb1, mbb):
+                    var ic1 = min(ic + mbb, icb1)
+                    for kb in range(num_kblocks):
+                        var k0 = kb * kc_len
+                        var kc = min(kc_len, kp - k0)
+                        # A single K block is packed once per group and reused
+                        # by every M block; K blocks are repacked per M block.
+                        if num_kblocks > 1 or not packed:
+                            packed = True
+                            # Every packed panel is its own store stream;
+                            # `pack_sub` j-tiles at a time keeps the stream
+                            # count within what the cache follows.
+                            for t0 in range(0, tiles, pack_sub):
+                                _pack_vnni_group(
+                                    b_view, bp + t0 * tile_elems, (jg + t0) * 32,
+                                    n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                                )
+                        var last = kb == num_kblocks - 1
+                        var steps = kc // 32
+
+                        # A blocks outer, the group's j-tiles inner: the 32-row
+                        # A block is fetched once per group and reused from L2
+                        # for every j-tile.
+                        for ib in range(ic, ic1):
+                            var i0 = ib * 32
+                            var rows0 = min(16, m - i0)  # 1..16
+                            var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
+                            var two_tall = rows1 > 0
+                            var padded_block = m_rem > 0 and ib == mblocks - 1
+                            # A claimed chunk often continues the A block of
+                            # the last one: its copies are still in place.
+                            var fresh = not dyn or ib != last_ib
+                            last_ib = ib
+                            comptime if CONVERT_A:
+                                if fresh:
+                                    _amx_convert_block(a_src, ablk, i0, k0, kc)
+                            else:
+                                if pack_a and fresh:
+                                    _amx_convert_block(a_view, ablk, i0, k0, kc)
+                            # Steps read straight from A; the K tail step (if
+                            # this K block holds it) comes from the padded copy.
+                            var src_steps = steps
+                            if last and k_rem > 0 and not padded_block:
+                                src_steps = steps - 1
+                                if fresh:
+                                    _amx_pad_k_tail(a_view, kt, i0)
+
+                            var g_lo = max(0, u0 - ib * tiles) if dyn else 0
+                            var g_hi = min(tiles, u1 - ib * tiles) if dyn else tiles
+                            # `np` > 1: the K sweep of this A block runs in
+                            # `np` pieces, each over every j-tile before the
+                            # next, so the piece of A stays in the L1. The
+                            # first j-tile leaves the piece's A tiles at
+                            # `ablk` for the others; the accumulators park in
+                            # the scratch, one 4 KB block per j-tile.
+                            comptime if PIECES:
+                                if np > 1:
+                                    for pc in range(np):
+                                        var s_lo = (pc * steps) // np
+                                        var s_hi = ((pc + 1) * steps) // np
+                                        var lastp = pc == np - 1
+                                        # Step s of the piece's copy sits at
+                                        # ablk + 1024 (s - s_lo).
+                                        var apc = ablk + (0 - s_lo * 1024)
+                                        for g in range(g_lo, g_hi):
+                                            var j0 = (jg + g) * 32
+                                            var rem = min(32, n - j0)
+                                            var cols0 = min(16, rem)  # 1..16
+                                            var cols1 = rem - cols0  # > 0: a second panel
+                                            var two_wide = cols1 > 0
+                                            var bpg = bp + g * tile_elems
+                                            var scg = sc + g * 1024
+
+                                            if pc == 0:
+                                                _tile_zero[0]()
+                                                _tile_zero[1]()
+                                                _tile_zero[2]()
+                                                _tile_zero[3]()
+                                            else:
+                                                _tile_load[0](scg, 64)
+                                                _tile_load[1](scg + 256, 64)
+                                                _tile_load[2](scg + 512, 64)
+                                                _tile_load[3](scg + 768, 64)
+
+                                            # K sweep: 32 bf16 (16 pairs) per step; C tiles
+                                            # stay in registers for the whole piece.
+                                            var fuse = g == g_lo
+                                            if not fuse:
+                                                _amx_k_run(
+                                                    apc, 512, 64, 1024, bpg, half,
+                                                    s_lo, s_hi, two_tall, two_wide, nt,
+                                                    False, ablk,
+                                                )
+                                            elif padded_block:
+                                                _amx_k_run(
+                                                    mt_buf, 16 * kp, 2 * kp, 32, bpg,
+                                                    half, s_lo, s_hi, two_tall, two_wide,
+                                                    nt, True, apc,
+                                                )
+                                            else:
+                                                # Steps read straight from A; the K
+                                                # tail step comes from the padded copy.
+                                                _amx_k_run(
+                                                    a_view.addr(i0, 0),
+                                                    16 * a_view.stride, a_stride, 32,
+                                                    bpg, half, s_lo, min(s_hi, src_steps),
+                                                    two_tall, two_wide, nt, True, apc,
+                                                )
+                                                if src_steps < s_hi:
+                                                    _amx_k_run(
+                                                        kt + (0 - src_steps * 32), 512, 64, 32,
+                                                        bpg, half, src_steps, steps,
+                                                        two_tall, two_wide, nt, True, apc,
+                                                    )
+
+                                            # Ask for the C lines this block is about to
+                                            # write while the last tile products finish.
+                                            if pf_c and lastp:
+                                                _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
+                                            # Park the f32 tiles in the scratch; after the
+                                            # last K block narrow them to the bf16 C.
+                                            _tile_store[0](scg, 64)
+                                            _tile_store[1](scg + 256, 64)
+                                            _tile_store[2](scg + 512, 64)
+                                            _tile_store[3](scg + 768, 64)
+                                            if lastp and rem == 32:
+                                                _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                                _amx_store_c_pair(
+                                                    c_view, scg + 512, i0 + 16, j0, rows1
+                                                )
+                                            elif lastp:
+                                                _amx_store_c_tile(
+                                                    c_view, scg, i0, j0, rows0, cols0
+                                                )
+                                                _amx_store_c_tile(
+                                                    c_view, scg + 256, i0, j0 + 16, rows0, cols1
+                                                )
+                                                _amx_store_c_tile(
+                                                    c_view, scg + 512, i0 + 16, j0, rows1, cols0
+                                                )
+                                                _amx_store_c_tile(
+                                                    c_view, scg + 768, i0 + 16, j0 + 16, rows1,
+                                                    cols1,
+                                                )
+                                    continue
+                            for g in range(g_lo, g_hi):
+                                var j0 = (jg + g) * 32
+                                var rem = min(32, n - j0)
+                                var cols0 = min(16, rem)  # 1..16
+                                var cols1 = rem - cols0  # > 0: a second panel
+                                var two_wide = cols1 > 0
+                                var bpg = bp + g * tile_elems
+                                # One K block: the tiles go straight to C, so
+                                # two 4 KB scratch blocks (L1-resident), taken in
+                                # turn, serve every j-tile. A single block made
+                                # each j-tile's tile stores wait on the previous
+                                # j-tile's narrowing loads (4096x48x64 0.85x,
+                                # 4096x33x64 0.93x; two blocks 0.98-1.01x).
+                                var scg = sc + (g % 2) * 1024 if num_kblocks == 1 else (
+                                    sc + ((ib - ic) * group + g) * 1024
+                                )
+
+                                if kb == 0:
+                                    _tile_zero[0]()
+                                    _tile_zero[1]()
+                                    _tile_zero[2]()
+                                    _tile_zero[3]()
+                                else:
+                                    _tile_load[0](scg, 64)
+                                    _tile_load[1](scg + 256, 64)
+                                    _tile_load[2](scg + 512, 64)
+                                    _tile_load[3](scg + 768, 64)
+
+                                # K sweep: 32 bf16 (16 pairs) per step; C tiles
+                                # stay in registers for the whole K block.
+                                comptime if NT:
+                                    comptime if CONVERT_A:
+                                        for s in range(steps):
+                                            _amx_k_step[NT=True](
+                                                ablk + s * 32, 16 * kc, 2 * kc,
+                                                bpg + s * 512, half, two_tall, two_wide, ablk,
+                                            )
+                                    else:
+                                        if pack_a:
+                                            for s in range(steps):
+                                                _amx_k_step[NT=True](
+                                                    ablk + s * 32, 16 * kc, 2 * kc,
+                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                )
+                                        elif padded_block:
+                                            for s in range(steps):
+                                                _amx_k_step[NT=True](
+                                                    mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                )
+                                        else:
+                                            for s in range(src_steps):
+                                                _amx_k_step[NT=True](
+                                                    a_view.addr(i0, k0 + s * 32),
+                                                    16 * a_view.stride,
+                                                    a_stride, bpg + s * 512, half,
+                                                    two_tall, two_wide, ablk,
+                                                )
+                                            if src_steps < steps:
+                                                _amx_k_step[NT=True](
+                                                    kt, 512, 64, bpg + src_steps * 512,
+                                                    half, two_tall, two_wide, ablk,
+                                                )
+
+                                else:
+                                    comptime if CONVERT_A:
+                                        for s in range(steps):
+                                            _amx_k_step(
+                                                ablk + s * 32, 16 * kc, 2 * kc,
+                                                bpg + s * 512, half, two_tall, two_wide, ablk,
+                                            )
+                                    else:
+                                        if pack_a:
+                                            for s in range(steps):
+                                                _amx_k_step(
+                                                    ablk + s * 32, 16 * kc, 2 * kc,
+                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                )
+                                        elif padded_block:
+                                            for s in range(steps):
+                                                _amx_k_step(
+                                                    mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                )
+                                        else:
+                                            for s in range(src_steps):
+                                                _amx_k_step(
+                                                    a_view.addr(i0, k0 + s * 32),
+                                                    16 * a_view.stride,
+                                                    a_stride, bpg + s * 512, half,
+                                                    two_tall, two_wide, ablk,
+                                                )
+                                            if src_steps < steps:
+                                                _amx_k_step(
+                                                    kt, 512, 64, bpg + src_steps * 512,
+                                                    half, two_tall, two_wide, ablk,
+                                                )
+
+                                # Ask for the C lines this block is about to
+                                # write while the last tile products finish.
+                                if pf_c and last:
+                                    _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
+                                # Park the f32 tiles in the scratch; after the
+                                # last K block narrow them to the bf16 C.
+                                _tile_store[0](scg, 64)
+                                _tile_store[1](scg + 256, 64)
+                                _tile_store[2](scg + 512, 64)
+                                _tile_store[3](scg + 768, 64)
+                                if last and rem == 32:
+                                    _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                    _amx_store_c_pair(
+                                        c_view, scg + 512, i0 + 16, j0, rows1
+                                    )
+                                elif last:
+                                    _amx_store_c_tile(
+                                        c_view, scg, i0, j0, rows0, cols0
+                                    )
+                                    _amx_store_c_tile(
+                                        c_view, scg + 256, i0, j0 + 16, rows0, cols1
+                                    )
+                                    _amx_store_c_tile(
+                                        c_view, scg + 512, i0 + 16, j0, rows1, cols0
+                                    )
+                                    _amx_store_c_tile(
+                                        c_view, scg + 768, i0 + 16, j0 + 16, rows1,
+                                        cols1,
+                                    )
+            jg += tiles
+            gi += 1
+
+    _amx_release()
+
+
+
 def _amx_sweep[
     dtype: DType,
     tdt: DType,
@@ -1205,6 +1832,9 @@ def _amx_sweep[
     ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
+    np: Int,
+    nt: Bool,
+    mode: Int,
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
@@ -1228,241 +1858,27 @@ def _amx_sweep[
     slow or starts late. Every worker packs the whole group anyway under the
     row split, so any worker can run any unit."""
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk}:
-        # Balanced column ranges: no worker more than one j-tile ahead
-        # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
-        var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
-        var jt1 = num_j_tiles if split_m else (
-            (worker_id + 1) * num_j_tiles
-        ) // num_workers
-        # Balanced row-block ranges: no worker more than one block ahead.
-        var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
-        var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
-        if jt0 >= num_j_tiles or mb0 >= mblocks:
-            return
-        if m_rem > 0 and pad_in_worker and mb1 == mblocks:
-            _amx_pad_a_tail(a_view, mt_buf, kp)
-
-        var bp = bp_buf + worker_id * bp_per_worker
-        var kt = kt_buf + worker_id * 1024
-        var sc = sc_buf + worker_id * sc_per_worker
-        var ablk = ac_buf + worker_id * 32 * kc_len
-        var a_stride = a_view.stride * 2  # bytes per A row
-        var half = tile_elems // 2  # bf16 elements per packed 16-column panel
-
-        _amx_configure()
-
-        var dyn = chunk > 0
-        # A second pass over the groups picks up what a slow worker has left
-        # in the groups this one already finished.
-        var passes = 2 if (dyn and ngroups > 1) else 1
-        var last_ib = -1
-        for _ in range(passes):
-            var jg = jt0
-            var gi = 0
-            while jg < jt1:
-                var tiles = min(group, jt1 - jg)
-                var packed = False
-                var own_done = False
-                var first = True
-                while True:
-                    # The next range of units u0 .. u1 of this group's
-                    # (A block, j-tile) grid: the whole static share once,
-                    # or the next claimed chunk.
-                    var u0 = mb0 * tiles
-                    var u1 = mb1 * tiles
-                    if dyn:
-                        var got = False
-                        # Own range first, from its front.
-                        while not own_done:
-                            var cell = ctr + (worker_id * ngroups + gi) * 8
-                            var cur = cell[].load()
-                            var lo = Int(cur) & 0xFFFFFFFF
-                            var hi = Int(cur) >> 32
-                            if lo >= hi:
-                                own_done = True
-                                break
-                            var nlo = min(lo + tiles, hi)
-                            if cell[].compare_exchange(cur, Int64((hi << 32) | nlo)):
-                                u0 = lo
-                                u1 = nlo
-                                got = True
-                                break
-                        # Then the back of the range with the most left, so
-                        # the units taken stay one run and meet the owner's
-                        # only where the two finish.
-                        while not got:
-                            var best = -1
-                            var best_left = 0
-                            for v in range(num_workers):
-                                var cv = Int((ctr + (v * ngroups + gi) * 8)[].load())
-                                var left = (cv >> 32) - (cv & 0xFFFFFFFF)
-                                if left > best_left:
-                                    best_left = left
-                                    best = v
-                            if best < 0:
-                                break
-                            var cell = ctr + (best * ngroups + gi) * 8
-                            var cur = cell[].load()
-                            var lo = Int(cur) & 0xFFFFFFFF
-                            var hi = Int(cur) >> 32
-                            if lo >= hi:
-                                continue
-                            var nhi = max(hi - tiles, lo)
-                            if cell[].compare_exchange(cur, Int64((nhi << 32) | lo)):
-                                u0 = nhi
-                                u1 = hi
-                                got = True
-                        if not got:
-                            break
-                    elif not first:
-                        break
-                    first = False
-                    var icb1 = ceildiv(u1, tiles)
-                    for ic in range(u0 // tiles, icb1, mbb):
-                        var ic1 = min(ic + mbb, icb1)
-                        for kb in range(num_kblocks):
-                            var k0 = kb * kc_len
-                            var kc = min(kc_len, kp - k0)
-                            # A single K block is packed once per group and reused
-                            # by every M block; K blocks are repacked per M block.
-                            if num_kblocks > 1 or not packed:
-                                packed = True
-                                # Every packed panel is its own store stream;
-                                # `pack_sub` j-tiles at a time keeps the stream
-                                # count within what the cache follows.
-                                for t0 in range(0, tiles, pack_sub):
-                                    _pack_vnni_group(
-                                        b_view, bp + t0 * tile_elems, (jg + t0) * 32,
-                                        n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
-                                    )
-                            var last = kb == num_kblocks - 1
-                            var steps = kc // 32
-
-                            # A blocks outer, the group's j-tiles inner: the 32-row
-                            # A block is fetched once per group and reused from L2
-                            # for every j-tile.
-                            for ib in range(ic, ic1):
-                                var i0 = ib * 32
-                                var rows0 = min(16, m - i0)  # 1..16
-                                var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
-                                var two_tall = rows1 > 0
-                                var padded_block = m_rem > 0 and ib == mblocks - 1
-                                # A claimed chunk often continues the A block of
-                                # the last one: its copies are still in place.
-                                var fresh = not dyn or ib != last_ib
-                                last_ib = ib
-                                comptime if CONVERT_A:
-                                    if fresh:
-                                        _amx_convert_block(a_src, ablk, i0, k0, kc)
-                                else:
-                                    if pack_a and fresh:
-                                        _amx_convert_block(a_view, ablk, i0, k0, kc)
-                                # Steps read straight from A; the K tail step (if
-                                # this K block holds it) comes from the padded copy.
-                                var src_steps = steps
-                                if last and k_rem > 0 and not padded_block:
-                                    src_steps = steps - 1
-                                    if fresh:
-                                        _amx_pad_k_tail(a_view, kt, i0)
-
-                                var g_lo = max(0, u0 - ib * tiles) if dyn else 0
-                                var g_hi = min(tiles, u1 - ib * tiles) if dyn else tiles
-                                for g in range(g_lo, g_hi):
-                                    var j0 = (jg + g) * 32
-                                    var rem = min(32, n - j0)
-                                    var cols0 = min(16, rem)  # 1..16
-                                    var cols1 = rem - cols0  # > 0: a second panel
-                                    var two_wide = cols1 > 0
-                                    var bpg = bp + g * tile_elems
-                                    # One K block: the tiles go straight to C, so
-                                    # two 4 KB scratch blocks (L1-resident), taken in
-                                    # turn, serve every j-tile. A single block made
-                                    # each j-tile's tile stores wait on the previous
-                                    # j-tile's narrowing loads (4096x48x64 0.85x,
-                                    # 4096x33x64 0.93x; two blocks 0.98-1.01x).
-                                    var scg = sc + (g % 2) * 1024 if num_kblocks == 1 else (
-                                        sc + ((ib - ic) * group + g) * 1024
-                                    )
-
-                                    if kb == 0:
-                                        _tile_zero[0]()
-                                        _tile_zero[1]()
-                                        _tile_zero[2]()
-                                        _tile_zero[3]()
-                                    else:
-                                        _tile_load[0](scg, 64)
-                                        _tile_load[1](scg + 256, 64)
-                                        _tile_load[2](scg + 512, 64)
-                                        _tile_load[3](scg + 768, 64)
-
-                                    # K sweep: 32 bf16 (16 pairs) per step; C tiles
-                                    # stay in registers for the whole K block.
-                                    comptime if CONVERT_A:
-                                        for s in range(steps):
-                                            _amx_k_step(
-                                                ablk + s * 32, 16 * kc, 2 * kc,
-                                                bpg + s * 512, half, two_tall, two_wide,
-                                            )
-                                    else:
-                                        if pack_a:
-                                            for s in range(steps):
-                                                _amx_k_step(
-                                                    ablk + s * 32, 16 * kc, 2 * kc,
-                                                    bpg + s * 512, half, two_tall, two_wide,
-                                                )
-                                        elif padded_block:
-                                            for s in range(steps):
-                                                _amx_k_step(
-                                                    mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
-                                                    bpg + s * 512, half, two_tall, two_wide,
-                                                )
-                                        else:
-                                            for s in range(src_steps):
-                                                _amx_k_step(
-                                                    a_view.addr(i0, k0 + s * 32),
-                                                    16 * a_view.stride,
-                                                    a_stride, bpg + s * 512, half,
-                                                    two_tall, two_wide,
-                                                )
-                                            if src_steps < steps:
-                                                _amx_k_step(
-                                                    kt, 512, 64, bpg + src_steps * 512,
-                                                    half, two_tall, two_wide,
-                                                )
-
-                                    # Ask for the C lines this block is about to
-                                    # write while the last tile products finish.
-                                    if pf_c and last:
-                                        _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
-                                    # Park the f32 tiles in the scratch; after the
-                                    # last K block narrow them to the bf16 C.
-                                    _tile_store[0](scg, 64)
-                                    _tile_store[1](scg + 256, 64)
-                                    _tile_store[2](scg + 512, 64)
-                                    _tile_store[3](scg + 768, 64)
-                                    if last and rem == 32:
-                                        _amx_store_c_pair(c_view, scg, i0, j0, rows0)
-                                        _amx_store_c_pair(
-                                            c_view, scg + 512, i0 + 16, j0, rows1
-                                        )
-                                    elif last:
-                                        _amx_store_c_tile(
-                                            c_view, scg, i0, j0, rows0, cols0
-                                        )
-                                        _amx_store_c_tile(
-                                            c_view, scg + 256, i0, j0 + 16, rows0, cols1
-                                        )
-                                        _amx_store_c_tile(
-                                            c_view, scg + 512, i0 + 16, j0, rows1, cols0
-                                        )
-                                        _amx_store_c_tile(
-                                            c_view, scg + 768, i0 + 16, j0 + 16, rows1,
-                                            cols1,
-                                        )
-                jg += tiles
-                gi += 1
-
-        _amx_release()
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk, imm np, imm nt, imm mode}:
+        # One closure type for every mode: the fork_join pool keeps its
+        # helpers per closure type, and switching types between calls
+        # (a pieces shape, then a plain one) made the next calls respawn
+        # them (653x238x84 0.84x right after 256x1024x800).
+        comptime if CONVERT_A:
+            _amx_sweep_worker[CONVERT_A=True](
+                c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+            )
+        else:
+            if mode == 2:
+                _amx_sweep_worker[PIECES=True](
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                )
+            elif mode == 1:
+                _amx_sweep_worker[NT=True](
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                )
+            else:
+                _amx_sweep_worker(
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                )
 
     fork_join(worker, num_workers)

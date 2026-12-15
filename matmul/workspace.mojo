@@ -17,7 +17,7 @@ pack buffers for the rest of the process.
 """
 
 from std.atomic import Atomic
-from std.ffi import _Global
+from std.ffi import _Global, external_call
 from std.memory.alloc import unsafe_alloc
 
 
@@ -50,6 +50,13 @@ def _make_workspace() -> _Workspace:
 
 
 comptime _WORKSPACE = _Global["agentic_matmul_workspace", _make_workspace]
+# A second kept buffer, on transparent huge pages from 4 MB, for the AMX
+# sweeps that hold a packed B group of up to half the L2 (`Scratch(bytes,
+# huge=True)`). It is kept apart so every other call keeps the ordinary
+# buffer as it was before: with one shared buffer, small plain AMX calls right
+# after a pieces call landed on the regrown huge-page buffer and read
+# 0.83-0.92x (review, GNR).
+comptime _WORKSPACE_HUGE = _Global["agentic_matmul_workspace_huge", _make_workspace]
 
 
 struct Scratch:
@@ -60,18 +67,38 @@ struct Scratch:
     var ptr: Pointer[UInt8, MutUntrackedOrigin]
     var shared: Bool
 
-    def __init__(out self, bytes: Int):
+    var huge: Bool
+
+    def __init__(out self, bytes: Int, huge: Bool = False):
         self.shared = False
+        self.huge = huge
         if bytes <= _MAX_KEPT_BYTES:
             try:
-                var ws = _WORKSPACE.get_or_create_ptr()
+                var ws = (
+                    _WORKSPACE_HUGE.get_or_create_ptr() if huge
+                    else _WORKSPACE.get_or_create_ptr()
+                )
                 var expected = Int64(0)
                 if ws[].busy[].compare_exchange(expected, 1):
                     if ws[].cap < bytes:
                         ws[].ptr.unsafe_free()
                         # Round up so near-equal sizes share one buffer.
                         var cap = (bytes + (1 << 20)) & ~((1 << 20) - 1)
-                        ws[].ptr = unsafe_alloc[UInt8](cap, alignment=64)
+                        # The huge-page buffer from 4 MB: a packed bf16 B
+                        # group held in the L2 then sits on physically
+                        # contiguous memory, so its lines spread evenly over
+                        # the L2 sets whatever 4 KB pages the process was
+                        # given (2048^3 bf16 ran 0.96-1.09x of main from
+                        # process to process on 4 KB pages, 1.11-1.12x on a
+                        # huge page).
+                        if huge and cap >= (4 << 20):
+                            cap = (cap + (2 << 20) - 1) & ~((2 << 20) - 1)
+                            ws[].ptr = unsafe_alloc[UInt8](cap, alignment=2 << 20)
+                            _ = external_call["madvise", Int32](
+                                ws[].ptr, cap, Int32(14)
+                            )
+                        else:
+                            ws[].ptr = unsafe_alloc[UInt8](cap, alignment=64)
                         ws[].cap = cap
                     self.ptr = ws[].ptr
                     self.shared = True
@@ -83,7 +110,10 @@ struct Scratch:
     def release(self):
         if self.shared:
             try:
-                _WORKSPACE.get_or_create_ptr()[].busy[].store(0)
+                if self.huge:
+                    _WORKSPACE_HUGE.get_or_create_ptr()[].busy[].store(0)
+                else:
+                    _WORKSPACE.get_or_create_ptr()[].busy[].store(0)
             except:
                 pass
         else:
