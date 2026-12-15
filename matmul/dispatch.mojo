@@ -1327,11 +1327,29 @@ def matmul_dispatch[
         # columns it lost in process (80x176x800 0.87x, 100x140x700 0.84x). On
         # whole 32-column tiles under K 800 the grid route held its own
         # (180x160x600 0.93-0.95x, 220x160x600 0.92-0.94x).
+        # The same split at 64-199 rows, 193-299 columns, K 700-2048 (under K
+        # 1000 only under 160 rows): 100x250x1000 1.4x, 150x220x700 1.43x,
+        # 64x250x1000 1.33x, 100x193x700 1.26x, 64x300x2000 1.21x,
+        # 128x256x2048 1.13x, 150x288x1000 1.08x. It lost at 256-300 rows and
+        # 160-255 rows under K 1000 (300x250x800 0.94x, 255x300x700 0.95x,
+        # 160x260x700 0.98x),
+        # under 64 rows (33x256x2000 0.96x, 40x193x700 0.96x) and from 300
+        # columns (64x384x1500 0.95x, 100x300x1500 0.90x). From 200 rows the
+        # grid route held its own (255x288x1000 0.81x, 230x288x1800 0.87x,
+        # 200x256x1500 0.92x, 200x200x2000 0.89x, 200x250x1500 0.92x).
         if (
-            65 <= m < 256 and 129 <= n <= 192
-            and (k >= 1200 or (m >= 180 and n <= 160 and k >= 600 and (n % 32 != 0 or k >= 800)))
-            and ceildiv(k, 64) >= num_physical_cores()
-        ):
+            (
+                65 <= m < 256 and 129 <= n <= 192
+                and (
+                    k >= 1200
+                    or (m >= 180 and n <= 160 and k >= 600 and (n % 32 != 0 or k >= 800))
+                )
+            )
+            or (
+                64 <= m < 200 and 193 <= n < 300 and 700 <= k <= 2048
+                and (k >= 1000 or m < 160)
+            )
+        ) and ceildiv(k, 64) >= num_physical_cores():
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
             return
         if (
