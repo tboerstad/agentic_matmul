@@ -1179,7 +1179,23 @@ def matmul_dispatch[
     # did a wider N (542x834x3649 0.90x,
     # 259x1000x7039 0.75x) and under 40 rows (24x400x3000 0.84x, 17x505x2965
     # 0.87x, 32x400x3000 0.95x).
+    # f32 at 65-128 rows over a mid K: the prefetching column split in one
+    # K panel (C stored once) while a core's quarter of B plus all of A stay
+    # in its L2. Granite Rapids, 4 cores: 70x368x600 1.55x, 69x368x1133
+    # 1.35x, 80x700x1200 1.35x, 110x400x1000 1.32x, 90x900x800 1.13x; one
+    # core 1.03-1.29x. It lost under K 560 (0.89-0.98x), past the L2
+    # (95x1013x1660 0.83x), at 160+ rows and at N = 256 or 512.
     comptime if dtype == DType.float32 and not _IS_16_REG:
+        if (
+            (
+                (65 <= m <= 96 and 300 <= n <= 1024 and 560 <= k <= 1700)
+                or (97 <= m <= 128 and 300 <= n <= 448 and 600 <= k <= 1400)
+            )
+            and n % 512 != 0
+            and k * (n + 4 * m) <= (l2_cache_size() if l2_cache_size() > 0 else (2 << 20))
+        ):
+            prefetch_ncols_gemm[dtype, 9, 2048](c, a, b)
+            return
         if (
             m >= 40 and 193 <= n <= 520
             and (k >= 2000 or (k >= 1100 and 64 <= m <= 200 and n <= 420))
@@ -1194,7 +1210,9 @@ def matmul_dispatch[
             and (m < 400 or k > 2048)
             and num_physical_cores() * m * n * 4 <= (256 << 20)
         ):
-            ksplit_packed_gemm[dtype, 6, 4, 1](c, a, b, 512)
+            # K groups on 4-step boundaries and the partial sums added in
+            # the same fork: 200x300x1200 1.08x, 475x345x2643 1.05x.
+            ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 512)
             return
 
     # Two to four columns: the same row dots over a transposed copy of B.
