@@ -883,6 +883,12 @@ def colband_gemm[
     # Per worker: one B piece, then one MR x MAXV*NE tile for a ragged
     # last column.
     var per = ((bp_len + MR * MAXV * NE) * ES + 4095) & ~4095
+    # Each worker keeps a 2 MB slot at the same place from call to call, so
+    # the next call's workers do not write lines this call's workers left
+    # modified in another core's L2 (f64 64^3 right after 33x722x1907 read
+    # 0.88x of main with slots sized per call).
+    if nw > 1:
+        per = max(per, 2 << 20)
     var scratch = Scratch(nw * per)
     var base = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
     # One line per band: [0] the cursor over its last chunk's tiles,
