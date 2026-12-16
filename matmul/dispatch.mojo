@@ -1586,7 +1586,7 @@ def matmul_dispatch[
             # 40x80x50 1.61x, 80x50x40 1.57x, 32x64x64 1.51x, 64x64x32 1.09x;
             # right after an f32 300^3 call 1.29-1.68x.
             comptime if dtype == DType.float64:
-                if (m >= 32 and mnk >= (1 << 18)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 17)):
+                if m >= 32 and mnk >= (1 << 17):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
