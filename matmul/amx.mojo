@@ -1290,9 +1290,15 @@ def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     # (64x64x256 after 334x384x6690 0.74x, 128x128x512 0.83x, 256^3 0.92x;
     # after 1589x1174x5840 256^3 1.7x, 64x64x256 0.78x) against the 0.1-0.3
     # ms the split saves.
-    var narrow = True
-    comptime if dtype == DType.float16:
-        narrow = m < 128 or _amx_kfuse_band(m, n, k)
+    # bf16 takes the same wider band in Emerald Rapids' fast AMX state
+    # (4 cores: 334x384x6690 1.32x, 640x480x3333 1.45x, 800x800x3500 1.35x,
+    # 475x345x2643 1.29-1.33x, 4096x512x5000 1.29x, 1000x700x5000 1.25x,
+    # 150x512x6000 1.37-1.41x, 1589x1174x5840 1.11x, 2048x1024x4096 1.10x,
+    # 256x256x4096 1.10x), except under 256 rows on N from 1024
+    # (128x1024x8192 0.85x, 192x1024x8192 and 160x1024x6000 level).
+    var narrow = m < 128 or _amx_kfuse_band(m, n, k)
+    comptime if dtype == DType.bfloat16:
+        narrow = narrow or (m < 256 and n >= 1024)
     if narrow and (m > 320 or n > 320 or k % 32 == 0):
         return 0
     var l2 = l2_cache_size()
