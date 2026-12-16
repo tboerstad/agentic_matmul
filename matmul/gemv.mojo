@@ -1,5 +1,7 @@
-"""The decode GEMV: the M = 1 kernel, parallelized over columns of C."""
+"""The decode GEMV: the M = 1 kernel, parallelized over K rows of B or over
+columns of C."""
 
+from matmul.cpu_cache import l3_cache_size
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
@@ -13,7 +15,7 @@ from std.sys.intrinsics import prefetch, PrefetchOptions
 
 @always_inline
 def _decode_fma_chunk[
-    dtype: DType, cdtype: DType, KU: Int, NELTS: Int,
+    dtype: DType, cdtype: DType, KU: Int, NELTS: Int, PF: Bool,
     c_origin: MutOrigin, a_origin: ImmOrigin, b_origin: ImmOrigin,
 ](
     ci: Pointer[Scalar[cdtype], c_origin],
@@ -30,7 +32,8 @@ def _decode_fma_chunk[
 
     Stepping by one 64-byte cache line of B (at least NELTS) keeps prefetching
     to once per cache line without a branch, avoiding redundant prefetch issue
-    on narrow types. `unroll_factor` holds 4*NELTS accumulators live per step.
+    on narrow types. PF=False leaves B to the hardware prefetcher, which
+    keeps up with whole contiguous B rows. `unroll_factor` holds 4*NELTS accumulators live per step.
 
     A top-level def so the inner closure can capture `p` and the pointers as
     function-scope bindings (a closure nested inside another closure cannot
@@ -46,9 +49,10 @@ def _decode_fma_chunk[
             # streams are n elements apart, too far for the HW prefetcher. May
             # reach past the end of B on the last block; prefetch is
             # architecturally non-faulting, so that is safe.
-            prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-                b_col + (p + ku + KU) * n + j
-            )
+            comptime if PF:
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b_col + (p + ku + KU) * n + j
+                )
             var a_broadcast = SIMD[cdtype, width](ai[p + ku].cast[cdtype]())
             var b_vec = (b_col + (p + ku) * n).unsafe_load[width=width, invariant=True](offset=j).cast[cdtype]()
             acc = a_broadcast.fma(b_vec, acc)
@@ -72,6 +76,68 @@ def _cast_chunk[
     def conv[width: Int](j: Int) {imm dst, imm src}:
         dst.unsafe_store(offset=j, val=src.unsafe_load[width=width](offset=j).cast[sdtype]())
     vectorize[NELTS](count, conv)
+
+
+def _gemv_ksplit[
+    dtype: DType, //, KU: Int, FAST: Bool
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], nw: Int):
+    """M = 1 GEMV split over K: each worker streams whole contiguous rows of
+    its K range of B into a private compute-dtype partial row of C, then the
+    workers sum the partials over disjoint column chunks.
+
+    With the column split, each worker reads a short run of every B row (N/4
+    columns, 11 KB for f32 at N = 11008) at a stride of a whole row, and the
+    software prefetch for those runs competes with the hardware prefetcher.
+    Whole rows give each worker one long sequential stream, which runs about
+    1.2x faster from L3 and up to 3x faster when B fits in the L2s. Past L3
+    (B from DRAM) the column split with software prefetch is a little faster,
+    so the caller only takes this path while B fits in half of L3."""
+    comptime CDT = compute_dtype[dtype, FAST]()
+    comptime NELTS = simd_width_of[CDT]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var n = c_view.cols
+    var k = a_view.cols
+    # Partial rows start on a 64-byte line so no two workers share one.
+    var npad = ceildiv(n, 16) * 16
+    var part = unsafe_alloc[Scalar[CDT]](npad * nw)
+    var ai = a_view.row(0)
+
+    def sweep(wid: Int) {imm b_view, mut part, imm ai, imm n, imm k, imm nw, imm npad}:
+        var kp = ceildiv(ceildiv(k, nw), KU) * KU
+        var p0 = wid * kp
+        var p1 = min(p0 + kp, k)
+        var ci = part + wid * npad
+        unsafe_memset_zero(ci, npad)
+        var b0 = b_view.addr(0, 0)
+        var p = p0
+        while p + KU <= p1:
+            _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS, PF=False](ci, ai, b0, p, n, n)
+            p += KU
+        while p < p1:
+            _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS, PF=False](ci, ai, b0, p, n, n)
+            p += 1
+
+    fork_join(sweep, nw)
+
+    def reduce(wid: Int) {imm c_view, mut part, imm n, imm nw, imm npad}:
+        var cp = ceildiv(ceildiv(n, nw), 16) * 16
+        var j0 = wid * cp
+        var j1 = min(j0 + cp, n)
+        if j1 <= j0:
+            return
+        var out = c_view.addr(0, 0)
+
+        def add[width: Int](j: Int) {mut part, imm out, imm j0, imm nw, imm npad}:
+            var s = part.unsafe_load[width=width](offset=j0 + j)
+            for w in range(1, nw):
+                s += part.unsafe_load[width=width](offset=w * npad + j0 + j)
+            out.unsafe_store(offset=j0 + j, val=s.cast[dtype]())
+        vectorize[NELTS](j1 - j0, add)
+
+    fork_join(reduce, nw)
+    part.unsafe_free()
 
 
 def decode_gemv[
@@ -102,6 +168,23 @@ def decode_gemv[
     var n = c_view.cols
     var k = a_view.cols
     var nw = num_physical_cores()
+
+    # Whole-row K split while B fits in half of L3 (see _gemv_ksplit), with
+    # at least one KU block of rows per worker. Narrow 16-bit B (N = 256)
+    # stays on the column split: each worker's columns already sit in its L2
+    # there, and the second fork and the reduce cost more than the K split
+    # saves.
+    var l3 = l3_cache_size()
+    if (
+        m == 1
+        and nw > 1
+        and k >= KU * nw
+        and n >= (512 if size_of[Scalar[dtype]]() < 4 else 128)
+        and l3 > 0
+        and k * n * size_of[Scalar[dtype]]() * 2 <= l3
+    ):
+        _gemv_ksplit[KU=KU, FAST=FAST](c, a, b, nw)
+        return
 
     # min size-1 alloc when storage == compute (C accumulated in place).
     var stage_len = 1
@@ -140,19 +223,19 @@ def decode_gemv[
                 comptime if CDT != dtype:
                     var ci = c_stage + i * n + jb
                     while p < k_main:
-                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS, PF=True](ci, ai, b_col, p, n, sub)
                         p += KU
                     while p < k:
-                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS, PF=True](ci, ai, b_col, p, n, sub)
                         p += 1
                     _cast_chunk[dtype, CDT, NELTS](c_view.addr(i, jb), ci, sub)
                 else:
                     var ci = c_view.addr(i, jb)
                     while p < k_main:
-                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        _decode_fma_chunk[dtype=dtype, KU=KU, NELTS=NELTS, PF=True](ci, ai, b_col, p, n, sub)
                         p += KU
                     while p < k:
-                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS](ci, ai, b_col, p, n, sub)
+                        _decode_fma_chunk[dtype=dtype, KU=1, NELTS=NELTS, PF=True](ci, ai, b_col, p, n, sub)
                         p += 1
                 jb += sub
 
