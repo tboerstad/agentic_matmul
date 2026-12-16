@@ -23,7 +23,7 @@ from matmul.kblock import prefetch_ncols_gemm
 from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
-from matmul.nopack import nopack_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
+from matmul.nopack import nopack_gemm, nopack_jbe_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
 from matmul.precision import Precision
 from matmul.packed import (
     pack_b_all_msplit,
@@ -177,6 +177,15 @@ def _box_l2_budget() -> Int:
     if l2 == 0:
         return 1 << 19
     return l2 // 3
+
+
+def _l2_nine_sixteenths() -> Int:
+    """9/16 of the L2 in bytes (2 MB assumed when undetectable): the B bound
+    of the f32 row-parallel no-pack route at 129-256 columns."""
+    var l2 = l2_cache_size()
+    if l2 == 0:
+        l2 = 2 << 20
+    return (9 * l2) // 16
 
 
 def _box_fits_l2[dtype: DType, FAST: Bool = False](m: Int, n: Int, k: Int) -> Bool:
@@ -525,9 +534,26 @@ def _small_box[
         var n_rem = n % (4 * NELTS)
         if b_bytes > (3 << 17) and ceildiv(n, 4 * NELTS) >= num_physical_cores():
             _square_ish[FAST=FAST](c, a, b)
-        elif n_rem * 8 >= n:
+        # f64 sends a ragged N to the grid only past a 384 KB B: under it
+        # the grid collapses at a small K (1420x122x10 31 vs 131 GFLOPS)
+        # and the no-pack kernel with even 8x3 row blocks and L1 column
+        # panels ran ahead (377x87x72 1.3x, 1420x122x10 4.6x, 817x125x30
+        # 2.5x; 48 random small shapes 0.98-2.5x). Past ~480 KB of B it lost,
+        # and on one core the grid held (980x157x81 0.89x, 377x87x72 0.93x),
+        # so the cut needs four cores.
+        elif n_rem * 8 >= n and (
+            dtype != DType.float64 or b_bytes > (3 << 17) or num_physical_cores() < 4
+        ):
             _square_ish[FAST=FAST](c, a, b)
         else:
+            # Only the ragged N the grid would have taken goes to the 8x3
+            # kernel. Whole or nearly whole column tiles stay on the 6x4
+            # kernel, which held there (100x96x500 0.89-0.92x, 128x100x50
+            # 0.89-0.93x on the 8x3 kernel).
+            comptime if dtype == DType.float64:
+                if n_rem * 8 >= n:
+                    nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                    return
             nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
 
 
@@ -1310,11 +1336,29 @@ def matmul_dispatch[
         # columns it lost in process (80x176x800 0.87x, 100x140x700 0.84x). On
         # whole 32-column tiles under K 800 the grid route held its own
         # (180x160x600 0.93-0.95x, 220x160x600 0.92-0.94x).
+        # The same split at 64-199 rows, 193-299 columns, K 700-2048 (under K
+        # 1000 only under 160 rows): 100x250x1000 1.4x, 150x220x700 1.43x,
+        # 64x250x1000 1.33x, 100x193x700 1.26x, 64x300x2000 1.21x,
+        # 128x256x2048 1.13x, 150x288x1000 1.08x. It lost at 256-300 rows and
+        # 160-255 rows under K 1000 (300x250x800 0.94x, 255x300x700 0.95x,
+        # 160x260x700 0.98x),
+        # under 64 rows (33x256x2000 0.96x, 40x193x700 0.96x) and from 300
+        # columns (64x384x1500 0.95x, 100x300x1500 0.90x). From 200 rows the
+        # grid route held its own (255x288x1000 0.81x, 230x288x1800 0.87x,
+        # 200x256x1500 0.92x, 200x200x2000 0.89x, 200x250x1500 0.92x).
         if (
-            65 <= m < 256 and 129 <= n <= 192
-            and (k >= 1200 or (m >= 180 and n <= 160 and k >= 600 and (n % 32 != 0 or k >= 800)))
-            and ceildiv(k, 64) >= num_physical_cores()
-        ):
+            (
+                65 <= m < 256 and 129 <= n <= 192
+                and (
+                    k >= 1200
+                    or (m >= 180 and n <= 160 and k >= 600 and (n % 32 != 0 or k >= 800))
+                )
+            )
+            or (
+                64 <= m < 200 and 193 <= n < 300 and 700 <= k <= 2048
+                and (k >= 1000 or m < 160)
+            )
+        ) and ceildiv(k, 64) >= num_physical_cores():
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
             return
         if (
@@ -1929,6 +1973,14 @@ def matmul_dispatch[
         # steps puts B's rows 4 KB apart, and the column split's walk down
         # B then lost to cache-set conflicts (32x512x510 0.51x, 16x512x510
         # 0.68x), so those stay packed.
+        # From 40 rows over a B within 512 KB the row split with even 8x3
+        # blocks and L1 column panels ran ahead of the column split (1.0-1.4x,
+        # 115x343x26 2.28x); under ~25 rows it lost (0.6-0.8x), and so did N
+        # in whole 96-column steps (0.90-0.96x).
+        comptime if dtype == DType.float64:
+            if m >= 40 and n <= 384 and k * n * 8 <= (1 << 19) and ceildiv(n, 8) % 12 != 0:
+                nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                return
         nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
     elif (
         dtype == DType.float32
@@ -1965,6 +2017,20 @@ def matmul_dispatch[
         # so did a B past 768 KB, which each 6-row block re-reads from L2
         # (400x6000x24 0.89x, 500x8000x32 0.63x). The f32 shallow-K route
         # above covers M >= N too; in f64 that read level (800x800x14).
+        nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
+    elif (
+        # f32 from 256 rows on 129-256 columns with a B of 384 KB to 9/16 of
+        # the L2: every core keeps all of B in its L2, and the row-parallel
+        # no-pack kernel ran ahead of the 2D grid (Granite Rapids, 4 cores:
+        # 427x148x965 1.16x, 300x176x1500 1.41x, 256x224x965 1.40x,
+        # 520x129x1500 1.17x, 600x192x965 1.11x, 800x256x965 1.07x). Past
+        # that B it collapsed (256x192x2000 0.81x), and 200 rows were mixed.
+        dtype == DType.float32
+        and not _IS_16_REG
+        and m >= 256
+        and 129 <= n <= 256
+        and (3 << 17) < k * n * 4 <= _l2_nine_sixteenths()
+    ):
         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
     elif _box_fits_l2[dtype, FAST=FAST](m, n, k):
         _small_box[FAST=FAST](c, a, b)
