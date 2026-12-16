@@ -1593,9 +1593,13 @@ def matmul_dispatch[
                     return
             # f64 the same from 2^17: 133x71x18 1.86x, 100x40x40 1.76x,
             # 40x80x50 1.61x, 80x50x40 1.57x, 32x64x64 1.51x, 64x64x32 1.09x;
-            # right after an f32 300^3 call 1.29-1.68x.
+            # right after an f32 300^3 call 1.29-1.68x. From 48 rows on a
+            # ragged N it runs down to 2^16: 64x36x48 1.51x, 100x20x40 1.43x,
+            # 100x50x20 1.4x, 80x30x40 1.32x, 133x71x8 1.31x, 50x50x30 1.2x;
+            # after the f32 call 1.0-1.37x. Whole vectors (64x64x24,
+            # 64x32x48) were level, so they stay serial.
             comptime if dtype == DType.float64:
-                if m >= 32 and mnk >= (1 << 17):
+                if (m >= 32 and mnk >= (1 << 17)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 16)):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
