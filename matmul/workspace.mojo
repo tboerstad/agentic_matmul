@@ -16,6 +16,7 @@ private allocation that `release()` frees, so one huge GEMM cannot pin its
 pack buffers for the rest of the process.
 """
 
+from matmul.static_slots import SLOT_WORKSPACE, SLOT_WORKSPACE_HUGE, static_slots
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
 from std.memory.alloc import unsafe_alloc
@@ -59,6 +60,27 @@ comptime _WORKSPACE = _Global["agentic_matmul_workspace", _make_workspace]
 comptime _WORKSPACE_HUGE = _Global["agentic_matmul_workspace_huge", _make_workspace]
 
 
+@always_inline
+def _workspace(huge: Bool) raises -> Pointer[_Workspace, MutUntrackedOrigin]:
+    """The kept buffer's state: its `_Global`, through the static slot that
+    memoizes the lookup (see static_slots.mojo)."""
+    var slot = SLOT_WORKSPACE_HUGE if huge else SLOT_WORKSPACE
+    var addr = static_slots()[slot]
+    if addr != 0:
+        return Pointer[_Workspace, MutUntrackedOrigin](unsafe_from_address=addr)
+    return _workspace_slow(huge)
+
+
+@no_inline
+def _workspace_slow(huge: Bool) raises -> Pointer[_Workspace, MutUntrackedOrigin]:
+    var ws = (
+        _WORKSPACE_HUGE.get_or_create_ptr() if huge
+        else _WORKSPACE.get_or_create_ptr()
+    )
+    static_slots()[SLOT_WORKSPACE_HUGE if huge else SLOT_WORKSPACE] = Int(ws)
+    return ws
+
+
 struct Scratch:
     """A 64-byte-aligned scratch region for the duration of one GEMM call.
     `release()` hands it back (or frees it when it was a private allocation:
@@ -74,10 +96,7 @@ struct Scratch:
         self.huge = huge
         if bytes <= _MAX_KEPT_BYTES:
             try:
-                var ws = (
-                    _WORKSPACE_HUGE.get_or_create_ptr() if huge
-                    else _WORKSPACE.get_or_create_ptr()
-                )
+                var ws = _workspace(huge)
                 var expected = Int64(0)
                 if ws[].busy[].compare_exchange(expected, 1):
                     if ws[].cap < bytes:
@@ -110,10 +129,7 @@ struct Scratch:
     def release(self):
         if self.shared:
             try:
-                if self.huge:
-                    _WORKSPACE_HUGE.get_or_create_ptr()[].busy[].store(0)
-                else:
-                    _WORKSPACE.get_or_create_ptr()[].busy[].store(0)
+                _workspace(self.huge)[].busy[].store(0)
             except:
                 pass
         else:

@@ -97,6 +97,7 @@ from matmul.cpu_cache import cpuid, l2_cache_size
 from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
+from matmul.static_slots import SLOT_AMX_BF16, SLOT_AMX_FP16, static_slots
 from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
@@ -163,8 +164,18 @@ def amx_fp16_usable() -> Bool:
     machine, memoized like `amx_bf16_usable`."""
     comptime if not _HAS_AMX_FP16_TARGET:
         return False
+    var v = static_slots()[SLOT_AMX_FP16]
+    if v != 0:
+        return v == 2
+    return _amx_fp16_usable_slow()
+
+
+@no_inline
+def _amx_fp16_usable_slow() -> Bool:
     try:
-        return _AMX_FP16_OK.get_or_create_ptr()[] == 1
+        var ok = _AMX_FP16_OK.get_or_create_ptr()[] == 1
+        static_slots()[SLOT_AMX_FP16] = 2 if ok else 1
+        return ok
     except:
         return False
 
@@ -187,8 +198,18 @@ def amx_bf16_usable() -> Bool:
     away entirely there."""
     comptime if not CompilationTarget.has_intel_amx():
         return False
+    var v = static_slots()[SLOT_AMX_BF16]
+    if v != 0:
+        return v == 2
+    return _amx_bf16_usable_slow()
+
+
+@no_inline
+def _amx_bf16_usable_slow() -> Bool:
     try:
-        return _AMX_OK.get_or_create_ptr()[] == 1
+        var ok = _AMX_OK.get_or_create_ptr()[] == 1
+        static_slots()[SLOT_AMX_BF16] = 2 if ok else 1
+        return ok
     except:
         return False
 
