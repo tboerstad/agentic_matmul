@@ -12,8 +12,11 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import (
+    RegisterTile,
     compute_dtype,
     full_microkernel,
+    load_a_col,
+    load_b_row,
     masked_microkernel,
     partial_n_microkernel,
 )
@@ -21,8 +24,9 @@ from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.math import ceildiv
+from std.memory import stack_allocation
 from std.sys import num_physical_cores, simd_width_of, size_of
-from std.sys.intrinsics import prefetch, PrefetchOptions
+from std.sys.intrinsics import llvm_intrinsic, prefetch, PrefetchOptions
 
 
 @always_inline
@@ -745,4 +749,276 @@ def packed_ksplit_gemm[
     fork_join(job, nw)
     phase[0] = 1
     fork_join(job, nw)
+    scratch.release()
+
+
+# ===========================================================================
+# Column bands with K chunks and a fused B pack
+# ===========================================================================
+
+
+@no_inline
+def _cb_tile[
+    dtype: DType, R: Int, PV: Int, KU: Int, FIRST: Bool,
+    c_org: MutOrigin, a_org: ImmOrigin,
+](
+    cp: Pointer[Scalar[dtype], c_org], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    bp: Pointer[Scalar[dtype], MutUntrackedOrigin], kc: Int,
+):
+    """R rows x PV vectors of C (+)= A[R x kc] * one packed B piece
+    (kc x PV vectors). FIRST writes C without reading it."""
+    comptime NE = simd_width_of[dtype]()
+    comptime NR = PV * NE
+    var ct = Tile[dtype, c_org](cp, R, NR, cstride)
+    var tile = RegisterTile[dtype, R, PV, NE]()
+    comptime if FIRST:
+        comptime for mr in range(R):
+            prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+                ct.row(mr)
+            )
+    else:
+        tile.load(ct)
+    var ku = kc - kc % KU
+    var bi = bp.as_imm()
+    for p0 in range(0, ku, KU):
+        comptime for u in range(KU):
+            tile.rank1_update(
+                load_a_col[R, dtype](ap + (p0 + u), astride),
+                load_b_row[PV, NE, dtype](bi + (p0 + u) * NR),
+            )
+    for p in range(ku, kc):
+        tile.rank1_update(
+            load_a_col[R, dtype](ap + p, astride),
+            load_b_row[PV, NE, dtype](bi + p * NR),
+        )
+    tile.store(ct)
+
+
+@no_inline
+def _cb_tile_pack[
+    dtype: DType, R: Int, PV: Int, FIRST: Bool, PFD: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
+](
+    cp: Pointer[Scalar[dtype], c_org], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    bs: Pointer[Scalar[dtype], b_org], bstride: Int,
+    bp: Pointer[Scalar[dtype], MutUntrackedOrigin], kc: Int,
+):
+    """`_cb_tile` reading B in place (rows `bstride` apart) and writing the
+    packed piece [k][PV vectors] to `bp` as it goes. The first tile on a
+    piece takes the place of a packing pass: the copy's cache misses are
+    served under its FMAs. It asks for the B row PFD steps ahead."""
+    comptime NE = simd_width_of[dtype]()
+    comptime NR = PV * NE
+    comptime LN = 64 // size_of[Scalar[dtype]]()
+    var ct = Tile[dtype, c_org](cp, R, NR, cstride)
+    var tile = RegisterTile[dtype, R, PV, NE]()
+    comptime if FIRST:
+        comptime for mr in range(R):
+            prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+                ct.row(mr)
+            )
+    else:
+        tile.load(ct)
+    for p in range(kc):
+        var src = bs + p * bstride
+        comptime for l in range(PV):
+            prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                src + (PFD * bstride + l * LN)
+            )
+        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+            src + (PFD * bstride + NR - 1)
+        )
+        var bv = load_b_row[PV, NE, dtype](src)
+        comptime for v in range(PV):
+            (bp + p * NR).unsafe_store[width=NE](offset=v * NE, val=bv[v])
+        tile.rank1_update(load_a_col[R, dtype](ap + p, astride), bv)
+    tile.store(ct)
+
+
+def colband_gemm[
+    dtype: DType, MR: Int, MAXV: Int, KU: Int, PFD: Int = 8
+](
+    mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], kc_req: Int
+):
+    """C = A * B over one band of C's columns per core, K cut into chunks
+    of about `kc_req` steps, B packed by the first tile that needs it.
+
+    Every core owns a band of whole vectors, cut into panels of at most MAXV
+    vectors of even width (11 vectors run as 4 + 4 + 3), so no worker packs
+    a column another one also packs and no panel is a lone vector. Inside a
+    K chunk a worker takes one panel at a time: the first row block reads
+    its kc x panel piece of B in place and writes the packed copy
+    (`_cb_tile_pack`), the others run over the copy. A is read in place.
+
+    The last K chunk is shared out through one cursor per band, a few row
+    blocks at a time. A worker that finishes its own band takes what is
+    left of the others' last chunks, packing the pieces it lands in, so a
+    slow core does not hold the call. Earlier chunks stay with their owner:
+    a tile of chunk c reads the C its chunk c - 1 wrote. Every C element
+    sees the same sums in the same order whoever runs the tile.
+
+    For a K panel of B per column that does not fit the L2 next to A
+    (69x368x1133 f64), and for a shallow K whose A fits the L2
+    (597x450x140), where the 2D grid's row blocking re-reads the packed
+    columns."""
+    comptime NE = simd_width_of[dtype]()
+    comptime ES = size_of[Scalar[dtype]]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var nv = ceildiv(n, NE)
+    var nw = max(1, min(num_physical_cores(), 64, nv))
+    var kc = ceildiv(ceildiv(k, ceildiv(k, kc_req)), KU) * KU
+    var p_last = (ceildiv(k, kc) - 1) * kc
+    var rows_per = ceildiv(m, ceildiv(m, MR))
+    var nblk = ceildiv(m, rows_per)
+    var ch = max(1, nblk // 4)
+    var c_ptr = c_view.ptr
+    var bp_len = kc * MAXV * NE
+    # Per worker: one B piece, then one MR x MAXV*NE tile for a ragged
+    # last column.
+    var per = ((bp_len + MR * MAXV * NE) * ES + 4095) & ~4095
+    var scratch = Scratch(nw * per)
+    var base = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+    # One line per band: [0] the cursor over its last chunk's tiles,
+    # [1] 0 until its worker starts, 1 while it runs the earlier chunks,
+    # 2 once the last chunk is open.
+    var cells = stack_allocation[64 * 8, Int64, alignment=64]()
+    for w in range(nw):
+        cells[w * 8] = 0
+        cells[w * 8 + 1] = 0
+    var cells_a = cells.unsafe_bitcast[Atomic[Int64]]()
+
+    def worker(wid: Int) {imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm nv, imm kc, imm p_last, imm rows_per, imm nblk, imm ch, imm per, imm bp_len, imm cells_a}:
+        var bp = base + wid * (per // ES)
+        var tmp = bp + bp_len
+
+        @always_inline
+        def run_tiles(band: Int, pi: Int, p0: Int, kw: Int, ib0: Int, ib1: Int, have: Bool) {imm c_ptr, imm a_view, imm b_view, imm bp, imm tmp, imm m, imm n, imm nw, imm nv, imm rows_per}:
+            # Row blocks [ib0, ib1) of panel `pi` of `band` over K steps
+            # [p0, p0 + kw). `have`: this worker's buffer holds the piece.
+            var v_lo = (band * nv) // nw
+            var nvw = ((band + 1) * nv) // nw - v_lo
+            var npan = ceildiv(nvw, MAXV)
+            var pv = nvw // npan + (1 if pi < nvw % npan else 0)
+            var j0 = (v_lo + pi * (nvw // npan) + min(pi, nvw % npan)) * NE
+            var w = min(pv * NE, n - j0)
+            var nr = pv * NE
+            var ragged = w < nr
+            var packed = have
+            for ib in range(ib0, ib1):
+                var i = ib * rows_per
+                var r = min(rows_per, m - i)
+                var cp = c_ptr + (i * n + j0)
+                var ap = a_view.addr(i, p0)
+                if not packed:
+                    packed = True
+                    if not ragged:
+                        comptime for v in range(1, MAXV + 1):
+                            if pv == v:
+                                comptime for t in range(1, MR + 1):
+                                    if r == t:
+                                        if p0 == 0:
+                                            _cb_tile_pack[dtype, t, v, True, PFD](
+                                                cp, n, ap, a_view.stride,
+                                                b_view.addr(p0, j0), b_view.stride, bp, kw,
+                                            )
+                                        else:
+                                            _cb_tile_pack[dtype, t, v, False, PFD](
+                                                cp, n, ap, a_view.stride,
+                                                b_view.addr(p0, j0), b_view.stride, bp, kw,
+                                            )
+                        continue
+                    # A ragged last column: copy it zero padded to whole
+                    # vectors.
+                    for p in range(kw):
+                        var src = b_view.addr(p0 + p, j0)
+                        var dst = bp + p * nr
+                        for j in range(w):
+                            dst[j] = src[j]
+                        for j in range(w, nr):
+                            dst[j] = Scalar[dtype](0)
+                comptime for v in range(1, MAXV + 1):
+                    if pv == v:
+                        comptime for t in range(1, MR + 1):
+                            if r == t:
+                                if ragged:
+                                    # Run the tile on a full-width copy.
+                                    if p0 > 0:
+                                        for rr in range(r):
+                                            for j in range(w):
+                                                tmp[rr * nr + j] = cp[rr * n + j]
+                                        _cb_tile[dtype, t, v, KU, False](
+                                            tmp, nr, ap, a_view.stride, bp, kw
+                                        )
+                                    else:
+                                        _cb_tile[dtype, t, v, KU, True](
+                                            tmp, nr, ap, a_view.stride, bp, kw
+                                        )
+                                    for rr in range(r):
+                                        for j in range(w):
+                                            cp[rr * n + j] = tmp[rr * nr + j]
+                                elif p0 == 0:
+                                    _cb_tile[dtype, t, v, KU, True](
+                                        cp, n, ap, a_view.stride, bp, kw
+                                    )
+                                else:
+                                    _cb_tile[dtype, t, v, KU, False](
+                                        cp, n, ap, a_view.stride, bp, kw
+                                    )
+
+        @always_inline
+        def take(band: Int) {imm run_tiles, imm nw, imm nv, imm nblk, imm ch, imm k, imm p_last, imm cells_a}:
+            # Run what is left of `band`'s last K chunk.
+            var nvw = ((band + 1) * nv) // nw - (band * nv) // nw
+            var total = ceildiv(nvw, MAXV) * nblk
+            var cell = cells_a + band * 8
+            var have_pi = -1
+            while True:
+                if Int(cell[].load()) >= total:
+                    break
+                var u0 = Int(cell[].fetch_add(Int64(ch)))
+                if u0 >= total:
+                    break
+                var u = u0
+                var u1 = min(u0 + ch, total)
+                while u < u1:
+                    var pi = u // nblk
+                    var ib = u % nblk
+                    var ib1 = min(nblk, ib + (u1 - u))
+                    run_tiles(band, pi, p_last, k - p_last, ib, ib1, have_pi == pi)
+                    have_pi = pi
+                    u += ib1 - ib
+
+        var state = cells_a + (wid * 8 + 1)
+        state[].store(1)
+        var own_v = ((wid + 1) * nv) // nw - (wid * nv) // nw
+        var own_pan = ceildiv(own_v, MAXV)
+        for p0 in range(0, p_last, kc):
+            for pi in range(own_pan):
+                run_tiles(wid, pi, p0, kc, 0, nblk, False)
+        state[].store(2)
+        take(wid)
+        # The other bands' last chunks. A band whose worker has started but
+        # not reached its last chunk is waited for: a running thread holds
+        # it. A band nobody has started is left to whoever starts it.
+        while True:
+            var pending = False
+            for vv in range(1, nw):
+                var v = (wid + vv) % nw
+                var s = Int((cells_a + (v * 8 + 1))[].load())
+                if s == 2:
+                    take(v)
+                elif s == 1:
+                    pending = True
+            if not pending:
+                break
+            llvm_intrinsic["llvm.x86.sse2.pause", NoneType]()
+
+    fork_join(worker, nw)
     scratch.release()

@@ -27,6 +27,7 @@ from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_jbe_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
 from matmul.precision import Precision
 from matmul.packed import (
+    colband_gemm,
     pack_b_all_msplit,
     pack_b_only_2d,
     packed_gemm,
@@ -1404,6 +1405,32 @@ def matmul_dispatch[
     ):
         rowdot_gemm(c, a, b)
         return
+
+    # f64 column bands with K chunks and the B pack fused into the first
+    # tile of each piece (`colband_gemm`), ahead of the grid, K split and
+    # packed routes below. EMR, 4 cores, 2 MB L2, in process against those
+    # routes:
+    # 40-200 rows, 256-1536 columns, K 128-4000: 69x368x1133 1.19-1.23x
+    # (the grid packed each K-deep column in a pass of its own, 13-23% of
+    # the call), 128x450x800 1.5-1.7x; random shapes in the band 1.0-1.4x.
+    # 201-700 rows, 300-600 columns, K 128-320 while A fits 9/16 of the L2:
+    # 597x450x140 1.06-1.08x (the grid's row blocking re-read its packed
+    # columns from L2), 482x428x178 1.11-1.15x. A past that bound read
+    # level or lost (700x300x320 0.95x), and so did K = 100 (500x400x100
+    # 0.94-0.97x). Outside the bands it lost at 225+ rows over K from 500
+    # (375x183x2109 0.82x), at 8 rows (8x368x1133 0.85x) and under 3 << 20
+    # (60x260x140 0.75x, 50x280x160 0.92x, 64x256x128 0.93x). Measured on 4
+    # cores and a 2 MB L2 only, so the gate asks for both.
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        if (
+            (40 <= m <= 200 and 256 <= n <= 1536 and 128 <= k <= 4000 and m * n * k >= (3 << 20))
+            or (
+                200 < m <= 700 and 300 <= n <= 600 and 128 <= k <= 320
+                and m * k * 8 <= _l2_nine_sixteenths()
+            )
+        ) and num_physical_cores() >= 4 and l2_cache_size() >= (2 << 20):
+            colband_gemm[dtype, 6, 4, 2](c, a, b, 512)
+            return
 
     # f64 on a narrow N (48-192 columns) over a deep K from 17 rows: the
     # K groups over packed B pieces with stealing (`ksplit_packed_gemm`)
