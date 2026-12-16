@@ -2,7 +2,7 @@
 # workspace, 2 MB past the rest. When the workspace size left out that gap,
 # the partials ran up to 2 MB past its end. In a fresh process the memory
 # there was the caller's A or B, so the call wrote over its own inputs and C
-# came back wrong (Emerald Rapids, bf16 334x384x6690: max_rel 1.0). This
+# came back wrong (Emerald Rapids, bf16 300x300x5000: max_rel 1.0). This
 # test runs those calls first, before anything else has grown the
 # workspace, and checks that A and B come back unchanged and C is right.
 # Run from the repo root: mojo run -I . tests/test_amx_ksplit.mojo
@@ -59,9 +59,9 @@ def intact[dtype: DType](m: Int, n: Int, k: Int, tol: Float64) raises:
 
 def main() raises:
     print("=== AMX K split: inputs intact, C right ===")
-    intact[DType.bfloat16](334, 384, 6690, 0.02)
     intact[DType.bfloat16](300, 300, 5000, 0.02)
-    intact[DType.float16](334, 384, 6690, 0.001)
+    intact[DType.bfloat16](300, 224, 5000, 0.02)
     intact[DType.float16](300, 300, 5000, 0.001)
-    intact[DType.bfloat16](1600, 1600, 3000, 0.02)
+    intact[DType.bfloat16](320, 256, 7000, 0.02)
+    intact[DType.float16](256, 320, 4999, 0.001)
     print("all passed")

@@ -1223,6 +1223,13 @@ def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         return 0
     if n < 224 or m < 64 or m * n > (5 << 19):
         return 0
+    # On Emerald Rapids in its slow AMX state (~1.5 TF) the split lost past
+    # about 320 rows or columns and on whole 32-deep K steps (128x512x4096
+    # 0.88x, 512x512x4096 0.88x, 334x384x6690 0.91x, 1600x1600x3000 0.91x),
+    # and held at 300 rows with a ragged K (300x300x5000 1.07x,
+    # 300x224x5000 1.08x), so it is kept to that band.
+    if m > 320 or n > 320 or k % 32 == 0:
+        return 0
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     var kslice = 32 * ceildiv(ceildiv(k, 32), workers)
