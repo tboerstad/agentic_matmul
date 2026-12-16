@@ -1169,7 +1169,14 @@ def matmul_dispatch[
                     (16 < n <= 20 and m >= 24 * cores)
                     or (
                         20 < n <= 24 and m >= 24 * cores
-                        and (m * n * k >= (1 << 18) * cores or m >= 48 * cores)
+                        and (
+                            m * n * k >= (1 << 18) * cores
+                            # 48 rows per core under the size floor only on
+                            # a warm pool: cold (one call per 20 ms) it read
+                            # 0.94-0.95x (229x24x167, 200x21x150). From
+                            # 2^19, so the tiny band below never asks too.
+                            or (m >= 48 * cores and m * n * k >= (1 << 19) and pool_is_warm())
+                        )
                     )
                     or (32 < n <= 40 and m >= 16 * cores)
                 )
