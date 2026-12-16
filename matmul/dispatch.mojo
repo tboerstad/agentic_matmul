@@ -20,6 +20,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_is_warm
 from matmul.gemv import decode_gemv
 from matmul.kblock import prefetch_ncols_gemm
+from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
 from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
@@ -950,6 +951,62 @@ def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Whether a bf16 shape of 2-31 rows over a deep K and a narrow N runs
+    the K split that reads B in place (`bf16_ksplit_gemm`, AVX-512). The
+    kernel it replaced on its old band (`widen_ksplit_gemm`: 2 or 9-20
+    rows, K from 4000, N to 64, or to 85 from K = 7000) copied each
+    worker's B slice to f32 first; reading B in place ran that band 1.1-2x
+    (18x85x7562 1.2-1.5x, 18x40x7562 1.5x, 12x64x8000 1.4-2.0x, 9x40x4000
+    2.0x, 20x64x6000 1.1-1.6x, 2x64x8000 2.6x) and moved the crossovers
+    against the AMX tile kernel and the cascade's 2-7 row routes
+    (Emerald Rapids, 4 cores, warm, medians in one process):
+      2-8 rows, N to 320, K from 1000: 4x64x4000 2.1x, 6x128x2000 1.3x,
+        8x128x4000 1.5x, 8x320x2000 1.2x, 2x128x4000 7x, 6x200x8000 4x
+        (8x500x4000 0.94x, 8x1000x1000 0.82x, 8x320x600 0.86x);
+      9-14 rows, N to 96 (to 128 up to K = 4000), K from 1000: 10x96x1000
+        2.1x, 14x96x4000 1.8x, 14x128x2000 1.8x, 12x85x2000 1.9x
+        (14x128x8000 0.92x, 14x200x2000 0.85x, 10x500x1000 0.69x);
+      15-24 rows, N to 96, K from 2000: 18x64x2000 1.9x, 20x96x4000 1.6x,
+        24x96x2000 1.9x, 24x64x8000 1.7x (20x128x4000 0.95x, 16x200x2000
+        0.87x, 24x96x600 0.83x);
+      25-31 rows, N to 64, K from 4000: 31x48x4000 1.8-2.1x, 31x24x8000
+        2.1x, 28x64x4000 1.2-1.7x (31x64x2000 0.98-1.03x, 28x48x2000 0.82x,
+        31x96x4000 0.98x).
+    The new bands start at 2^19 multiply-adds; the old band keeps its own
+    bounds. The 8-31 row bands were measured against the AMX tile kernel,
+    so the caller asks for it there, and under 2^23 for a warm pool as
+    well: at one call per 20 ms the split read 0.4x of serial AMX under
+    2^22 (13x30x1500, 9x64x1000, 10x96x1000) and 0.9x just above it
+    (24x96x2000; 31x64x4000 and 10x96x4400 level, 18x85x7562 1.3x). The
+    2-7 row band replaces threaded cascade routes and read level or ahead
+    cold (4x64x2100 1.1x, 2x130x2100 1.3x, 6x128x1000 1.2x, 6x17x6000
+    0.9x)."""
+    # Shape tests first: num_physical_cores() is a runtime query that cost
+    # a cold call (one per 20 ms) 2-3 us when it ran ahead of them on every
+    # bf16 shape (64x64x64 0.83x, 128x72x32 0.85x).
+    if k < 1000 or m >= 32:
+        return False
+    var ok: Bool
+    if (
+        ((m == 2 and n >= 32 and (n >= 48 or k * n > 262144)) or 9 <= m <= 20)
+        and k >= 4000
+        and (n <= 64 or (n <= 85 and k >= 7000))
+    ):
+        ok = True
+    elif m * n * k < (1 << 19):
+        ok = False
+    elif 2 <= m <= 8:
+        ok = n <= 320
+    elif m <= 14:
+        ok = n <= 96 or (n <= 128 and k <= 4000)
+    elif m <= 24:
+        ok = n <= 96 and k >= 2000
+    else:
+        ok = n <= 64 and k >= 4000
+    return ok and ceildiv(k, 64) >= num_physical_cores()
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -1046,6 +1103,14 @@ def matmul_dispatch[
     # 1.21x, 16x2000x100 1.19x, 24x4000x16 1.16-1.21x, 12x5233x19 1.13x,
     # 18x3012x26 1.07-1.10x; right after an f32 300^3 call 1.0-1.6x; cold
     # level).
+    # bf16 on AVX-512 runs the band on even row blocks with tiles sized to
+    # the block (`bf16_ncols_gemm`; against the 8-row tiles, medians over
+    # 3-4 processes: 12x5233x19 1.08-1.12x, 18x3012x26 1.10-1.18x,
+    # 12x2000x100 1.17x, 20x1500x100 1.15x, 31x2000x60 1.15x, 8x4096x64
+    # 1.10x, 24x1400x16 and 24x4000x16 level). The 25-31 row cut at
+    # N = 1000 stays: against serial AMX the new tiles read 0.7-1.3x from
+    # process to process below it (28x986x54 1.33, 1.15, 1.29, 0.83, 0.83,
+    # 0.88, 1.08x; 28x500x54 0.77-1.15x, 31x700x48 0.80-1.17x).
     # amx_usable comes first so a host without the tile unit never asks
     # pool_is_warm() here.
     comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and not FAST and not _IS_16_REG):
@@ -1065,7 +1130,11 @@ def matmul_dispatch[
             and amx_usable[dtype]()
             and pool_is_warm()
         ):
-            nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
+            comptime if dtype == DType.bfloat16 and simd_width_of[DType.float32]() == 16:
+                comptime assert BF16_NCOLS_KMAX >= 128, "the band's K fits bf16_ncols_gemm"
+                bf16_ncols_gemm(c, a, b)
+            else:
+                nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
             return
 
     # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
@@ -1088,6 +1157,19 @@ def matmul_dispatch[
     # 20x17x8000 1.12x, 20x64x6000 1.05-1.10x; 18x40x7562 and 10x90x10000
     # level). Without AMX-FP16 f16 keeps the cascade's routes, and so it does
     # while the pool is cold.
+    # bf16 on AVX-512 reads B in place instead of copying each worker's
+    # slice to f32, on a wider band (`_bf16_ksplit_ok`).
+    comptime if dtype == DType.bfloat16 and not _IS_16_REG and simd_width_of[DType.float32]() == 16:
+        if _bf16_ksplit_ok(m, n, k) and (
+            m <= 7
+            or (9 <= m <= 20 and k >= 4000 and (n <= 64 or (n <= 85 and k >= 7000)))
+            or (
+                amx_usable[dtype]()
+                and (m * n * k >= (1 << 23) or pool_is_warm())
+            )
+        ):
+            bf16_ksplit_gemm(c, a, b)
+            return
     comptime if (dtype == DType.bfloat16 or dtype == DType.float16) and not FAST and not _IS_16_REG:
         if (
             ((m == 2 and n >= 32 and (n >= 48 or k * n > 262144)) or 9 <= m <= 20)

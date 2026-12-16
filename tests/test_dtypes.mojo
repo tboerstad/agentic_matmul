@@ -144,6 +144,15 @@ def main() raises:
     check[DType.bfloat16](333, 1999, 281, 0.02)   # same, ragged M, N and K
     check[DType.bfloat16](12, 5233, 19, 0.02)     # few rows, shallow K under 2^22: column split ahead of serial AMX
     check[DType.bfloat16](23, 1001, 127, 0.02)    # same, ragged N and K
+    check[DType.bfloat16](29, 1037, 61, 0.02)     # same, uneven row blocks (8, 7, 7, 7)
+    # Deep K over a narrow N: the K split that reads B in place
+    # (bf16_ksplit_gemm), K in pieces of 256 with a short last piece.
+    check[DType.bfloat16](18, 85, 7562, 0.02)     # two 9x3 blocks, masked N tail
+    check[DType.bfloat16](31, 61, 2101, 0.02)     # uneven row blocks (11, 10, 10), odd K
+    check[DType.bfloat16](5, 317, 1031, 0.02)     # 5x4 tile, masked last vector
+    check[DType.bfloat16](7, 16, 4700, 0.02)      # one whole vector
+    check[DType.bfloat16](13, 128, 1500, 0.02)    # 13x2 tile, whole vectors
+    check[DType.bfloat16](2, 64, 8000, 0.02)      # two rows
     check[DType.bfloat16](65, 4096, 2048, 0.03)   # thin M, A rows 4 KB apart
     check[DType.bfloat16](1, 2048, 512, 0.02)   # decode GEMV, n % nw chunks
     check[DType.bfloat16](1, 999, 777, 0.02)    # decode GEMV, odd n and k
