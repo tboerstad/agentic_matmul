@@ -817,6 +817,16 @@ def _pack_vnni_group[
     a large share of the runtime."""
     var cols = min(32 * tiles, n - j_base)
     var real = min(kc, b.rows - k0)  # B rows that exist in this K block
+    # f16 on B rows a whole number of 1 KB apart packs without the
+    # prefetches: those rows map to few L1/L2 sets, and the 16-rows-ahead
+    # lines evicted the rows being packed (Granite Rapids, 4 cores:
+    # 96x4096x2048 1.08x, 64x2048x2048 1.07x, 512x4096x4096 1.05x,
+    # 512x2048x11008 1.04x, 256x512x512 1.03x; other strides untouched).
+    # bf16 keeps them: on Emerald Rapids' slow AMX state the skip lost
+    # (512x2048x11008 0.88-0.94x).
+    var pf = True
+    comptime if dtype == DType.float16:
+        pf = (b.stride * size_of[Scalar[dtype]]()) % 1024 != 0
     for k2 in range(real // 2):
         var r0 = b.addr(k0 + 2 * k2, j_base)
         var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
@@ -826,7 +836,7 @@ def _pack_vnni_group[
         # line of each row left the rest of the span to demand misses:
         # covering the span is +6-30% on prefill and +7-10% on up-m512.
         comptime LINE = 64 // size_of[Scalar[dtype]]()
-        for o in range(0, cols, LINE):
+        for o in range(0, cols if pf else 0, LINE):
             prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
                 b.addr(k0 + 2 * k2 + 16, j_base + o)
             )
