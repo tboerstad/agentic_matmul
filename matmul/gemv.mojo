@@ -5,7 +5,7 @@ from matmul.cpu_cache import l3_cache_size
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_is_warm
 from std.math import ceildiv
 from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
@@ -173,7 +173,10 @@ def decode_gemv[
     # at least one KU block of rows per worker. Narrow 16-bit B (N = 256)
     # stays on the column split: each worker's columns already sit in its L2
     # there, and the second fork and the reduce cost more than the K split
-    # saves.
+    # saves. Only while the pool is warm: a call that follows a 20 ms pause
+    # (cold) lost 0.85-0.94x on the K split (decode f32 0.87, bf16 0.85).
+    # Under 2^19 the dispatcher only sends one row here once it has seen a
+    # warm pool, so it is not asked again.
     var l3 = l3_cache_size()
     if (
         m == 1
@@ -182,6 +185,7 @@ def decode_gemv[
         and n >= (512 if size_of[Scalar[dtype]]() < 4 else 128)
         and l3 > 0
         and k * n * size_of[Scalar[dtype]]() * 2 <= l3
+        and (k * n < (1 << 19) or pool_is_warm())
     ):
         _gemv_ksplit[KU=KU, FAST=FAST](c, a, b, nw)
         return
