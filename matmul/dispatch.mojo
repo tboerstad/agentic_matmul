@@ -1576,6 +1576,13 @@ def matmul_dispatch[
                 if m >= 32 and mnk >= (1 << 18):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
+            # f64 the same from 2^17: 133x71x18 1.86x, 100x40x40 1.76x,
+            # 40x80x50 1.61x, 80x50x40 1.57x, 32x64x64 1.51x, 64x64x32 1.09x;
+            # right after an f32 300^3 call 1.29-1.68x.
+            comptime if dtype == DType.float64:
+                if m >= 32 and mnk >= (1 << 17):
+                    nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                    return
 
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
     # the tiny band above): f32 1x512x512 50 -> 82 GFLOPS, 1x700x700 2.3x,
