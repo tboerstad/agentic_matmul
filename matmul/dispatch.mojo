@@ -1581,15 +1581,25 @@ def matmul_dispatch[
             # 200x40x40 2.1x, 50x100x60 1.8x, 100x60x60 1.8x, 80x80x50 1.8x,
             # 133x71x30 1.65x, 32x96x96 1.65x, 64x64x64 1.38x; right after
             # an f32 300^3 call 1.27-1.69x. A cold pool keeps these serial.
+            # From 48 rows it runs down to 2^17 when N is not a whole number
+            # of vectors, where the serial tile trails (64x40x64 1.31x,
+            # 48x100x40 1.3x, 100x40x40 1.26x, 133x71x18 1.27x, 50x50x60
+            # 1.23x, 80x50x40 1.2x; after the f32 call 1.0-1.19x). On whole
+            # vectors (64x64x32, 100x64x24, 160x32x32) or under 48 rows
+            # (32x64x64, 32x32x128) it lost after the f32 call (0.84-0.92x).
             comptime if dtype == DType.float32:
-                if m >= 32 and mnk >= (1 << 18):
+                if (m >= 32 and mnk >= (1 << 18)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 17)):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
             # f64 the same from 2^17: 133x71x18 1.86x, 100x40x40 1.76x,
             # 40x80x50 1.61x, 80x50x40 1.57x, 32x64x64 1.51x, 64x64x32 1.09x;
-            # right after an f32 300^3 call 1.29-1.68x.
+            # right after an f32 300^3 call 1.29-1.68x. From 48 rows on a
+            # ragged N it runs down to 2^16: 64x36x48 1.51x, 100x20x40 1.43x,
+            # 100x50x20 1.4x, 80x30x40 1.32x, 133x71x8 1.31x, 50x50x30 1.2x;
+            # after the f32 call 1.0-1.37x. Whole vectors (64x64x24,
+            # 64x32x48) were level, so they stay serial.
             comptime if dtype == DType.float64:
-                if m >= 32 and mnk >= (1 << 17):
+                if (m >= 32 and mnk >= (1 << 17)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 16)):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
@@ -1599,10 +1609,18 @@ def matmul_dispatch[
     # 256x16x64 2.6-2.8x, 64x80x100 2.2x, 133x71x30 2.1x, 64x64x64 1.7x,
     # 40x200x33 1.4-1.5x; right after an f32 300^3 call 1.0-1.7x. Cold (one
     # call per 20 ms) it stays serial and reads level; the ask itself costs
-    # ~0.4 us there (see static_slots.mojo).
+    # ~0.4 us there (see static_slots.mojo). From 48 rows on a ragged N it
+    # runs down to 2^17, as f32 does: 64x40x64 1.31-1.45x, 48x100x40
+    # 1.35x, 80x50x40 1.35x, 100x40x40 1.23-1.33x, 50x50x60 1.3x,
+    # 133x71x18 1.25x; after the f32 call 1.02-1.18x. On whole vectors
+    # (64x64x32) and under 48 rows (32x64x64) the serial tile is faster.
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
         var mnk_h = m * n * k
-        if m >= 32 and (1 << 18) <= mnk_h < (1 << 19) and pool_is_warm():
+        if (
+            (1 << 17) <= mnk_h < (1 << 19)
+            and m >= (32 if mnk_h >= (1 << 18) else (48 if n % 16 != 0 else Int.MAX))
+            and pool_is_warm()
+        ):
             nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
             return
 
