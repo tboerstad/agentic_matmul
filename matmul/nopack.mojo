@@ -21,7 +21,7 @@ from matmul.workspace import Scratch
 from std.memory import stack_allocation
 from std.atomic import Atomic
 from std.math import ceildiv
-from std.sys import num_physical_cores, simd_width_of
+from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import masked_load, masked_store
 
 
@@ -593,5 +593,61 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
                 comptime for t in range(1, R):
                     if r == t:
                         _zy_block[dtype, t, NZ=NZ](c_view, a_view, b_view, i)
+
+    fork_join(worker, num_workers)
+
+
+def nopack_jbe_gemm[
+    dtype: DType, MR: Int, NR_VECS: Int, L1B: Int = 24576, CHUNK: Int = 4,
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """`nopack_gemm` with even row blocks and L1-sized column panels. Each
+    worker's row band is cut into blocks of at most MR rows of equal height
+    (no short remainder block), the blocks go in chunks of CHUNK, and inside
+    a chunk the columns go in panels whose K x W piece of B fits L1B bytes:
+    every row block of the chunk runs over one panel before the next. Each
+    band keeps its static order, and a finished worker steals whole chunks
+    of other bands through their cursors."""
+    comptime NELTS = simd_width_of[dtype]()
+    comptime NR = NR_VECS * NELTS
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    var num_workers = num_physical_cores()
+    var rows_per = ceildiv(m, num_workers)
+    # panel width: whole NR tiles, B piece within L1B; even split of n
+    var wmax = max(NR, (L1B // (size_of[Scalar[dtype]]() * k)) // NR * NR)
+    var npan = ceildiv(n, wmax)
+    var pw = ceildiv(ceildiv(n, npan), NR) * NR
+    # even row blocks: no short remainder block per band
+    var rb = ceildiv(rows_per, ceildiv(rows_per, MR))
+    var crow = CHUNK * rb
+    var nchunks = ceildiv(rows_per, crow)
+    var cur = stack_allocation[64 * 8, Int64, alignment=64]()
+    for w in range(min(num_workers, 64)):
+        cur[w * 8] = 0
+    var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
+
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm pw, imm crow, imm rb, imm nchunks, imm cur_a, imm num_workers}:
+        for vv in range(num_workers):
+            var v = (worker_id + vv) % num_workers
+            var v0 = v * rows_per
+            var v1 = min(m, v0 + rows_per)
+            while True:
+                var blk = Int((cur_a + v * 8)[].fetch_add(1))
+                var i0 = v0 + blk * crow
+                if blk >= nchunks or i0 >= v1:
+                    break
+                var i1 = min(v1, i0 + crow)
+                for j in range(0, n, pw):
+                    var w = min(pw, n - j)
+                    var cw = Tile(c_view.ptr + j, m, w, c_view.stride)
+                    var bw = Tile(b_view.ptr + j, k, w, b_view.stride)
+                    for i in range(i0, i1, rb):
+                        _nopack_rows[dtype, dtype, MR, NR_VECS, NELTS](
+                            cw, a_view, bw, i, min(rb, i1 - i)
+                        )
 
     fork_join(worker, num_workers)
