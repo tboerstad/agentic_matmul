@@ -1041,6 +1041,11 @@ def matmul_dispatch[
     # and at K 32 it lost right after the f32 call (22x1000x30 0.68x,
     # 9x700x90 0.95x, 18x2000x32 0.90x, 31x2000x32 0.86x), and 16-24 rows
     # at K 60-128 lost warm (24x400x64 0.89x, 16x256x128 0.87x).
+    # bf16 takes the widened tiles too: A converted to f32 once per worker
+    # saves the per-row bf16 broadcast (Emerald Rapids, 4 cores: 31x2000x60
+    # 1.21x, 16x2000x100 1.19x, 24x4000x16 1.16-1.21x, 12x5233x19 1.13x,
+    # 18x3012x26 1.07-1.10x; right after an f32 300^3 call 1.0-1.6x; cold
+    # level).
     # amx_usable comes first so a host without the tile unit never asks
     # pool_is_warm() here.
     comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and not FAST and not _IS_16_REG):
@@ -1060,10 +1065,7 @@ def matmul_dispatch[
             and amx_usable[dtype]()
             and pool_is_warm()
         ):
-            comptime if dtype == DType.float16:
-                nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
-            else:
-                nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+            nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
             return
 
     # bf16 / f16 on an AMX part: the tile kernel (docs/SOL.md idea 3),
