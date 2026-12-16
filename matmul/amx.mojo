@@ -437,7 +437,7 @@ comptime _AMX_PIECE_MIN_STEPS = 25
 comptime _AMX_NT_MIN_STEPS = 9
 
 
-def _amx_geometry_bf16(m: Int, k: Int) -> Tuple[Int, Int, Int, Int, Int]:
+def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, Int]:
     """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
     steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
     (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
@@ -492,15 +492,29 @@ def _amx_geometry_bf16(m: Int, k: Int) -> Tuple[Int, Int, Int, Int, Int]:
     # (128x2048x1024 0.89x, 64x640x3072 0.97x; 128x4096x512 1.03x), and past
     # K 1536 under 2048 rows too (1024x2048x2048 0.95x, 768x2048x2048 0.96x,
     # 384x4096x2048 0.96x).
+    # A ragged K (not whole 32-deep steps) past 1536 takes both from 192
+    # rows when N > 512: its plain sweep pads the last K step of every A
+    # block, and the pieces hide that (4 cores, f16 and bf16: 768x2048x2047
+    # 1.3-1.39x, 1024x2048x2049 1.26-1.36x, 384x4096x2047 1.22-1.28x,
+    # 2000x1000x1559 1.15-1.18x, 192x600x3000 1.06x, 240x1717x1559
+    # 1.03-1.13x). bf16 lost at 16 j-tiles or fewer (256x512x2000 0.91x,
+    # 300x300x3000 0.89-0.90x, 600x512x1700 0.97x) and on whole 32-column
+    # tiles under 384 rows (256x544x2000 0.92x, 256x1024x1800 0.91x,
+    # 256x1056x2000 0.96x).
+    var ragged = (
+        k % 32 != 0
+        and n > 512
+        and (n % 32 != 0 or (n >= 1024 and m >= 384))
+    )
     var nt = 1 if (
         steps >= _AMX_NT_MIN_STEPS
         and (m >= 192 or k <= 768)
-        and (k <= 1536 or m >= 2048)
+        and (k <= 1536 or m >= 2048 or ragged)
     ) else 0
     # The pieces need 192 rows, and past K 1536 2048 rows: under that, on 4
     # cores, 96x11008x2048 0.96x, 384x4096x2048 0.89x, 768x2048x2048 0.95x,
     # 1024x2048x2048 0.98x, 128x2048x1024 0.93x, 64x640x3072 0.90-0.97x.
-    if steps >= _AMX_PIECE_MIN_STEPS and m >= 192 and (k <= 1536 or m >= 2048):
+    if steps >= _AMX_PIECE_MIN_STEPS and m >= 192 and (k <= 1536 or m >= 2048 or ragged):
         var l2 = l2_cache_size()
         var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
         var group = geo[1]
@@ -921,9 +935,23 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     var kp = 32 * ceildiv(k, 32)
+    # When a C row is not a whole number of lines, the N split has two
+    # workers write the line at each column boundary of every row, so the
+    # row split pays from fewer A blocks, as long as a worker has at most 5
+    # j-tiles under the N split (Granite Rapids, 4 cores, f16 and bf16:
+    # 845x459x1159 1.24-1.29x, 704x634x671 1.4x, 640x333x1000 1.45x,
+    # 700x600x900 1.1x). At 5 blocks per worker with packed B past half the
+    # L2 it lost (640x633x1024 0.94-0.97x), so that takes 6, and with more
+    # j-tiles it lost too (640x1001x500
+    # 0.90x, 900x1100x400 0.90-0.93x); whole-line rows lost under 8 blocks
+    # (704x512x1024 0.9x, 832x640x640 0.9x).
+    var packed = kp * 64 * ceildiv(n, 32)
+    var min_blocks = 8 * workers
+    if (n * 2) % 64 != 0 and ceildiv(n, 32) <= 5 * workers:
+        min_blocks = (5 if packed <= l2_eff // 2 else 6) * workers
     return (
-        ceildiv(m, 32) >= 8 * workers
-        and kp * 64 * ceildiv(n, 32) <= (5 * l2_eff) // 8
+        ceildiv(m, 32) >= min_blocks
+        and packed <= (5 * l2_eff) // 8
     )
 
 
@@ -1192,9 +1220,23 @@ def amx_bf16_gemm[
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
     # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
-        var g = _amx_geometry_bf16(a.rows, a.cols)
+        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
         var piece = g[3]
-        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
+        var group = g[1]
+        # Up to 128 rows from K 1024 the call is bound by packing B, and a
+        # group of 3/8 of the L2 next to the B columns it is packed from no
+        # longer fits the L2, so take half the group (Granite Rapids, 4
+        # cores: 33x722x1907 1.12-1.22x, 64x1000x2040 1.2x, 128x1500x1024
+        # 1.1x, 100x1717x1559 1.06-1.1x; K 600 level, 160-240 rows mixed).
+        if (
+            a.rows <= 128
+            and a.cols >= 1024
+            and g[0] >= a.cols
+            and piece == 0
+            and group >= 6
+        ):
+            group = group // 2
+        amx_bf16_gemm_geo(c, a, b, g[0], group, g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
@@ -1261,6 +1303,20 @@ def amx_bf16_gemm_geo[
     # Prefetch the C lines of a block for write once C is too big to stay in
     # the L2s between calls.
     var pf_c = m * n * size_of[Scalar[dtype]]() >= (1 << 20)
+    # A shallow K leaves no K sweep to hide the C lines' arrival behind, and
+    # when a C row is not a whole number of lines every 64-byte row store
+    # straddles two of them. From 128 KB of C (past the L1) the prefetch
+    # then pays: 653x238x84 1.11-1.24x, 597x450x140 1.05-1.08x, 600x494x120
+    # 1.09x, 333x333x130 1.05x on a 4-core Granite Rapids. With whole-line
+    # rows it lost (1024x256x64 0.94x, 256x256x96 0.92x), and past K 160 too
+    # (sq300 0.95x).
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
+        if (
+            k <= 160
+            and (n * 2) % 64 != 0
+            and m * n * 2 >= (1 << 17)
+        ):
+            pf_c = True
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
