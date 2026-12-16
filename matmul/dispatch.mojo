@@ -1572,15 +1572,21 @@ def matmul_dispatch[
             # 200x40x40 2.1x, 50x100x60 1.8x, 100x60x60 1.8x, 80x80x50 1.8x,
             # 133x71x30 1.65x, 32x96x96 1.65x, 64x64x64 1.38x; right after
             # an f32 300^3 call 1.27-1.69x. A cold pool keeps these serial.
+            # From 48 rows it runs down to 2^17 when N is not a whole number
+            # of vectors, where the serial tile trails (64x40x64 1.31x,
+            # 48x100x40 1.3x, 100x40x40 1.26x, 133x71x18 1.27x, 50x50x60
+            # 1.23x, 80x50x40 1.2x; after the f32 call 1.0-1.19x). On whole
+            # vectors (64x64x32, 100x64x24, 160x32x32) or under 48 rows
+            # (32x64x64, 32x32x128) it lost after the f32 call (0.84-0.92x).
             comptime if dtype == DType.float32:
-                if m >= 32 and mnk >= (1 << 18):
+                if (m >= 32 and mnk >= (1 << 18)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 17)):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
             # f64 the same from 2^17: 133x71x18 1.86x, 100x40x40 1.76x,
             # 40x80x50 1.61x, 80x50x40 1.57x, 32x64x64 1.51x, 64x64x32 1.09x;
             # right after an f32 300^3 call 1.29-1.68x.
             comptime if dtype == DType.float64:
-                if m >= 32 and mnk >= (1 << 17):
+                if (m >= 32 and mnk >= (1 << 18)) or (m >= 48 and n % NELTS != 0 and mnk >= (1 << 17)):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
