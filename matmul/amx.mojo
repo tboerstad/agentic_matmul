@@ -693,9 +693,9 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k <= (1 << 21):
+        if m * n * k < (1 << 20):
             return 1
-        # From 2^21 to 2^22 all cores only right after an AMX call with the
+        # From 2^20 to 2^22 all cores only right after an AMX call with the
         # pool warm. The first tile product on a core that has run no AMX
         # for ~100 us stalls 1.3-3.5 us, and a threaded call waits for the
         # slowest of the four; the workers' shares are also still in their
@@ -705,7 +705,19 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
         # itself, and a second ask in the same call would find it warm.
         if m * n * k <= (1 << 22) and not (
-            m >= 32 and amx_recent(60_000) and pool_is_warm()
+            (
+                (m * n * k > (1 << 21) and m >= 32)
+                # From 2^20 at 64+ rows when the last j-tile has at least 16
+                # live columns (Emerald Rapids, 4 cores, warm: 64x512x32
+                # 2.2x, 64x256x64 1.6-1.8x, 128x128x96 1.65x, 96x128x100
+                # 1.3-1.5x, 160x80x100 1.4x, 64x64x256 1.2x; right after an
+                # f32 300^3 and cold level). A short last j-tile lost
+                # (80x100x150 0.63x, 96x100x128 0.78x), and so did 56 rows
+                # (56x126x176 0.72x).
+                or (m >= 64 and (n % 32 == 0 or n % 32 >= 16))
+            )
+            and amx_recent(60_000)
+            and pool_is_warm()
         ):
             return 1
         return num_physical_cores()
@@ -1719,10 +1731,10 @@ def amx_bf16_gemm_geo[
                 mode, 0, ks_c, 0,
             )
     scratch.release()
-    # Only calls past 2^21, the smallest the recency rule threads: the
-    # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
+    # Only calls from 2^20, the smallest the recency rule threads: the
+    # stamp cost tiny serial calls ~10% when it was a global lookup
     # (133x71x30 0.90x).
-    if m * n * k > (1 << 21):
+    if m * n * k >= (1 << 20):
         amx_stamp()
 
 
