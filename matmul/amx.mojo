@@ -94,7 +94,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm
+from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -637,6 +637,8 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     while serial still wins below (sq128 1.0 vs 0.70x, 144-cube 1.0 vs
     0.92x). At exactly 2^22 one run had 128x128x256 at 1.71x and another
     at 0.83x of serial, so the bf16 cut includes 2^22 (serial, as before).
+    Those numbers are from loops of one shape; right after another AMX call
+    with the pool warm, both bf16 and f16 thread from 2^21 (see the body).
 
     f16 keeps the older rule (serial below 2^23, two workers from 64 rows
     up to 2^25) except that from 2^23 it takes all cores while the pool is
@@ -649,10 +651,36 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k <= (1 << 22):
+        if m * n * k <= (1 << 21):
+            return 1
+        # From 2^21 to 2^22 all cores only right after an AMX call with the
+        # pool warm. The first tile product on a core that has run no AMX
+        # for ~100 us stalls 1.3-3.5 us, and a threaded call waits for the
+        # slowest of the four; the workers' shares are also still in their
+        # L1s then (Granite Rapids, 4 cores: warm 300x87x150 1.54x,
+        # 64x256x200 2.1x, 128x128x200 1.8x; right after an f32 300^3 level
+        # to 1.2x, cold level).
+        # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
+        # itself, and a second ask in the same call would find it warm.
+        if m * n * k <= (1 << 22) and not (
+            m >= 32 and amx_recent(60_000) and pool_is_warm()
+        ):
             return 1
         return num_physical_cores()
     if m * n * k < (1 << 23):
+        # Above 2^21 at 32+ rows, all cores right after an AMX call (within
+        # 20 us) with the pool warm, as for bf16 (Granite Rapids, 4 cores,
+        # warm: 64x256x200 2.1-2.2x, 200x200x150 1.5-1.8x, 96x384x200 1.4x,
+        # 300x87x150 1.15-1.4x, 377x87x72 1.3x; after an f32 300^3 and cold
+        # level). The 60 us window bf16 takes read 0.88-0.91x on two shapes
+        # after the f32 call (noise not ruled out).
+        if (
+            m * n * k > (1 << 21)
+            and m >= 32
+            and amx_recent(20_000)
+            and pool_is_warm()
+        ):
+            return num_physical_cores()
         return 1
     if m * n * k < (1 << 25) and m >= 64:
         comptime if dtype == DType.float16:
@@ -893,9 +921,23 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     var kp = 32 * ceildiv(k, 32)
+    # When a C row is not a whole number of lines, the N split has two
+    # workers write the line at each column boundary of every row, so the
+    # row split pays from fewer A blocks, as long as a worker has at most 5
+    # j-tiles under the N split (Granite Rapids, 4 cores, f16 and bf16:
+    # 845x459x1159 1.24-1.29x, 704x634x671 1.4x, 640x333x1000 1.45x,
+    # 700x600x900 1.1x). At 5 blocks per worker with packed B past half the
+    # L2 it lost (640x633x1024 0.94-0.97x), so that takes 6, and with more
+    # j-tiles it lost too (640x1001x500
+    # 0.90x, 900x1100x400 0.90-0.93x); whole-line rows lost under 8 blocks
+    # (704x512x1024 0.9x, 832x640x640 0.9x).
+    var packed = kp * 64 * ceildiv(n, 32)
+    var min_blocks = 8 * workers
+    if (n * 2) % 64 != 0 and ceildiv(n, 32) <= 5 * workers:
+        min_blocks = (5 if packed <= l2_eff // 2 else 6) * workers
     return (
-        ceildiv(m, 32) >= 8 * workers
-        and kp * 64 * ceildiv(n, 32) <= (5 * l2_eff) // 8
+        ceildiv(m, 32) >= min_blocks
+        and packed <= (5 * l2_eff) // 8
     )
 
 
@@ -1212,7 +1254,21 @@ def amx_bf16_gemm[
             return
         var g = _amx_geometry_bf16(a.rows, a.cols)
         var piece = g[3]
-        amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 0, piece, g[4])
+        var group = g[1]
+        # Up to 128 rows from K 1024 the call is bound by packing B, and a
+        # group of 3/8 of the L2 next to the B columns it is packed from no
+        # longer fits the L2, so take half the group (Granite Rapids, 4
+        # cores: 33x722x1907 1.12-1.22x, 64x1000x2040 1.2x, 128x1500x1024
+        # 1.1x, 100x1717x1559 1.06-1.1x; K 600 level, 160-240 rows mixed).
+        if (
+            a.rows <= 128
+            and a.cols >= 1024
+            and g[0] >= a.cols
+            and piece == 0
+            and group >= 6
+        ):
+            group = group // 2
+        amx_bf16_gemm_geo(c, a, b, g[0], group, g[2], 0, piece, g[4])
         return
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
@@ -1536,6 +1592,11 @@ def amx_bf16_gemm_geo[
                 mode, 0, ks_c, 0,
             )
     scratch.release()
+    # Only calls past 2^21, the smallest the recency rule threads: the
+    # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
+    # (133x71x30 0.90x).
+    if m * n * k > (1 << 21):
+        amx_stamp()
 
 
 @always_inline
