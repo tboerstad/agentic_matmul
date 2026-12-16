@@ -1584,6 +1584,15 @@ def matmul_dispatch[
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
+    # f16 (ACCURATE) from 32 rows threads the widened M-split tile from 2^18
+    # while the pool is warm, where the serial widened tile ran below: see
+    # the f32 tiny band above (Emerald Rapids, 4 cores, no AMX-FP16).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        var mnk_h = m * n * k
+        if m >= 32 and (1 << 18) <= mnk_h < (1 << 19) and pool_is_warm():
+            nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+            return
+
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
     # the tiny band above): f32 1x512x512 50 -> 82 GFLOPS, 1x700x700 2.3x,
     # f64 1x700x700 5x (the serial 6x2 tile wastes five of its six rows
