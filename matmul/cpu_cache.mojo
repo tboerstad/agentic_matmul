@@ -18,6 +18,7 @@ dispatcher queries the L2 size on each call, and a live `cpuid` on every
 matmul would sink the tiny shapes.
 """
 
+from matmul.static_slots import SLOT_L2, SLOT_L3, static_slots
 from std.ffi import _Global
 from std.sys import CompilationTarget
 from std.sys import inlined_assembly
@@ -100,18 +101,41 @@ comptime _L2_SIZE = _Global["agentic_matmul_l2_size", _detect_l2_size]
 comptime _L3_SIZE = _Global["agentic_matmul_l3_size", _detect_l3_size]
 
 
+@always_inline
 def l2_cache_size() -> Int:
-    """Per-core L2 cache size in bytes, memoized; 0 if undetectable."""
+    """Per-core L2 cache size in bytes, memoized; 0 if undetectable. One
+    load of a static word after the first call (see static_slots.mojo)."""
+    var v = static_slots()[SLOT_L2]
+    if v != 0:
+        return v - 1
+    return _l2_cache_size_slow()
+
+
+@no_inline
+def _l2_cache_size_slow() -> Int:
     try:
-        return _L2_SIZE.get_or_create_ptr()[]
+        var v = _L2_SIZE.get_or_create_ptr()[]
+        static_slots()[SLOT_L2] = v + 1
+        return v
     except:
         # Detection itself never raises; this only guards the global accessor.
         return 0
 
 
+@always_inline
 def l3_cache_size() -> Int:
     """L3 cache size in bytes, memoized; 0 if undetectable."""
+    var v = static_slots()[SLOT_L3]
+    if v != 0:
+        return v - 1
+    return _l3_cache_size_slow()
+
+
+@no_inline
+def _l3_cache_size_slow() -> Int:
     try:
-        return _L3_SIZE.get_or_create_ptr()[]
+        var v = _L3_SIZE.get_or_create_ptr()[]
+        static_slots()[SLOT_L3] = v + 1
+        return v
     except:
         return 0

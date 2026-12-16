@@ -14,6 +14,7 @@ returns False and the caller runs the f16 cascade instead.
 
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
+from matmul.static_slots import SLOT_WIDEN, static_slots
 from matmul.tile import Tile
 from std.atomic import Atomic
 from std.collections import Optional
@@ -89,7 +90,13 @@ def widen_acquire() -> Optional[Pointer[_WidenCache, MutUntrackedOrigin]]:
     """The kept f32 matrices, now owned by this call, or a null pointer
     (None) when another call holds them. Hand them back with `widen_release`."""
     try:
-        var cache = _WIDEN_CACHE.get_or_create_ptr()
+        var addr = static_slots()[SLOT_WIDEN]
+        var cache: Pointer[_WidenCache, MutUntrackedOrigin]
+        if addr != 0:
+            cache = Pointer[_WidenCache, MutUntrackedOrigin](unsafe_from_address=addr)
+        else:
+            cache = _WIDEN_CACHE.get_or_create_ptr()
+            static_slots()[SLOT_WIDEN] = Int(cache)
         var expected = Int64(0)
         if cache[].busy[].compare_exchange(expected, 1):
             return cache
