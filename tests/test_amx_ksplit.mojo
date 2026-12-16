@@ -70,4 +70,9 @@ def main() raises:
     intact[DType.float16](512, 512, 4096, 0.001)
     # f16 deep-K route.
     intact[DType.float16](512, 2048, 11008, 0.001)
+    # f16 few rows over a deep K, B read in place (built binary, warm pool;
+    # under `mojo run` the pool is off and these take the AMX kernel).
+    intact[DType.float16](18, 85, 7562, 0.001)
+    intact[DType.float16](2, 64, 8000, 0.001)
+    intact[DType.float16](9, 40, 4000, 0.001)
     print("all passed")

@@ -1184,7 +1184,12 @@ def matmul_dispatch[
                 or (amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm())
             )
         ):
-            widen_ksplit_gemm[dtype, 6, 4](c, a, b)
+            # f16 reads B in place too (`bf16_ksplit_gemm` is written over
+            # the storage dtype).
+            comptime if dtype == DType.float16 and simd_width_of[DType.float32]() == 16:
+                bf16_ksplit_gemm(c, a, b)
+            else:
+                widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
