@@ -64,6 +64,13 @@ stays until the process ends, so it uses the pool. The launcher tells the
 two apart with `dladdr`, which finds no loaded object for JIT memory.
 """
 
+from matmul.static_slots import (
+    SLOT_LAST_END,
+    SLOT_POOL,
+    SLOT_SHARED,
+    SLOT_SPIN,
+    static_slots,
+)
 from std.atomic import Atomic
 from std.bit import count_trailing_zeros
 from std.ffi import _Global, external_call
@@ -141,16 +148,12 @@ struct _Shared(Movable):
     var cells: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: Int
-    # When the last pooled call returned (caller side only; helpers never
-    # read it). See `pool_is_warm`.
-    var last_end: Int
     # When the last AMX GEMM returned (see `amx_recent`).
     var last_amx: Int
 
     def __init__(out self):
         self.last_amx = 0
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
-        self.last_end = 0
         var c = unsafe_alloc[Int64](48, alignment=64)
         for i in range(48):
             c[i] = 0
@@ -175,6 +178,24 @@ def _make_shared() -> _Shared:
 comptime _SHARED = _Global["agentic_matmul_fork_join_pool", _make_shared]
 
 
+@always_inline
+def _shared() raises -> Pointer[_Shared, MutUntrackedOrigin]:
+    """The pool's shared state: the `_Global` above, through the static slot
+    that memoizes the lookup (see static_slots.mojo). Caller side only: a
+    helper never calls this (see `_helper`)."""
+    var addr = static_slots()[SLOT_SHARED]
+    if addr != 0:
+        return Pointer[_Shared, MutUntrackedOrigin](unsafe_from_address=addr)
+    return _shared_slow()
+
+
+@no_inline
+def _shared_slow() raises -> Pointer[_Shared, MutUntrackedOrigin]:
+    var sh = _SHARED.get_or_create_ptr()
+    static_slots()[SLOT_SHARED] = Int(sh)
+    return sh
+
+
 def pool_is_warm() -> Bool:
     """Whether the pool ran a call, or this was last asked, within 3/4 of
     the helpers' spin window. A call into a cold pool pays 30-40 us to wake
@@ -184,23 +205,33 @@ def pool_is_warm() -> Bool:
     second wakes the pool once, and the rest find it warm, while calls
     spaced past the window all stay serial. False under the JIT, where the
     pool is off."""
-    try:
-        var sh = _SHARED.get_or_create_ptr()
-        var spin_ns = sh[].spin_ns
-        if spin_ns == 0:
-            return False
-        var now = perf_counter_ns()
-        var warm = now - sh[].last_end < (spin_ns * 3) // 4
-        sh[].last_end = now
-        return warm
-    except:
+    var slots = static_slots()
+    var spin1 = slots[SLOT_SPIN]
+    if spin1 == 0:
+        spin1 = _spin_slot_slow()
+    if spin1 <= 1:
         return False
+    var now = perf_counter_ns()
+    var warm = now - slots[SLOT_LAST_END] < ((spin1 - 1) * 3) // 4
+    slots[SLOT_LAST_END] = now
+    return warm
+
+
+@no_inline
+def _spin_slot_slow() -> Int:
+    """Fill the spin-window slot from the pool's shared state (value + 1)."""
+    try:
+        var v = _shared()[].spin_ns + 1
+        static_slots()[SLOT_SPIN] = v
+        return v
+    except:
+        return 1
 
 
 def amx_stamp():
     """Record that an AMX GEMM just finished on this process."""
     try:
-        _SHARED.get_or_create_ptr()[].last_amx = perf_counter_ns()
+        _shared()[].last_amx = perf_counter_ns()
     except:
         pass
 
@@ -210,7 +241,7 @@ def amx_recent(window_ns: Int) -> Bool:
     are then still powered (a first tile product after ~100 us without AMX
     stalls 1.3-3.5 us per core) and each worker's share is still in its L1."""
     try:
-        return perf_counter_ns() - _SHARED.get_or_create_ptr()[].last_amx < window_ns
+        return perf_counter_ns() - _shared()[].last_amx < window_ns
     except:
         return False
 
@@ -220,7 +251,7 @@ def release_spin_pools():
     threads are free for parallel work launched outside `fork_join`. Costs
     one global lookup and one atomic add."""
     try:
-        _ = _SHARED.get_or_create_ptr()[].cells[_EPOCH].fetch_add(1)
+        _ = _shared()[].cells[_EPOCH].fetch_add(1)
     except:
         pass
 
@@ -382,8 +413,13 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     var sh: Pointer[_Shared, MutUntrackedOrigin]
     var tp: Pointer[_TypePool, MutUntrackedOrigin]
     try:
-        sh = _SHARED.get_or_create_ptr()
-        tp = _POOL.get_or_create_ptr()
+        sh = _shared()
+        var tp_addr = static_slots()[SLOT_POOL]
+        if tp_addr != 0:
+            tp = Pointer[_TypePool, MutUntrackedOrigin](unsafe_from_address=tp_addr)
+        else:
+            tp = _POOL.get_or_create_ptr()
+            static_slots()[SLOT_POOL] = Int(tp)
     except:
         _fork_join_plain(func, num_workers)
         return
@@ -444,5 +480,5 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
             _spawn_helpers(tp, cells, spin_ns, max_helpers)
     while Int(cells[_DONE].load()) - done0 + mine < num_workers:
         _pause()
-    sh[].last_end = perf_counter_ns()
+    static_slots()[SLOT_LAST_END] = perf_counter_ns()
     cells[_LOCK].store(0)
