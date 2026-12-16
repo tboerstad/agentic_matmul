@@ -1442,10 +1442,18 @@ def amx_bf16_gemm_geo[
         + 2 * num_workers * ac_per_worker
     )
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
-    # sweep keeps the ordinary one (see `Scratch`).
+    # sweep keeps the ordinary one (see `Scratch`). The bf16 deep-K route
+    # keeps the ordinary one too: on the huge one the next small call found
+    # its own buffers cold (Emerald Rapids, 256x256x256 after
+    # 512x4096x4096 0.74-0.90x, 192x192x192 after it 0.79-0.91x; on the
+    # ordinary one about level), while the route itself kept most of its
+    # gain (512x4096x4096 1.08x, 300x1717x5001 1.22x).
+    var kfuse_huge = kfuse
+    comptime if dtype == DType.bfloat16:
+        kfuse_huge = False
     var scratch = Scratch(
         body_bytes + ctr_bytes,
-        huge=pieces or kfuse or (nt_req == 1 and num_kblocks == 1),
+        huge=pieces or kfuse_huge or (nt_req == 1 and num_kblocks == 1),
     )
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
