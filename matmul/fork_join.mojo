@@ -64,7 +64,13 @@ stays until the process ends, so it uses the pool. The launcher tells the
 two apart with `dladdr`, which finds no loaded object for JIT memory.
 """
 
-from matmul.static_slots import SLOT_POOL, SLOT_SHARED, static_slots
+from matmul.static_slots import (
+    SLOT_LAST_END,
+    SLOT_POOL,
+    SLOT_SHARED,
+    SLOT_SPIN,
+    static_slots,
+)
 from std.atomic import Atomic
 from std.bit import count_trailing_zeros
 from std.ffi import _Global, external_call
@@ -142,16 +148,12 @@ struct _Shared(Movable):
     var cells: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: Int
-    # When the last pooled call returned (caller side only; helpers never
-    # read it). See `pool_is_warm`.
-    var last_end: Int
     # When the last AMX GEMM returned (see `amx_recent`).
     var last_amx: Int
 
     def __init__(out self):
         self.last_amx = 0
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
-        self.last_end = 0
         var c = unsafe_alloc[Int64](48, alignment=64)
         for i in range(48):
             c[i] = 0
@@ -203,17 +205,27 @@ def pool_is_warm() -> Bool:
     second wakes the pool once, and the rest find it warm, while calls
     spaced past the window all stay serial. False under the JIT, where the
     pool is off."""
-    try:
-        var sh = _shared()
-        var spin_ns = sh[].spin_ns
-        if spin_ns == 0:
-            return False
-        var now = perf_counter_ns()
-        var warm = now - sh[].last_end < (spin_ns * 3) // 4
-        sh[].last_end = now
-        return warm
-    except:
+    var slots = static_slots()
+    var spin1 = slots[SLOT_SPIN]
+    if spin1 == 0:
+        spin1 = _spin_slot_slow()
+    if spin1 <= 1:
         return False
+    var now = perf_counter_ns()
+    var warm = now - slots[SLOT_LAST_END] < ((spin1 - 1) * 3) // 4
+    slots[SLOT_LAST_END] = now
+    return warm
+
+
+@no_inline
+def _spin_slot_slow() -> Int:
+    """Fill the spin-window slot from the pool's shared state (value + 1)."""
+    try:
+        var v = _shared()[].spin_ns + 1
+        static_slots()[SLOT_SPIN] = v
+        return v
+    except:
+        return 1
 
 
 def amx_stamp():
@@ -468,5 +480,5 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
             _spawn_helpers(tp, cells, spin_ns, max_helpers)
     while Int(cells[_DONE].load()) - done0 + mine < num_workers:
         _pause()
-    sh[].last_end = perf_counter_ns()
+    static_slots()[SLOT_LAST_END] = perf_counter_ns()
     cells[_LOCK].store(0)
