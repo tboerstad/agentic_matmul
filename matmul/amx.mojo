@@ -437,7 +437,7 @@ comptime _AMX_PIECE_MIN_STEPS = 25
 comptime _AMX_NT_MIN_STEPS = 9
 
 
-def _amx_geometry_bf16(m: Int, k: Int) -> Tuple[Int, Int, Int, Int, Int]:
+def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, Int]:
     """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
     steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
     (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
@@ -492,15 +492,29 @@ def _amx_geometry_bf16(m: Int, k: Int) -> Tuple[Int, Int, Int, Int, Int]:
     # (128x2048x1024 0.89x, 64x640x3072 0.97x; 128x4096x512 1.03x), and past
     # K 1536 under 2048 rows too (1024x2048x2048 0.95x, 768x2048x2048 0.96x,
     # 384x4096x2048 0.96x).
+    # A ragged K (not whole 32-deep steps) past 1536 takes both from 192
+    # rows when N > 512: its plain sweep pads the last K step of every A
+    # block, and the pieces hide that (4 cores, f16 and bf16: 768x2048x2047
+    # 1.3-1.39x, 1024x2048x2049 1.26-1.36x, 384x4096x2047 1.22-1.28x,
+    # 2000x1000x1559 1.15-1.18x, 192x600x3000 1.06x, 240x1717x1559
+    # 1.03-1.13x). bf16 lost at 16 j-tiles or fewer (256x512x2000 0.91x,
+    # 300x300x3000 0.89-0.90x, 600x512x1700 0.97x) and on whole 32-column
+    # tiles under 384 rows (256x544x2000 0.92x, 256x1024x1800 0.91x,
+    # 256x1056x2000 0.96x).
+    var ragged = (
+        k % 32 != 0
+        and n > 512
+        and (n % 32 != 0 or (n >= 1024 and m >= 384))
+    )
     var nt = 1 if (
         steps >= _AMX_NT_MIN_STEPS
         and (m >= 192 or k <= 768)
-        and (k <= 1536 or m >= 2048)
+        and (k <= 1536 or m >= 2048 or ragged)
     ) else 0
     # The pieces need 192 rows, and past K 1536 2048 rows: under that, on 4
     # cores, 96x11008x2048 0.96x, 384x4096x2048 0.89x, 768x2048x2048 0.95x,
     # 1024x2048x2048 0.98x, 128x2048x1024 0.93x, 64x640x3072 0.90-0.97x.
-    if steps >= _AMX_PIECE_MIN_STEPS and m >= 192 and (k <= 1536 or m >= 2048):
+    if steps >= _AMX_PIECE_MIN_STEPS and m >= 192 and (k <= 1536 or m >= 2048 or ragged):
         var l2 = l2_cache_size()
         var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
         var group = geo[1]
@@ -1185,7 +1199,7 @@ def amx_bf16_gemm[
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
     # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
-        var g = _amx_geometry_bf16(a.rows, a.cols)
+        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
         var piece = g[3]
         var group = g[1]
         # Up to 128 rows from K 1024 the call is bound by packing B, and a
