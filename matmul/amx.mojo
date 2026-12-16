@@ -527,6 +527,13 @@ def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, 
     return (geo[0], geo[1], geo[2], 0, nt)
 
 
+comptime _AMX_KFUSE_MAX_STEPS = 20
+comptime _AMX_KFUSE_KC = 512
+comptime _AMX_KFUSE_GROUP = 16
+comptime _AMX_KFUSE_MIN_M = 160
+comptime _AMX_KFUSE_MIN_N = 1280
+comptime _AMX_KFUSE_MAX_M = 768
+comptime _AMX_KFUSE_MIN_K = 3584
 comptime _AMX_KC_THIN = 256
 comptime _AMX_GROUP_THIN = 32
 
@@ -958,7 +965,7 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 @always_inline
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin, //,
-    NT: Bool = False, FUSE: Bool = False,
+    NT: Bool = False, FUSE: Bool = False, ANT: Bool = False,
 ](
     a0: Pointer[Scalar[dtype], a_org],
     a_half: Int,
@@ -986,11 +993,17 @@ def _amx_k_step[
     lower tile 512 elements on): the first j-tile of a K piece reads A from
     its source and leaves the L1-resident copy that the other j-tiles of the
     group load (`d0` is unused otherwise)."""
-    _tile_load[4](a0, a_stride)
+    comptime if ANT:
+        _tile_load_nt[4](a0, a_stride)
+    else:
+        _tile_load[4](a0, a_stride)
     comptime if FUSE:
         _tile_store_any[4](d0, 64)
     if two_tall:
-        _tile_load[5](a0 + a_half, a_stride)
+        comptime if ANT:
+            _tile_load_nt[5](a0 + a_half, a_stride)
+        else:
+            _tile_load[5](a0 + a_half, a_stride)
         comptime if FUSE:
             _tile_store_any[5](d0 + 512, 64)
     comptime if NT:
@@ -1296,6 +1309,30 @@ def amx_bf16_gemm[
             return
         var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
         var piece = g[3]
+        # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
+        # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
+        # block leaves its A tiles in the worker's contiguous block, so each
+        # worker streams A once instead of once per group (Emerald Rapids, 4
+        # cores: 192x1536x5000 1.19x, 256x2048x8192 1.14x, 300x4096x6000
+        # 1.11x, 512x2048x11008 1.09x, 512x4096x4096 1.05x; Granite Rapids
+        # 512x4096x4096 1.04-1.09x). From 1024 rows the plain K blocks
+        # already reuse each packed B group over many A blocks and this lost
+        # (f16 on Granite Rapids: 1024x1280x3200 0.95x, 2048x2048x11008
+        # 0.93-0.95x), and so did two K blocks (512x1280x3200 0.97x) and N
+        # under 1280 (512x768x8192 0.90-0.96x). f16 won here too on Granite
+        # Rapids (192x1536x5000 1.32x) but has not been checked for the cost
+        # to the next small call, so it stays on the plain K blocks for now.
+        if (
+            dtype == DType.bfloat16
+            and g[0] < a.cols
+            and _AMX_KFUSE_MIN_M <= a.rows <= _AMX_KFUSE_MAX_M
+            and a.cols >= _AMX_KFUSE_MIN_K
+            and b.cols >= _AMX_KFUSE_MIN_N
+        ):
+            amx_bf16_gemm_geo(
+                c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0, 0, 1
+            )
+            return
         var group = g[1]
         # Up to 128 rows from K 1024 the call is bound by packing B, and a
         # group of 3/8 of the L2 next to the B columns it is packed from no
@@ -1537,7 +1574,17 @@ def amx_bf16_gemm_geo[
     if (ks_stride * 4) % 4096 == 0:
         ks_stride += 16
     var ks_bytes = ks * 32 * mblocks * ks_stride * 4
-    var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces) else 0
+    var kfuse = False
+    comptime if not CONVERT_A:
+        kfuse = (
+            num_kblocks > 1
+            and nt_req == 1
+            and kc_len <= 32 * _AMX_KFUSE_MAX_STEPS
+            and group >= 2
+        )
+    if kfuse:
+        pack_sub = min(group, 8)
+    var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces or kfuse) else 0
     # Split by rows with one K block, the workers claim their work in
     # chunks of (A block, j-tile) units through one atomic cursor per worker
     # and group, and take from the other workers' cursors once their own
@@ -1564,13 +1611,14 @@ def amx_bf16_gemm_geo[
     var ks_off = body_bytes + ((2 << 20) if ks > 0 else 0)
     body_bytes = ks_off + ks_bytes
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
-    # sweep keeps the ordinary one (see `Scratch`). The K split takes the
-    # huge one too (in the ordinary one 334x384x6690 f16 ran 1.13x instead
-    # of 1.3x, 4096x512x5000 1.03x instead of 1.25x), but leaves its first
-    # 2 MB alone: laid out from the start, its pack buffers and partials
-    # landed on the buffers of the small shapes that live there, and a
-    # small call right after a K split call found them in other cores'
-    # caches (f16 300x300x300 0.58x right after 300x300x5000).
+    # sweep keeps the ordinary one (see `Scratch`). The deep-K route keeps
+    # the ordinary one too: on the huge one the next small call found its
+    # own buffers cold (Emerald Rapids, bf16 256x256x256 after
+    # 512x4096x4096 0.74-0.90x, 192x192x192 after it 0.79-0.91x; on the
+    # ordinary one level), while the route itself kept most of its gain.
+    # The K split takes the huge one (in the ordinary one 334x384x6690 f16
+    # ran 1.13x instead of 1.3x, 4096x512x5000 1.03x instead of 1.25x), with
+    # its partials 2 MB past the rest (see above).
     var ks_skip = 0
     var scratch = Scratch(
         ks_skip + body_bytes + ctr_bytes,
@@ -1628,7 +1676,7 @@ def amx_bf16_gemm_geo[
                 pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
                 tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
-                ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1),
+                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
                 mode + 3, ks, ks_c, ks_stride,
             )
             _amx_sweep(
@@ -1646,7 +1694,7 @@ def amx_bf16_gemm_geo[
                 pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
                 tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
-                ctr_a, ngroups, chunk, np, mode == 1 or (pieces and nt_req == 1),
+                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
                 mode, 0, ks_c, 0,
             )
     scratch.release()
@@ -2001,73 +2049,107 @@ def _amx_sweep_worker[
 
                                 # K sweep: 32 bf16 (16 pairs) per step; C tiles
                                 # stay in registers for the whole K block.
-                                comptime if NT:
-                                    comptime if CONVERT_A:
-                                        for s in range(steps):
-                                            _amx_k_step[NT=True](
-                                                ablk + s * 32, 16 * kc, 2 * kc,
-                                                bpg + s * 512, half, two_tall, two_wide, ablk,
-                                            )
-                                    else:
-                                        if pack_a:
-                                            for s in range(steps):
-                                                _amx_k_step[NT=True](
-                                                    ablk + s * 32, 16 * kc, 2 * kc,
-                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                var kf = False
+                                comptime if not CONVERT_A:
+                                    comptime if not NT:
+                                        kf = nt and num_kblocks > 1
+                                        if kf:
+                                            if g != g_lo:
+                                                _amx_k_run(
+                                                    ablk, 512, 64, 1024, bpg, half,
+                                                    0, steps, two_tall, two_wide, nt,
+                                                    False, ablk,
                                                 )
-                                        elif padded_block:
-                                            for s in range(steps):
-                                                _amx_k_step[NT=True](
-                                                    mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
-                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
+                                            elif padded_block:
+                                                _amx_k_run(
+                                                    mt_buf + k0, 16 * kp, 2 * kp, 32, bpg,
+                                                    half, 0, steps, two_tall, two_wide,
+                                                    nt, True, ablk,
                                                 )
-                                        else:
-                                            for s in range(src_steps):
-                                                _amx_k_step[NT=True](
-                                                    a_view.addr(i0, k0 + s * 32),
-                                                    16 * a_view.stride,
-                                                    a_stride, bpg + s * 512, half,
-                                                    two_tall, two_wide, ablk,
-                                                )
-                                            if src_steps < steps:
-                                                _amx_k_step[NT=True](
-                                                    kt, 512, 64, bpg + src_steps * 512,
-                                                    half, two_tall, two_wide, ablk,
-                                                )
-
+                                            else:
+                                                for s in range(src_steps):
+                                                    _amx_k_step[NT=True, FUSE=True, ANT=True](
+                                                        a_view.addr(i0, k0 + s * 32),
+                                                        16 * a_view.stride, a_stride,
+                                                        bpg + s * 512, half,
+                                                        two_tall, two_wide, ablk + s * 1024,
+                                                    )
+                                                if src_steps < steps:
+                                                    _amx_k_run(
+                                                        kt + (0 - src_steps * 32), 512, 64, 32,
+                                                        bpg, half, src_steps, steps,
+                                                        two_tall, two_wide, nt, True, ablk,
+                                                    )
+                                if kf:
+                                    pass
                                 else:
-                                    comptime if CONVERT_A:
-                                        for s in range(steps):
-                                            _amx_k_step(
-                                                ablk + s * 32, 16 * kc, 2 * kc,
-                                                bpg + s * 512, half, two_tall, two_wide, ablk,
-                                            )
-                                    else:
-                                        if pack_a:
-                                            for s in range(steps):
-                                                _amx_k_step(
-                                                    ablk + s * 32, 16 * kc, 2 * kc,
-                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
-                                                )
-                                        elif padded_block:
-                                            for s in range(steps):
-                                                _amx_k_step(
-                                                    mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
-                                                    bpg + s * 512, half, two_tall, two_wide, ablk,
-                                                )
-                                        else:
-                                            for s in range(src_steps):
-                                                _amx_k_step(
-                                                    a_view.addr(i0, k0 + s * 32),
-                                                    16 * a_view.stride,
-                                                    a_stride, bpg + s * 512, half,
-                                                    two_tall, two_wide, ablk,
-                                                )
-                                            if src_steps < steps:
-                                                _amx_k_step(
-                                                    kt, 512, 64, bpg + src_steps * 512,
-                                                    half, two_tall, two_wide, ablk,
-                                                )
+                                  comptime if NT:
+                                      comptime if CONVERT_A:
+                                          for s in range(steps):
+                                              _amx_k_step[NT=True](
+                                                  ablk + s * 32, 16 * kc, 2 * kc,
+                                                  bpg + s * 512, half, two_tall, two_wide, ablk,
+                                              )
+                                      else:
+                                          if pack_a:
+                                              for s in range(steps):
+                                                  _amx_k_step[NT=True](
+                                                      ablk + s * 32, 16 * kc, 2 * kc,
+                                                      bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                  )
+                                          elif padded_block:
+                                              for s in range(steps):
+                                                  _amx_k_step[NT=True](
+                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                  )
+                                          else:
+                                              for s in range(src_steps):
+                                                  _amx_k_step[NT=True](
+                                                      a_view.addr(i0, k0 + s * 32),
+                                                      16 * a_view.stride,
+                                                      a_stride, bpg + s * 512, half,
+                                                      two_tall, two_wide, ablk,
+                                                  )
+                                              if src_steps < steps:
+                                                  _amx_k_step[NT=True](
+                                                      kt, 512, 64, bpg + src_steps * 512,
+                                                      half, two_tall, two_wide, ablk,
+                                                  )
+
+                                  else:
+                                      comptime if CONVERT_A:
+                                          for s in range(steps):
+                                              _amx_k_step(
+                                                  ablk + s * 32, 16 * kc, 2 * kc,
+                                                  bpg + s * 512, half, two_tall, two_wide, ablk,
+                                              )
+                                      else:
+                                          if pack_a:
+                                              for s in range(steps):
+                                                  _amx_k_step(
+                                                      ablk + s * 32, 16 * kc, 2 * kc,
+                                                      bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                  )
+                                          elif padded_block:
+                                              for s in range(steps):
+                                                  _amx_k_step(
+                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      bpg + s * 512, half, two_tall, two_wide, ablk,
+                                                  )
+                                          else:
+                                              for s in range(src_steps):
+                                                  _amx_k_step(
+                                                      a_view.addr(i0, k0 + s * 32),
+                                                      16 * a_view.stride,
+                                                      a_stride, bpg + s * 512, half,
+                                                      two_tall, two_wide, ablk,
+                                                  )
+                                              if src_steps < steps:
+                                                  _amx_k_step(
+                                                      kt, 512, 64, bpg + src_steps * 512,
+                                                      half, two_tall, two_wide, ablk,
+                                                  )
 
                                 # Ask for the C lines this block is about to
                                 # write while the last tile products finish.
