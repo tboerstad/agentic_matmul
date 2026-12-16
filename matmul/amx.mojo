@@ -1282,6 +1282,20 @@ def amx_bf16_gemm_geo[
     # Prefetch the C lines of a block for write once C is too big to stay in
     # the L2s between calls.
     var pf_c = m * n * size_of[Scalar[dtype]]() >= (1 << 20)
+    # A shallow K leaves no K sweep to hide the C lines' arrival behind, and
+    # when a C row is not a whole number of lines every 64-byte row store
+    # straddles two of them. From 128 KB of C (past the L1) the prefetch
+    # then pays: 653x238x84 1.11-1.24x, 597x450x140 1.05-1.08x, 600x494x120
+    # 1.09x, 333x333x130 1.05x on a 4-core Granite Rapids. With whole-line
+    # rows it lost (1024x256x64 0.94x, 256x256x96 0.92x), and past K 160 too
+    # (sq300 0.95x).
+    comptime if dtype == DType.bfloat16 or dtype == DType.float16:
+        if (
+            k <= 160
+            and (n * 2) % 64 != 0
+            and m * n * 2 >= (1 << 17)
+        ):
+            pf_c = True
     var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
