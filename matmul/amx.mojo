@@ -1181,6 +1181,27 @@ def _amx_tile_dtype[dtype: DType]() -> DType:
     return DType.bfloat16
 
 
+def _amx_split_2d(
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """Whether 4 workers split C two by two (row halves times column halves)
+    in place of the column split, which leaves some workers a whole j-tile
+    more than others when the j-tiles do not divide by 4 (sq320: 10 j-tiles
+    go 3/3/2/2). Two by two, the largest share must be at least a tenth
+    smaller than under the column split."""
+    if split_m or num_workers != 4 or mblocks < 2 or num_j_tiles < 2:
+        return False
+    if num_j_tiles > 24:
+        return False
+    # Each worker packs half of B in place of a quarter, which smaller
+    # products do not pay back.
+    if mblocks * num_j_tiles * k < 48000:
+        return False
+    var one_d = ceildiv(num_j_tiles, 4) * mblocks
+    var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
+    return two_d * 10 <= one_d * 9
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -1312,6 +1333,8 @@ def amx_bf16_gemm_geo[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
+    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+        per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
     # every tile load straddles two lines: a K step took 84 ns at the
@@ -1549,6 +1572,13 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
+    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+        var wr = worker_id // 2
+        var wc = worker_id % 2
+        jt0 = (wc * num_j_tiles) // 2
+        jt1 = ((wc + 1) * num_j_tiles) // 2
+        mb0 = (wr * mblocks) // 2
+        mb1 = ((wr + 1) * mblocks) // 2
     if jt0 >= num_j_tiles or mb0 >= mblocks:
         return
     if m_rem > 0 and pad_in_worker and mb1 == mblocks:
