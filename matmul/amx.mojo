@@ -1186,6 +1186,73 @@ comptime _AMX_PACK_A_MIN_TILES = 8
 comptime _AMX_PACK_A_MAX_K = 1024
 
 
+def _amx_ks_geometry(k: Int, ks: Int) -> Tuple[Int, Int]:
+    """The K block depth and the j-tiles per group inside one slice of a
+    K split into `ks` slices: the whole slice as one K block (swept in
+    pieces), and as many j-tiles of packed B as fit 5/8 of the L2."""
+    var l2 = l2_cache_size()
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    var kslice = 32 * ceildiv(ceildiv(k, 32), ks)
+    return (kslice, max(2, ((5 * l2_eff) // 8) // (kslice * 64)))
+
+
+def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
+    """How many K slices a bf16 or f16 shape is split into, one per worker
+    (0: no K split). PROTOTYPE gate, measured on a 4-core
+    Granite Rapids (48 KB L1D, 2 MB L2), f16 unless noted, against the row
+    or column split of the same build:
+
+      * One slice per worker when K is past the single K block (3072 on a
+        2 MB L2), where the sweep otherwise runs 2048-deep K blocks without
+        pieces: 1.05-1.3x with K a multiple of 32 (2048x1024x4096 1.16x,
+        1024x1024x8192 1.1x), 1.2-1.7x with a ragged K (334x384x6690
+        1.2-1.5x, 300x300x5000 1.4-1.5x, 1000x700x5000 1.15x). bf16
+        1.0-1.4x.
+      * Also for a ragged K (not a multiple of 32) from 2560: 1.1-1.4x
+        (475x345x2643 1.23x). With whole 32-deep steps K = 2304-3072 was
+        level or lost (384x512x2656 0.97x, 1024x512x2560 0.89x).
+      * A slice deeper than about 2300 gives the gain back (334x384x12288
+        1.0x, 512x512x10000 0.95x, 1024x512x12000 0.82x, 334x384x24000
+        0.81x), so K stops where 9 j-tiles of a slice's packed B no longer
+        fit 5/8 of the L2.
+      * Not taken: two slices, each split by columns between two workers,
+        for a ragged K from 1537 to 2559 (`ks_req` = workers / 2 runs it).
+        Back to back it read 1.0-1.2x (334x1000x1559 1.23x, 240x1000x1559
+        1.18x, 240x1717x1559 0.94-0.99x), but alternated with a small
+        shape it was level or lost (334x1000x1559 0.96x, 240x1000x1559
+        0.9x). Four slices were level there, and at K <= 1536, where the
+        plain sweep already runs in pieces, both lost (334x1000x1500
+        0.97x, 1000x1717x1300 0.84x).
+      * A small call right after a K split call runs 8-20% slower than
+        after the plain sweep of the same shape (300x300x300 after
+        2048x1024x4096 0.87x, 256x256x256 after 334x384x6690 0.88x): a
+        few microseconds against the tens the K split call saves.
+      * N under 224 lost on a tall M (2048x128x4096 0.93x, 2048x192x4096
+        0.94-0.97x), and a C past about 2.5 M elements, whose partials are
+        four times that in f32, was level or lost (2048x2048x8192 0.95x).
+    """
+    var workers = _amx_workers[dtype](m, n, k)
+    if workers < 2 or workers != num_physical_cores():
+        return 0
+    if n < 224 or m < 64 or m * n > (5 << 19):
+        return 0
+    # On Emerald Rapids in its slow AMX state (~1.5 TF) the split lost past
+    # about 320 rows or columns and on whole 32-deep K steps (128x512x4096
+    # 0.88x, 512x512x4096 0.88x, 334x384x6690 0.91x, 1600x1600x3000 0.91x),
+    # and held at 300 rows with a ragged K (300x300x5000 1.07x,
+    # 300x224x5000 1.08x), so it is kept to that band.
+    if m > 320 or n > 320 or k % 32 == 0:
+        return 0
+    var l2 = l2_cache_size()
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    var kslice = 32 * ceildiv(ceildiv(k, 32), workers)
+    if kslice * 64 * 9 > (5 * l2_eff) // 8:
+        return 0
+    if _amx_geometry(k)[0] < k or (k >= 2560 and k % 32 != 0):
+        return workers
+    return 0
+
+
 def _amx_tile_dtype[dtype: DType]() -> DType:
     """The dtype the tiles multiply in: bf16 for bf16 and for f32 (the FAST
     precision mode rounds f32 inputs to bf16), f16 for f16."""
@@ -1233,6 +1300,13 @@ def amx_bf16_gemm[
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
     # 512^3 1.2x, 1024^3 1.15x, 2163x524x1433 1.16x; K 2048 shapes level).
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
+        var ks = _amx_ks_slices[dtype](a.rows, b.cols, a.cols)
+        if ks > 1:
+            var kg = _amx_ks_geometry(a.cols, ks)
+            amx_bf16_gemm_geo(
+                c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0
+            )
+            return
         var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
         var piece = g[3]
         # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
@@ -1291,8 +1365,15 @@ def amx_bf16_gemm_geo[
     workers_req: Int = 0,
     piece_req: Int = 0,
     nt_req: Int = 0,
+    ks_req: Int = 0,
+    ks_rows: Int = 0,
 ):
-    """`amx_bf16_gemm` at an explicit geometry (see `_amx_geometry`): K
+    """`ks_req` > 1 splits K into that many slices, one per worker (or per
+    `workers / ks_req` workers, which then split the columns, or the rows
+    with `ks_rows` = 1); the other geometry arguments then apply within a
+    slice. See `_amx_ks_worker`.
+
+    `amx_bf16_gemm` at an explicit geometry (see `_amx_geometry`): K
     blocks of `kc_req` (rounded up to a multiple of 32, at least 32), groups
     of `group_req` j-tiles, M blocks of `mbb_req` 32-row A blocks, on
     `workers_req` threads (0 or less picks the count from the shape). Public
@@ -1327,6 +1408,17 @@ def amx_bf16_gemm_geo[
     if num_workers <= 0:
         num_workers = _amx_workers[TDT](m, n, k)
     var split_m = num_workers > 1 and _amx_split_m[TDT](m, n, k, num_workers)
+    # The K split: `ks` slices, each swept by `parts` workers.
+    var ks = 0
+    comptime if TDT == dtype:
+        if (
+            ks_req > 1 and num_workers % ks_req == 0 and n >= 16
+            and ceildiv(k, 32) >= ks_req
+        ):
+            ks = ks_req
+    var parts = num_workers // ks if ks > 0 else num_workers
+    if ks > 0:
+        split_m = ks_rows == 1 and parts > 1
     # Tall M, shallow K, all of B packed within 5/8 of the L2: split the rows
     # and let every worker pack the whole B as one group (see
     # `_amx_rows_own_c`).
@@ -1335,6 +1427,8 @@ def amx_bf16_gemm_geo[
         rows_own_c = (
             num_workers > 1 and _amx_rows_own_c(m, n, k, num_workers)
         )
+    if ks > 0:
+        rows_own_c = False
     if rows_own_c:
         split_m = True
     # Prefetch the C lines of a block for write once C is too big to stay in
@@ -1354,7 +1448,7 @@ def amx_bf16_gemm_geo[
             and m * n * 2 >= (1 << 17)
         ):
             pf_c = True
-    var per = num_j_tiles if split_m else ceildiv(num_j_tiles, num_workers)
+    var per = num_j_tiles if split_m else ceildiv(num_j_tiles, parts)
     # K rounded up to whole 32-deep steps: the K blocks and the packed B
     # cover the padded depth, and the one partial step (k % 32 columns) reads
     # A from a zero-padded copy.
@@ -1364,13 +1458,16 @@ def amx_bf16_gemm_geo[
     # needs neither the padded A tail nor the K tail.
     comptime CONVERT_A = TDT != dtype
     var k_rem = 0 if CONVERT_A else k % 32
-    var kc_len = min(32 * max(1, ceildiv(kc_req, 32)), kp)
-    var num_kblocks = ceildiv(kp, kc_len)
+    # Under the K split the K blocks are per slice: size them for the
+    # longest slice.
+    var kp_blk = 32 * ceildiv(ceildiv(k, 32), ks) if ks > 0 else kp
+    var kc_len = min(32 * max(1, ceildiv(kc_req, 32)), kp_blk)
+    var num_kblocks = ceildiv(kp_blk, kc_len)
     # A in 32-row blocks. A partial last block (m % 32 rows) is copied once
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
-    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if ks == 0 and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
         per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
@@ -1419,7 +1516,7 @@ def amx_bf16_gemm_geo[
         # (4096x512x1024 1.30x, 1000x300x1300 1.51x) and N past 1024.
         var f16_ok = True
         comptime if TDT == DType.float16:
-            f16_ok = split_m or n > 1024 or (n % 32 != 0 and per >= 4)
+            f16_ok = ks > 0 or split_m or n > 1024 or (n % 32 != 0 and per >= 4)
         if piece_req > 0 and num_kblocks == 1 and group >= 2 and f16_ok:
             np = ceildiv(kc_len // 32, piece_req)
     var pieces = np > 1
@@ -1468,6 +1565,15 @@ def amx_bf16_gemm_geo[
         bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
     var mt_elems = 32 * kp if m_rem > 0 else 0
+    # K split: a padded A tail per worker, of its own slice, and one f32
+    # partial of C per slice, padded to whole 32x32 blocks. The extra 16
+    # columns keep the rows of a partial off a common 4 KB offset.
+    if ks > 0:
+        mt_elems = num_workers * 32 * kp_blk if m_rem > 0 else 0
+    var ks_stride = 32 * num_j_tiles
+    if (ks_stride * 4) % 4096 == 0:
+        ks_stride += 16
+    var ks_bytes = ks * 32 * mblocks * ks_stride * 4
     var kfuse = False
     comptime if not CONVERT_A:
         kfuse = (
@@ -1486,7 +1592,7 @@ def amx_bf16_gemm_geo[
     # when the split is static.
     var ngroups = ceildiv(per, group)
     var chunk = 0
-    if split_m and num_kblocks == 1 and num_workers > 1:
+    if split_m and num_kblocks == 1 and num_workers > 1 and ks == 0:
         chunk = 1
     var ctr_bytes = 64 * (num_workers * ngroups + 1) if chunk > 0 else 0
     var body_bytes = (
@@ -1494,17 +1600,33 @@ def amx_bf16_gemm_geo[
         + 2 * mt_elems
         + 2 * num_workers * ac_per_worker
     )
+    body_bytes = (body_bytes + 63) & ~63
+    # The partials sit 2 MB past the rest: right behind it, they covered the
+    # accumulator scratch of the next small call, whose workers then read
+    # lines that the worker of slice 0 wrote (f16 300x1000x288 right after
+    # 334x384x6690 0.82-0.85x).
+    # The workspace must cover that 2 MB gap as well: sized as body plus
+    # partials alone, the partials ran up to 2 MB past its end and wrote
+    # over the caller's A or B (Emerald Rapids, bf16 334x384x6690).
+    var ks_off = body_bytes + ((2 << 20) if ks > 0 else 0)
+    body_bytes = ks_off + ks_bytes
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
     # sweep keeps the ordinary one (see `Scratch`). The deep-K route keeps
     # the ordinary one too: on the huge one the next small call found its
     # own buffers cold (Emerald Rapids, bf16 256x256x256 after
     # 512x4096x4096 0.74-0.90x, 192x192x192 after it 0.79-0.91x; on the
     # ordinary one level), while the route itself kept most of its gain.
+    # The K split takes the huge one (in the ordinary one 334x384x6690 f16
+    # ran 1.13x instead of 1.3x, 4096x512x5000 1.03x instead of 1.25x), with
+    # its partials 2 MB past the rest (see above).
+    var ks_skip = 0
     var scratch = Scratch(
-        body_bytes + ctr_bytes,
-        huge=pieces or (nt_req == 1 and num_kblocks == 1),
+        ks_skip + body_bytes + ctr_bytes,
+        huge=pieces or (nt_req == 1 and num_kblocks == 1) or ks > 0,
     )
-    var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
+    var sbase = scratch.ptr + ks_skip
+    var ks_c = (sbase + ks_off).unsafe_bitcast[Float32]()
+    var bp_buf = sbase.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
     var mt_buf = kt_buf + num_workers * 1024
     var sc_buf = (mt_buf + mt_elems).unsafe_bitcast[Float32]()
@@ -1515,7 +1637,7 @@ def amx_bf16_gemm_geo[
     # With claimed chunks any worker may reach the last block first, so the
     # caller pads it.
     var pad_in_worker = split_m and chunk == 0
-    var ctr = (scratch.ptr + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
+    var ctr = (sbase + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
     for w in range(num_workers if chunk > 0 else 0):
         for gi in range(ngroups):
             var tiles_gi = min(group, num_j_tiles - gi * group)
@@ -1534,26 +1656,47 @@ def amx_bf16_gemm_geo[
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
             sc_per_worker, pf_c, pack_sub, False, ctr_a, ngroups, chunk,
-            1, nt_req == 1, 0,
+            1, nt_req == 1, 0, 0, ks_c, 0,
         )
     else:
         # TDT is dtype here; the bitcasts only restate that for the parser.
         var bp_d = bp_buf.unsafe_bitcast[Scalar[dtype]]()
         var kt_d = kt_buf.unsafe_bitcast[Scalar[dtype]]()
         var mt_d = mt_buf.unsafe_bitcast[Scalar[dtype]]()
-        if m_rem > 0 and not pad_in_worker:
+        if m_rem > 0 and not pad_in_worker and ks == 0:
             _amx_pad_a_tail(a_view, mt_d, kp)
         # Mode 2: K pieces; 1: tileloaddt1 for B over a single K block;
         # 0: the plain sweep.
         var mode = 2 if pieces else (1 if (nt_req == 1 and num_kblocks == 1) else 0)
-        _amx_sweep(
-            c_view, a_view, b_view, b_view,
-            ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
-            pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
-            split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-            tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
-            ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1), mode,
-        )
+        if ks > 0:
+            # The slices, then the sum of their partials.
+            _amx_sweep(
+                c_view, a_view, b_view, b_view,
+                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                mode + 3, ks, ks_c, ks_stride,
+            )
+            _amx_sweep(
+                c_view, a_view, b_view, b_view,
+                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                ctr_a, ngroups, chunk, np, False, 6, ks, ks_c, ks_stride,
+            )
+        else:
+            _amx_sweep(
+                c_view, a_view, b_view, b_view,
+                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                mode, 0, ks_c, 0,
+            )
     scratch.release()
     # Only calls past 2^21, the smallest the recency rule threads: the
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
@@ -1574,6 +1717,7 @@ def _amx_sweep_worker[
     CONVERT_A: Bool = False,
     NT: Bool = False,
     PIECES: Bool = False,
+    KS: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -1612,8 +1756,17 @@ def _amx_sweep_worker[
     np: Int,
     nt: Bool,
     worker_id: Int,
+    slot: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
 ):
-    """One worker of `_amx_sweep` (see there), specialized per mode."""
+    """One worker of `_amx_sweep` (see there), specialized per mode.
+
+    `slot` picks the worker's private buffers (the worker id, except under
+    the K split, where `worker_id` is the column part and several slices
+    share a part id). With KS the finished accumulator tiles are not
+    narrowed into C: they are stored as f32 straight into the slice's
+    partial at `ks_c`, rows `ks_stride` floats apart (see `_amx_ks_worker`)."""
     # Balanced column ranges: no worker more than one j-tile ahead
     # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
     var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -1623,7 +1776,7 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
-    if _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if not KS and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
         var wr = worker_id // 2
         var wc = worker_id % 2
         jt0 = (wc * num_j_tiles) // 2
@@ -1635,10 +1788,10 @@ def _amx_sweep_worker[
     if m_rem > 0 and pad_in_worker and mb1 == mblocks:
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
-    var bp = bp_buf + worker_id * bp_per_worker
-    var kt = kt_buf + worker_id * 1024
-    var sc = sc_buf + worker_id * sc_per_worker
-    var ablk = ac_buf + worker_id * 32 * kc_len
+    var bp = bp_buf + slot * bp_per_worker
+    var kt = kt_buf + slot * 1024
+    var sc = sc_buf + slot * sc_per_worker
+    var ablk = ac_buf + slot * 32 * kc_len
     var a_stride = a_view.stride * 2  # bytes per A row
     var half = tile_elems // 2  # bf16 elements per packed 16-column panel
 
@@ -1832,6 +1985,16 @@ def _amx_sweep_worker[
                                                 _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
                                             # Park the f32 tiles in the scratch; after the
                                             # last K block narrow them to the bf16 C.
+                                            comptime if KS:
+                                                if lastp:
+                                                    var pc0 = ks_c + i0 * ks_stride + j0
+                                                    _tile_store[0](pc0, 4 * ks_stride)
+                                                    _tile_store[1](pc0 + 16, 4 * ks_stride)
+                                                    _tile_store[2](pc0 + 16 * ks_stride, 4 * ks_stride)
+                                                    _tile_store[3](
+                                                        pc0 + 16 * ks_stride + 16, 4 * ks_stride
+                                                    )
+                                                    continue
                                             _tile_store[0](scg, 64)
                                             _tile_store[1](scg + 256, 64)
                                             _tile_store[2](scg + 512, 64)
@@ -1994,6 +2157,16 @@ def _amx_sweep_worker[
                                     _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
                                 # Park the f32 tiles in the scratch; after the
                                 # last K block narrow them to the bf16 C.
+                                comptime if KS:
+                                    if last:
+                                        var pc0 = ks_c + i0 * ks_stride + j0
+                                        _tile_store[0](pc0, 4 * ks_stride)
+                                        _tile_store[1](pc0 + 16, 4 * ks_stride)
+                                        _tile_store[2](pc0 + 16 * ks_stride, 4 * ks_stride)
+                                        _tile_store[3](
+                                            pc0 + 16 * ks_stride + 16, 4 * ks_stride
+                                        )
+                                        continue
                                 _tile_store[0](scg, 64)
                                 _tile_store[1](scg + 256, 64)
                                 _tile_store[2](scg + 512, 64)
@@ -2022,6 +2195,204 @@ def _amx_sweep_worker[
 
     _amx_release()
 
+
+
+@always_inline
+def _amx_ks_reduce[
+    dtype: DType, c_org: MutOrigin
+](
+    c_view: Tile[dtype, c_org],
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+    ks: Int,
+    part_rows: Int,
+    m: Int,
+    n: Int,
+    num_workers: Int,
+    worker_id: Int,
+):
+    """Sum the `ks` f32 partials of the K split over this worker's band of
+    C rows and round the sums to the storage dtype. Partial s starts
+    `part_rows * ks_stride` floats after partial s - 1. Needs n >= 16: the
+    last columns are redone as one overlapping 16-lane vector."""
+    var r0 = (worker_id * m) // num_workers
+    var r1 = ((worker_id + 1) * m) // num_workers
+    var plane = part_rows * ks_stride
+    for r in range(r0, r1):
+        var src = ks_c + r * ks_stride
+        var dst = c_view.addr(r, 0)
+        var j = 0
+        while j < n:
+            if j + 16 > n:
+                j = n - 16
+            var v = (src + j).unsafe_load[width=16]()
+            for s in range(1, ks):
+                v += (src + s * plane + j).unsafe_load[width=16]()
+            (dst + j).unsafe_store(offset=0, val=v.cast[dtype]())
+            j += 16
+
+
+@always_inline
+def _amx_ks_worker[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    NT: Bool = False,
+    PIECES: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+    ks: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+):
+    """One worker of the K split. The `num_workers` workers form `ks` K
+    slices times `num_workers / ks` parts (column ranges, or row ranges with
+    `split_m`). Worker w takes slice w % ks: the 32-deep K steps
+    S * s / ks .. S * (s + 1) / ks of the S steps of the padded K. It runs
+    the ordinary sweep on that slice of A (columns) and B (rows) with its own
+    packed B, and leaves the f32 sums of its part of C in the slice's
+    partial; `_amx_ks_reduce` then adds the partials up. Here `kp` is the
+    padded depth of the longest slice and `mt_buf` holds one padded A tail
+    of that depth per worker."""
+    var sl = worker_id % ks
+    var part = worker_id // ks
+    var steps_all = ceildiv(k, 32)
+    var s_lo = (sl * steps_all) // ks
+    var s_hi = ((sl + 1) * steps_all) // ks
+    var kofs = 32 * s_lo
+    var kp_s = 32 * (s_hi - s_lo)
+    var cols_s = min(k, 32 * s_hi) - kofs
+    var a_sub = Tile(a_view.ptr + kofs, a_view.rows, cols_s, a_view.stride)
+    var b_sub = Tile(
+        b_view.ptr + kofs * b_view.stride, cols_s, b_view.cols, b_view.stride
+    )
+    _amx_sweep_worker[KS=True, NT=NT, PIECES=PIECES](
+        c_view, a_sub, b_sub, b_sub, ac_buf, bp_buf, kt_buf,
+        mt_buf + worker_id * 32 * (32 * ceildiv(steps_all, ks)), sc_buf, True, m, n, cols_s, kp_s,
+        k_rem if sl == ks - 1 else 0, m_rem, num_j_tiles, per, split_m,
+        num_workers // ks, group, mbb, mblocks, kc_len,
+        ceildiv(kp_s, kc_len), tile_elems, bp_per_worker, sc_per_worker,
+        False, pack_sub, pack_a, ctr, ngroups, 0, np, nt, part, worker_id,
+        ks_c + sl * (32 * mblocks * ks_stride), ks_stride,
+    )
+
+
+@no_inline
+def _amx_ks_dispatch[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    mode: Int,
+    ks: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+    worker_id: Int,
+):
+    """One worker of the K split's two parallel passes. Modes 3 to 5 sweep
+    one K slice into an f32 partial (plain, hinted B loads, pieces), mode 6
+    sums the partials into C. Called from `_amx_sweep`'s closure, so the
+    pool sees one closure type for every mode (a second type made the
+    helpers respawn whenever a K split call followed a plain one: f16
+    300x300x300 0.52x right after 300x300x5000). Not inlined there: with
+    these sweep copies in the closure body the plain sweep ran slower (f16
+    475x1717x1559 0.92x)."""
+    if mode == 6:
+        _amx_ks_reduce(
+            c_view, ks_c, ks_stride, ks, 32 * mblocks, m, n,
+            num_workers, worker_id,
+        )
+    elif mode == 5:
+        _amx_ks_worker[PIECES=True](
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+        )
+    elif mode == 4:
+        _amx_ks_worker[NT=True](
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+        )
+    else:
+        _amx_ks_worker(
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+        )
 
 
 def _amx_sweep[
@@ -2071,6 +2442,9 @@ def _amx_sweep[
     np: Int,
     nt: Bool,
     mode: Int,
+    ks: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
@@ -2094,27 +2468,31 @@ def _amx_sweep[
     slow or starts late. Every worker packs the whole group anyway under the
     row split, so any worker can run any unit."""
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk, imm np, imm nt, imm mode}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk, imm np, imm nt, imm mode, imm ks, imm ks_c, imm ks_stride}:
         # One closure type for every mode: the fork_join pool keeps its
         # helpers per closure type, and switching types between calls
         # (a pieces shape, then a plain one) made the next calls respawn
         # them (653x238x84 0.84x right after 256x1024x800).
         comptime if CONVERT_A:
             _amx_sweep_worker[CONVERT_A=True](
-                c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
             )
         else:
-            if mode == 2:
+            if mode >= 3:
+                _amx_ks_dispatch(
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, mode, ks, ks_c, ks_stride, worker_id,
+                )
+            elif mode == 2:
                 _amx_sweep_worker[PIECES=True](
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             elif mode == 1:
                 _amx_sweep_worker[NT=True](
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
                 _amx_sweep_worker(
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
 
     fork_join(worker, num_workers)
