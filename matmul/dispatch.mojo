@@ -1605,10 +1605,18 @@ def matmul_dispatch[
     # 256x16x64 2.6-2.8x, 64x80x100 2.2x, 133x71x30 2.1x, 64x64x64 1.7x,
     # 40x200x33 1.4-1.5x; right after an f32 300^3 call 1.0-1.7x. Cold (one
     # call per 20 ms) it stays serial and reads level; the ask itself costs
-    # ~0.4 us there (see static_slots.mojo).
+    # ~0.4 us there (see static_slots.mojo). From 48 rows on a ragged N it
+    # runs down to 2^17, as f32 does: 64x40x64 1.31-1.45x, 48x100x40
+    # 1.35x, 80x50x40 1.35x, 100x40x40 1.23-1.33x, 50x50x60 1.3x,
+    # 133x71x18 1.25x; after the f32 call 1.02-1.18x. On whole vectors
+    # (64x64x32) and under 48 rows (32x64x64) the serial tile is faster.
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
         var mnk_h = m * n * k
-        if m >= 32 and (1 << 18) <= mnk_h < (1 << 19) and pool_is_warm():
+        if (
+            (1 << 17) <= mnk_h < (1 << 19)
+            and m >= (32 if mnk_h >= (1 << 18) else (48 if n % 16 != 0 else Int.MAX))
+            and pool_is_warm()
+        ):
             nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
             return
 
