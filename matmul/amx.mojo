@@ -1346,7 +1346,17 @@ def amx_bf16_gemm[
     in a pre-pass, B as it packs), the products accumulate in f32, and C
     stays f32, like torch.set_float32_matmul_precision("medium")."""
     if _amx_thin_m(a.rows, b.cols, a.cols):
-        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
+        # f16 loads the packed B with tileloaddt1 unless B rows are a whole
+        # number of 4 KB pages apart (Granite Rapids, 4 cores, in one
+        # process: 10x2847x2721 1.25x, 16x2847x2721 1.3x, 16x11008x2048
+        # 1.3x, 32x2847x2721 1.27x, 8x3000x3000 1.28x, 12x5000x3000 1.19x,
+        # 20x6000x2500 1.22x, 16x4000x4000 1.14x; 10x2048x2048 level, and
+        # N = 4096 lost: 16x4096x4096 0.83-0.89x, 10x4096x4096 0.87x).
+        var nt = 0
+        comptime if dtype == DType.float16:
+            if (b.cols * 2) % 4096 != 0:
+                nt = 1
+        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64, 0, 0, nt)
         return
     # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
