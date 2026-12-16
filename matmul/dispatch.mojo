@@ -982,23 +982,29 @@ def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     2-7 row band replaces threaded cascade routes and read level or ahead
     cold (4x64x2100 1.1x, 2x130x2100 1.3x, 6x128x1000 1.2x, 6x17x6000
     0.9x)."""
-    if ceildiv(k, 64) < num_physical_cores():
+    # Shape tests first: num_physical_cores() is a runtime query that cost
+    # a cold call (one per 20 ms) 2-3 us when it ran ahead of them on every
+    # bf16 shape (64x64x64 0.83x, 128x72x32 0.85x).
+    if k < 1000 or m >= 32:
         return False
+    var ok: Bool
     if (
         ((m == 2 and n >= 32 and (n >= 48 or k * n > 262144)) or 9 <= m <= 20)
         and k >= 4000
         and (n <= 64 or (n <= 85 and k >= 7000))
     ):
-        return True
-    if k < 1000 or m * n * k < (1 << 19):
-        return False
-    if 2 <= m <= 8:
-        return n <= 320
-    if m <= 14:
-        return n <= 96 or (n <= 128 and k <= 4000)
-    if m <= 24:
-        return n <= 96 and k >= 2000
-    return m <= 31 and n <= 64 and k >= 4000
+        ok = True
+    elif m * n * k < (1 << 19):
+        ok = False
+    elif 2 <= m <= 8:
+        ok = n <= 320
+    elif m <= 14:
+        ok = n <= 96 or (n <= 128 and k <= 4000)
+    elif m <= 24:
+        ok = n <= 96 and k >= 2000
+    else:
+        ok = n <= 64 and k >= 4000
+    return ok and ceildiv(k, 64) >= num_physical_cores()
 
 
 def matmul_dispatch[
