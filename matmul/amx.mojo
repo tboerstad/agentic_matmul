@@ -1444,8 +1444,11 @@ def amx_bf16_gemm_geo[
     # accumulator scratch of the next small call, whose workers then read
     # lines that the worker of slice 0 wrote (f16 300x1000x288 right after
     # 334x384x6690 0.82-0.85x).
+    # The workspace must cover that 2 MB gap as well: sized as body plus
+    # partials alone, the partials ran up to 2 MB past its end and wrote
+    # over the caller's A or B (Emerald Rapids, bf16 334x384x6690).
     var ks_off = body_bytes + ((2 << 20) if ks > 0 else 0)
-    body_bytes += ks_bytes
+    body_bytes = ks_off + ks_bytes
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
     # sweep keeps the ordinary one (see `Scratch`). The K split takes the
     # huge one too (in the ordinary one 334x384x6690 f16 ran 1.13x instead
