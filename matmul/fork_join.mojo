@@ -150,9 +150,13 @@ struct _Shared(Movable):
     var spin_ns: Int
     # When the last AMX GEMM returned (see `amx_recent`).
     var last_amx: Int
+    # When the last AMX GEMM under 2^23 multiply-adds returned, 0 after a
+    # larger one (see `amx_recent_small`).
+    var last_small_amx: Int
 
     def __init__(out self):
         self.last_amx = 0
+        self.last_small_amx = 0
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
         var c = unsafe_alloc[Int64](48, alignment=64)
         for i in range(48):
@@ -228,12 +232,28 @@ def _spin_slot_slow() -> Int:
         return 1
 
 
-def amx_stamp():
-    """Record that an AMX GEMM just finished on this process."""
+def amx_stamp(mnk: Int):
+    """Record that an AMX GEMM of `mnk` multiply-adds just finished on this
+    process."""
     try:
-        _shared()[].last_amx = perf_counter_ns()
+        var sh = _shared()
+        var now = perf_counter_ns()
+        sh[].last_amx = now
+        sh[].last_small_amx = now if mnk < (1 << 23) else 0
     except:
         pass
+
+
+def amx_recent_small(window_ns: Int) -> Bool:
+    """Whether the last AMX GEMM was under 2^23 multiply-adds and finished
+    within `window_ns`. Right after a large call the helpers are still
+    leaving their shares and their caches hold its data, and a small call
+    spread over them read 0.46-0.57x of serial (128x128x96 after
+    512x4096x4096, 64x64x256 after 512x2048x11008)."""
+    try:
+        return perf_counter_ns() - _shared()[].last_small_amx < window_ns
+    except:
+        return False
 
 
 def amx_recent(window_ns: Int) -> Bool:

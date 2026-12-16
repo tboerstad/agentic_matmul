@@ -94,7 +94,13 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
+from matmul.fork_join import (
+    fork_join,
+    pool_is_warm,
+    amx_recent,
+    amx_recent_small,
+    amx_stamp,
+)
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import SLOT_AMX_BF16, SLOT_AMX_FP16, static_slots
@@ -707,7 +713,7 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         # itself, and a second ask in the same call would find it warm.
         if m * n * k <= (1 << 22) and not (
             (
-                (m * n * k > (1 << 21) and m >= 32)
+                (m * n * k > (1 << 21) and m >= 32 and amx_recent(60_000))
                 # From 2^20 at 64+ rows when the last j-tile has at least 16
                 # live columns (Emerald Rapids, 4 cores, warm: 64x512x32
                 # 2.2x, 64x256x64 1.6-1.8x, 128x128x96 1.65x, 96x128x100
@@ -715,9 +721,14 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
                 # f32 300^3 and cold level). A short last j-tile lost
                 # (80x100x150 0.63x, 96x100x128 0.78x), and so did 56 rows
                 # (56x126x176 0.72x).
-                or (m >= 64 and (n % 32 == 0 or n % 32 >= 16))
+                # Only after a small AMX call (see `amx_recent_small`).
+                or (
+                    m * n * k <= (1 << 21)
+                    and m >= 64
+                    and (n % 32 == 0 or n % 32 >= 16)
+                    and amx_recent_small(60_000)
+                )
             )
-            and amx_recent(60_000)
             and pool_is_warm()
         ):
             return 1
@@ -1732,7 +1743,7 @@ def amx_bf16_gemm_geo[
     # stamp cost tiny serial calls ~10% when it was a global lookup
     # (133x71x30 0.90x).
     if m * n * k >= (1 << 20):
-        amx_stamp()
+        amx_stamp(m * n * k)
 
 
 @always_inline
