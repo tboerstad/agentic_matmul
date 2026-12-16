@@ -20,24 +20,32 @@ this code), and only the first use per slot pays for the lookup.
 A slot is written with one plain word store of a value that never changes
 afterwards, so threads racing on the first use store the same word and a
 reader sees either 0 (and looks the value up itself) or the final value.
+The one exception is `SLOT_LAST_END`, a timestamp that callers overwrite;
+a lost or stale write there only makes one warm-pool guess wrong.
 
 The slots must not be read after the runtime has destroyed its globals
 (the end of `main`); nothing in the library runs then except the pool's
 helpers, which use only heap memory handed to them (see fork_join.mojo).
 """
 
+# First cache line: what a small call reads.
 # Pointers to `_Global` values (0 until first use).
 comptime SLOT_SHARED = 0
 comptime SLOT_POOL = 1
-comptime SLOT_WORKSPACE = 2
-comptime SLOT_WORKSPACE_HUGE = 3
+comptime SLOT_WIDEN = 2
 # Detected numbers, stored as value + 1 (0 until first use).
-comptime SLOT_L2 = 4
-comptime SLOT_L3 = 5
-comptime SLOT_AMX_BF16 = 6
-comptime SLOT_AMX_FP16 = 7
+comptime SLOT_L2 = 3
+comptime SLOT_AMX_BF16 = 4
+comptime SLOT_AMX_FP16 = 5
+# The pool's spin window + 1, and when the last pooled call returned or
+# `pool_is_warm` was last asked (see fork_join.mojo). Kept here rather than
+# in the pool's shared state so a cold ask touches this one line.
+comptime SLOT_SPIN = 6
+comptime SLOT_LAST_END = 7
 # Second cache line.
-comptime SLOT_WIDEN = 8
+comptime SLOT_WORKSPACE = 8
+comptime SLOT_WORKSPACE_HUGE = 9
+comptime SLOT_L3 = 10
 
 
 @no_inline
