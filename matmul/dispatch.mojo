@@ -1154,7 +1154,9 @@ def matmul_dispatch[
             # per worker is too thin (32x24x700 0.87x, 40x40x500 0.81x,
             # 16x24x1000 0.71x), and so it is for 17-24 columns under 96
             # rows (64x24x342 0.87x, 80x24x342 0.92x) or, for 21-24, under
-            # 2^20 multiply-adds (96x24x342 0.93x), and from K = 1024
+            # 2^20 multiply-adds (96x24x342 0.93x) unless there are 48 rows
+            # per core (Emerald Rapids, 4 cores: 500x22x80 1.33x, 200x21x150
+            # 1.12x, 1000x24x40 1.12x, 229x24x167 1.06x), and from K = 1024
             # the K split routes win (128x24x1100 0.86x, 3000x24x5000 0.85x).
             # The row and size floors are per core (measured on 4): on one
             # core the widened tile ran 1.4-1.6x from 24 rows (229x24x167
@@ -1167,7 +1169,14 @@ def matmul_dispatch[
                     (16 < n <= 20 and m >= 24 * cores)
                     or (
                         20 < n <= 24 and m >= 24 * cores
-                        and m * n * k >= (1 << 18) * cores
+                        and (
+                            m * n * k >= (1 << 18) * cores
+                            # 48 rows per core under the size floor only on
+                            # a warm pool: cold (one call per 20 ms) it read
+                            # 0.94-0.95x (229x24x167, 200x21x150). From
+                            # 2^19, so the tiny band below never asks too.
+                            or (m >= 48 * cores and m * n * k >= (1 << 19) and pool_is_warm())
+                        )
                     )
                     or (32 < n <= 40 and m >= 16 * cores)
                 )
@@ -1589,6 +1598,19 @@ def matmul_dispatch[
                 if m >= 32 and mnk >= (1 << 17):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
+
+    # f16 (ACCURATE) from 32 rows threads the widened M-split tile from 2^18
+    # while the pool is warm, as the f32 tiny band above does (Emerald
+    # Rapids, 4 cores, no AMX-FP16): 400x10x66 2.8-3.0x, 1000x8x33 2.7-3.0x,
+    # 256x16x64 2.6-2.8x, 64x80x100 2.2x, 133x71x30 2.1x, 64x64x64 1.7x,
+    # 40x200x33 1.4-1.5x; right after an f32 300^3 call 1.0-1.7x. Cold (one
+    # call per 20 ms) it stays serial and reads level; the ask itself costs
+    # ~0.4 us there (see static_slots.mojo).
+    comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        var mnk_h = m * n * k
+        if m >= 32 and (1 << 18) <= mnk_h < (1 << 19) and pool_is_warm():
+            nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+            return
 
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
     # the tiny band above): f32 1x512x512 50 -> 82 GFLOPS, 1x700x700 2.3x,
