@@ -106,6 +106,7 @@ from std.sys import CompilationTarget, num_physical_cores, size_of
 from std.sys.intrinsics import (
     llvm_intrinsic,
     masked_load,
+    masked_store,
     prefetch,
     PrefetchOptions,
 )
@@ -847,27 +848,23 @@ def _amx_store_c_tile[
             var v = (scratch + r * 16).unsafe_load[width=16]()
             row.unsafe_store(offset=0, val=v.cast[dtype]())
             row = row.unsafe_offset(step)
-    elif cols >= 4:
-        # A partial panel of 4 to 15 columns: round the whole 16-lane row at
-        # once and write the live columns as two overlapping short stores,
-        # the first 8 (or 4) lanes and the 8 (or 4) lanes that end at the
-        # last live column. The second store's lanes come back from a stack
-        # copy of the rounded row. The element loop this replaces rounded
-        # one value per instruction.
-        var tmp = stack_allocation[16, Scalar[dtype]]()
-        comptime for W in [8, 4]:
-            if cols >= W and cols < 2 * W:
-                for r in range(rows):
-                    var v = (scratch + r * 16).unsafe_load[width=16]().cast[dtype]()
-                    tmp.unsafe_store(offset=0, val=v)
-                    var t = (tmp + (cols - W)).unsafe_load[width=W]()
-                    row.unsafe_store(offset=0, val=v.slice[W, offset=0]())
-                    (row + (cols - W)).unsafe_store(offset=0, val=t)
-                    row = row.unsafe_offset(step)
     else:
+        # A partial panel of 1 to 15 columns: round the whole 16-lane row
+        # and write its live columns with one masked store. The two
+        # overlapping short stores this replaced (the second read back from
+        # a stack copy of the rounded row) or the element loop under 4
+        # columns made bf16 C with N off a multiple of 8 run 1.3-1.45x
+        # slower (128x71x32 211 GFLOPS against 309 at N = 72). With the
+        # masked store (Emerald Rapids, 4 cores): 128x76x32 1.4x, 128x71x32
+        # 1.37x, 128x69x32 1.34x, 133x71x30 1.3x, 377x87x72 1.05-1.09x,
+        # 56x126x176 1.08x; after an f32 300^3 call 1.06-1.39x.
+        var lane = SIMD[DType.int32, 16]()
+        comptime for e in range(16):
+            lane[e] = Int32(e)
+        var mask = lane.lt(SIMD[DType.int32, 16](Int32(cols)))
         for r in range(rows):
-            for j in range(cols):
-                row[j] = scratch[r * 16 + j].cast[dtype]()
+            var v = (scratch + r * 16).unsafe_load[width=16]()
+            masked_store[16](v.cast[dtype](), row, mask)
             row = row.unsafe_offset(step)
 
 
