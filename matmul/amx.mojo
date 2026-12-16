@@ -817,7 +817,30 @@ def _pack_vnni_group[
     a large share of the runtime."""
     var cols = min(32 * tiles, n - j_base)
     var real = min(kc, b.rows - k0)  # B rows that exist in this K block
-    for k2 in range(real // 2):
+    var k2_done = 0
+    # A B of at most 1 MB (warm in L1/L2) on whole 32-column j-tiles packs
+    # one 64-byte load per row and j-tile, without the prefetches below.
+    # With few rows of A each packed panel serves only a few row blocks,
+    # and the pack was 40-50% of the call (64x64x512, 128x128x256).
+    # Emerald Rapids, warm: 64x64x512 1.17-1.24x, 32x256x512 1.18-1.57x,
+    # 128x128x256 1.07-1.12x, 96x96x96 1.07-1.09x, 192x192x256 1.10x.
+    # Ragged N stays on the 16-column path: running the full j-tiles here
+    # and the last one there lost (653x238x84 0.90-0.95x).
+    comptime if dtype == tdt:
+        if cols == 32 * tiles and b.rows * b.stride * size_of[Scalar[dtype]]() <= (1 << 20):
+            var half = tile_elems // 2
+            for k2 in range(real // 2):
+                var r0 = b.addr(k0 + 2 * k2, j_base)
+                var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
+                for t in range(tiles):
+                    var v0 = (r0 + 32 * t).unsafe_load[width=32]()
+                    var v1 = (r1 + 32 * t).unsafe_load[width=32]()
+                    var iv = v0.cast[tdt]().interleave(v1.cast[tdt]())
+                    var dst = bp + t * tile_elems + k2 * 32
+                    dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
+                    (dst + half).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
+            k2_done = real // 2
+    for k2 in range(k2_done, real // 2):
         var r0 = b.addr(k0 + 2 * k2, j_base)
         var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
         # Prefetch the group's whole column span of the row pair 16 rows
