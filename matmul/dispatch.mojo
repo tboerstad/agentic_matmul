@@ -1361,19 +1361,6 @@ def matmul_dispatch[
         ) and ceildiv(k, 64) >= num_physical_cores():
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 384)
             return
-        # 40-199 rows, 301-512 columns, K 850-3072: the same K split with
-        # 192-row B pieces, where the packed grid ran 200-290 GFLOPS (Granite
-        # Rapids, 4 cores: 69x368x1133 1.10x, 60x330x850 1.15x, 160x512x1133
-        # 1.15x, 50x368x3000 1.34x, 100x400x1500 1.07x). 384-row pieces lost
-        # up to 0.78x from N 450 and K 1133; K 600 (0.93-0.98x), N 600 at K
-        # up to 800 (0.85-0.96x) and 255 rows (0.85-0.99x) lost too, and so
-        # did 200 rows (200x400x2000 0.83x, 200x450x3000 0.88-0.93x).
-        if (
-            40 <= m < 200 and 301 <= n <= 512 and 850 <= k <= 3072
-            and ceildiv(k, 64) >= num_physical_cores()
-        ):
-            ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 192)
-            return
         if (
             m >= 32 and 48 <= n <= 192 and n != 64
             and (k >= 5000 or (k >= 4000 and 33 <= m < 768))
