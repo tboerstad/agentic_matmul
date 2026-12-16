@@ -1202,17 +1202,18 @@ def amx_bf16_gemm[
         var piece = g[3]
         # Deep K (K blocks), wide N: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
-        # block leaves its A tiles in the worker's contiguous block. f16
-        # only: f16's K loop runs slower per step, and the L1 A piece helps
-        # it (Granite Rapids, 4 cores: 192x1536x5000 1.32x, 256x2048x8192
-        # 1.18x, 512x4096x4096 1.17x, 300x3000x3500 1.13x), while bf16 lost
-        # (512x4096x4096 0.82-0.86x). From 1024 rows the plain K blocks
-        # already reuse each packed B group over many A blocks and this lost
-        # (1024x1280x3200 0.95x, 2048x2048x11008 0.93-0.95x, 3000x1300x5000
-        # 0.88-0.92x), and so did two K blocks (512x1280x3200 0.97x).
+        # block leaves its A tiles in the worker's contiguous block, so each
+        # worker streams A once instead of once per group (Granite Rapids, 4
+        # cores, f16: 192x1536x5000 1.32x, 256x2048x8192 1.18x,
+        # 512x4096x4096 1.17x, 300x3000x3500 1.13x; bf16: 512x2048x11008
+        # 1.02-1.05x, 512x4096x4096 1.04-1.09x; Emerald Rapids bf16 1.05-1.2x).
+        # From 1024 rows the plain K blocks already reuse each packed B group
+        # over many A blocks and this lost (1024x1280x3200 0.95x,
+        # 2048x2048x11008 0.93-0.95x, 3000x1300x5000 0.88-0.92x), and so did
+        # two K blocks (512x1280x3200 0.97x) and N under 1280 (bf16
+        # 512x768x8192 0.90-0.96x).
         if (
-            dtype == DType.float16
-            and g[0] < a.cols
+            g[0] < a.cols
             and _AMX_KFUSE_MIN_M <= a.rows <= _AMX_KFUSE_MAX_M
             and a.cols >= _AMX_KFUSE_MIN_K
             and b.cols >= _AMX_KFUSE_MIN_N
