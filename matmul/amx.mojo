@@ -1235,20 +1235,22 @@ def amx_bf16_gemm[
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
         var piece = g[3]
-        # Deep K (K blocks), wide N: K blocks of one L1 piece of A (16
+        # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
         # block leaves its A tiles in the worker's contiguous block, so each
-        # worker streams A once instead of once per group (Granite Rapids, 4
-        # cores, f16: 192x1536x5000 1.32x, 256x2048x8192 1.18x,
-        # 512x4096x4096 1.17x, 300x3000x3500 1.13x; bf16: 512x2048x11008
-        # 1.02-1.05x, 512x4096x4096 1.04-1.09x; Emerald Rapids bf16 1.05-1.2x).
-        # From 1024 rows the plain K blocks already reuse each packed B group
-        # over many A blocks and this lost (1024x1280x3200 0.95x,
-        # 2048x2048x11008 0.93-0.95x, 3000x1300x5000 0.88-0.92x), and so did
-        # two K blocks (512x1280x3200 0.97x) and N under 1280 (bf16
-        # 512x768x8192 0.90-0.96x).
+        # worker streams A once instead of once per group (Emerald Rapids, 4
+        # cores: 192x1536x5000 1.19x, 256x2048x8192 1.14x, 300x4096x6000
+        # 1.11x, 512x2048x11008 1.09x, 512x4096x4096 1.05x; Granite Rapids
+        # 512x4096x4096 1.04-1.09x). From 1024 rows the plain K blocks
+        # already reuse each packed B group over many A blocks and this lost
+        # (f16 on Granite Rapids: 1024x1280x3200 0.95x, 2048x2048x11008
+        # 0.93-0.95x), and so did two K blocks (512x1280x3200 0.97x) and N
+        # under 1280 (512x768x8192 0.90-0.96x). f16 won here too on Granite
+        # Rapids (192x1536x5000 1.32x) but has not been checked for the cost
+        # to the next small call, so it stays on the plain K blocks for now.
         if (
-            g[0] < a.cols
+            dtype == DType.bfloat16
+            and g[0] < a.cols
             and _AMX_KFUSE_MIN_M <= a.rows <= _AMX_KFUSE_MAX_M
             and a.cols >= _AMX_KFUSE_MIN_K
             and b.cols >= _AMX_KFUSE_MIN_N
@@ -1493,18 +1495,14 @@ def amx_bf16_gemm_geo[
         + 2 * num_workers * ac_per_worker
     )
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
-    # sweep keeps the ordinary one (see `Scratch`). The bf16 deep-K route
-    # keeps the ordinary one too: on the huge one the next small call found
-    # its own buffers cold (Emerald Rapids, 256x256x256 after
+    # sweep keeps the ordinary one (see `Scratch`). The deep-K route keeps
+    # the ordinary one too: on the huge one the next small call found its
+    # own buffers cold (Emerald Rapids, bf16 256x256x256 after
     # 512x4096x4096 0.74-0.90x, 192x192x192 after it 0.79-0.91x; on the
-    # ordinary one about level), while the route itself kept most of its
-    # gain (512x4096x4096 1.08x, 300x1717x5001 1.22x).
-    var kfuse_huge = kfuse
-    comptime if dtype == DType.bfloat16:
-        kfuse_huge = False
+    # ordinary one level), while the route itself kept most of its gain.
     var scratch = Scratch(
         body_bytes + ctr_bytes,
-        huge=pieces or kfuse_huge or (nt_req == 1 and num_kblocks == 1),
+        huge=pieces or (nt_req == 1 and num_kblocks == 1),
     )
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[TDT]]()
     var kt_buf = bp_buf + num_workers * bp_per_worker
