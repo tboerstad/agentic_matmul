@@ -323,6 +323,7 @@ def main() raises:
     # One or two j-tiles past K 3072 from 1024 rows: one whole-K block.
     check[DType.bfloat16](1024, 33, 4097, 0.02)
     check[DType.bfloat16](1100, 64, 3201, 0.02)
+    check[DType.bfloat16](1030, 100, 3501, 0.02)  # 4 j-tiles, ragged N and K
     # AMX column split with a 1-2 row last A block run in the B pack
     # (vdpbf16ps), with ragged N and K tails; B past 8 MB takes it cold too.
     check[DType.bfloat16](33, 2050, 2047, 0.02)
