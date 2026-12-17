@@ -36,6 +36,7 @@ from matmul.packed import (
     packed_ksplit_gemm,
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
+from matmul.static_slots import SLOT_CORES, static_slots
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -993,10 +994,22 @@ def _bf16_fma_rows_ok() -> Bool:
     the FMA routes on one core where the tile kernel held or lost: 2-8 rows
     on the K split (4x64x4000 0.72x, 2x64x8000 0.48x, 8x128x4000 0.73x
     through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and
-    25-31 rows under 2^21 on the column split (28x986x54 0.94x). Asked
-    after the shape tests: the core count is a runtime query that costs a
-    cold call 2-3 us."""
-    return num_physical_cores() > 1
+    25-31 rows under 2^21 on the column split (28x986x54 0.94x). The core
+    count comes from a static slot: the runtime query costs a cold call
+    2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold on 4 cores)."""
+    var v = static_slots()[SLOT_CORES]
+    if v == 0:
+        v = _cores_slow() + 1
+    return v > 2
+
+
+@no_inline
+def _cores_slow() -> Int:
+    """Asks the runtime for the physical core count and keeps it in its
+    static slot."""
+    var cores = num_physical_cores()
+    static_slots()[SLOT_CORES] = cores + 1
+    return cores
 
 
 def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
