@@ -320,6 +320,9 @@ def main() raises:
     check[DType.bfloat16](64, 11007, 2048, 0.02)  # AMX, short last group + tail
     check[DType.bfloat16](64, 520, 3072, 0.02)    # AMX, deepest single K block
     check[DType.bfloat16](64, 520, 3071, 0.02)    # AMX, same with a K tail
+    # One or two j-tiles past K 3072 from 1024 rows: one whole-K block.
+    check[DType.bfloat16](1024, 33, 4097, 0.02)
+    check[DType.bfloat16](1100, 64, 3201, 0.02)
     # Tall K (matmul/amx.mojo _amx_geometry): once fewer than 4 j-tiles fit
     # at the full K (K > 3072 on a 2 MB L2) the kernel splits K into
     # 2048-deep blocks and carries the f32 accumulators in a scratch.
