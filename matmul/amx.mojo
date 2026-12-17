@@ -1735,6 +1735,74 @@ def _amx_split_2d(
     return two_d * 10 <= one_d * 9
 
 
+def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
+    """The K slices for a bf16 shape of 9-31 or 33-63 rows over a deep K
+    (`amx_bf16_ksplit_few`), one per core, or 0 when the shape does not
+    take that route.
+
+    With so few rows each worker of the row or column split packs and
+    sweeps all of K for one 32-row block, and the FMA K split
+    (`bf16_ksplit_gemm`) widens every B element for at most 31 products.
+    Splitting K over the cores instead gives each worker a quarter of B to
+    pack and keeps the products on the tile unit (Emerald Rapids, 4 cores,
+    warm, in one process, against main's routes): 18x85x7562 1.75-1.84x,
+    20x64x6000 1.9x, 12x64x8000 1.57x, 14x96x4000 1.8x, 31x48x4000 2.5x,
+    20x128x4000 3.6x, 16x200x2000 1.4x, 20x1024x2000 1.7x, 9x200x4000 2.3x,
+    16x800x4000 1.4x, 31x1024x8000 1.1-1.2x; 2-3x on most of 12-31 rows at
+    N 64-300. From K 1500 at N 128-300: 31x128x1500 2.8x, 24x128x1500
+    2.9-3.2x, 20x300x1500 1.8-2.1x, 16x200x1500 1.75-1.9x, 12x300x1500
+    1.3-1.4x (at N 64-96 it was level or lost: 20x64x1500 0.85-1.07x,
+    24x96x1700 0.96-1.24x). Lost: under 2^21 (9x40x2000 0.82x, 13x30x1500
+    0.83x; right after an f32 call 10x64x2000 0.92x), K under 2000 at N 512
+    (16x512x1500 0.82-0.99x), N 768-1024 at K 2000-3000 (24x800x3000
+    0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy, 0.6-3x).
+    In review (Emerald Rapids, 14 rounds) N past 256 under K 4000 lost too
+    (16x512x2000 0.76x, 20x300x1500 0.83x), and so did 31x1024x8000
+    (0.93x) and 31x128x1500 (0.92x), and on a shallower K at 9-31 rows
+    (12x256x3000 0.68x, 24x128x1500 0.87x, 10x96x2200 0.86x) and 33-63
+    rows (36x200x2000 0.73x, 33x300x2000 0.75x, 45x250x2500 0.80x), right
+    after an f32 call at N 512 (16x512x4000 0.83x), and in small calls
+    right after K 2000 (256^3 after 24x96x2000 0.67x). So up to 31 rows N
+    stops at 256 (N 200 and wider from K 4000) and K starts at 3000; from
+    33 rows K starts at 4000.
+
+    33-63 rows from K 1500 too, to N 300, where the second A block is a
+    ragged one (in one process: 33x64x3000 2.3x, 40x128x4000 2.0x,
+    48x200x8000 2.1x, 56x64x2000 2.9x, 63x300x2000 1.9x, 33x300x3000
+    1.3x; in separate processes warm 1.29-2.10x, right after an f32 call
+    1.17-2.06x, cold 0.94-1.40x). Wider N won warm (48x512x3000 2.0x,
+    63x1024x2000 1.34x) but lost right after an f32 call (40x1024x4000
+    0.85x, 63x1024x2000 0.88x, 40x722x1907 0.90x) and cold (48x1024x2000
+    0.64x, 63x1024x2000 0.80x). Exactly 32 rows lost under K 4000 (0.5-0.9x:
+    the single-block ring route holds), and so did 64 rows and more
+    (64x64x1500 0.62x, 96x128x1500 0.60x)."""
+    var cores = num_physical_cores()
+    if m < 9 or m > 63 or m == 32 or n < 16 or k < 2000 or m * n * k < (1 << 21):
+        return 0
+    if m > 32:
+        if n > 300 or k < 4000:
+            return 0
+    elif n > 256 or (n >= 200 and k < 4000) or k < 3000:
+        return 0
+    # Slices at least 11 steps (352) deep: on a many-core part a shallow
+    # slice would leave each worker a few K steps for its fork and partials.
+    if cores < 2 or ceildiv(k, 32) < 11 * cores:
+        return 0
+    return cores
+
+
+def amx_bf16_ksplit_few[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], ks: Int):
+    """C = A * B over `ks` K slices, one per worker, each swept as one K
+    block in pieces with hinted B loads (the geometry of the wide K split
+    in `amx_bf16_gemm`). `ks` comes from `amx_few_rows_ks`."""
+    var kg = _amx_ks_geometry(a.cols, ks)
+    amx_bf16_gemm_geo(
+        c, a, b, kg[0], kg[1], 1, ks, _AMX_PIECE_STEPS, 1, ks, 0
+    )
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):

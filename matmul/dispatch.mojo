@@ -10,14 +10,16 @@ behind every pick live in README.md and docs/DESIGN.md.
 
 from matmul.amx import (
     amx_bf16_gemm,
+    amx_bf16_ksplit_few,
     amx_bf16_usable,
+    amx_few_rows_ks,
     amx_f32_shape_ok,
     amx_shape_ok_for,
     amx_usable,
 )
 from matmul.cpu_cache import l2_cache_size
 from matmul.kpack import ksplit_packed_gemm
-from matmul.fork_join import pool_is_warm
+from matmul.fork_join import pool_is_warm, pool_warm_peek
 from matmul.gemv import decode_gemv
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
@@ -1183,6 +1185,22 @@ def matmul_dispatch[
     # 20x17x8000 1.12x, 20x64x6000 1.05-1.10x; 18x40x7562 and 10x90x10000
     # level). Without AMX-FP16 f16 keeps the cascade's routes, and so it does
     # while the pool is cold.
+    # bf16 with 9-31 rows over a deep K on an AMX part: the tile kernel
+    # split over K, one slice per core (`amx_few_rows_ks`), ahead of the
+    # FMA K split below and the row or column split of the tile kernel.
+    # Under 2^23 only on a warm pool: at one call per 20 ms the split lost
+    # to the FMA K split there (10x64x2000 0.47x, 24x96x2000 0.86x,
+    # 12x17x8000 0.87x) and held from 2^23 (18x85x7562 1.05x, 31x512x3000
+    # 1.09x, 31x1024x8000 level). The routes below ask `pool_is_warm`
+    # themselves, and a second ask in the same call would find the pool
+    # warm (asking counts as activity), so this one only peeks.
+    comptime if dtype == DType.bfloat16:
+        var ks_few = amx_few_rows_ks(m, n, k)
+        if ks_few > 0 and amx_usable[dtype]() and (
+            m * n * k >= (1 << 23) or pool_warm_peek()
+        ):
+            amx_bf16_ksplit_few(c, a, b, ks_few)
+            return
     # bf16 on AVX-512 reads B in place instead of copying each worker's
     # slice to f32, on a wider band (`_bf16_ksplit_ok`).
     comptime if dtype == DType.bfloat16 and not _IS_16_REG and simd_width_of[DType.float32]() == 16:
