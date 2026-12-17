@@ -965,10 +965,14 @@ def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     f32 B: 3106x65x30000 1.8x, 300x192x10000 1.96x, 3000x80x20000 2.2x,
     64x256x16000 2.6x, 32x320x30000 1.9x, 250x320x8000 1.4x; on one core
     3106x65x8172 2.3x, 400x100x8000 2.2x. Under 32 rows the f16 cascade's
-    few-row routes held (16x128x8000 0.90x)."""
+    few-row routes held (16x128x8000 0.90x). From K = 5000 it also ran
+    ahead of the widened copies up to N = 640 (in-process, Emerald Rapids:
+    334x384x6690 1.08-1.15x, 600x352x7000 1.08-1.22x, 450x400x9000
+    1.10x, 256x512x6000 1.0-1.14x, 200x600x8000 1.11x); at K 3000-4500
+    it lost (334x384x3000 0.78x)."""
     return (
         m >= 32
-        and n <= 320
+        and (n <= 320 or (n <= 640 and k >= 5000))
         and k >= 1024
         and (m * n <= (1 << 17) or (m * n <= (1 << 18) and k >= 2048))
         and k * n * 4 <= (64 << 20)
@@ -1296,7 +1300,14 @@ def matmul_dispatch[
                 # B ran ahead of both: 16384x256x64 1.56x, 8192x512x128
                 # 1.10x, 4096x1024x128 1.10x, 6000x512x96 1.13x (2048x2048x128,
                 # at 1 MB, lost 0.84x).
-                if n >= 96 and k * n * 4 <= (1 << 19) and m * k <= (8 << 20):
+                # Up to 384 columns that holds to 1 MB of B, where the grid's
+                # f32 copy of A weighs most per FMA (3000x300x800 1.07x,
+                # 5000x320x500 1.13x, 3000x300x400 1.05x in-process).
+                if (
+                    n >= 96
+                    and k * n * 4 <= ((1 << 20) if n <= 384 else (1 << 19))
+                    and m * k <= (8 << 20)
+                ):
                     nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                     return
                 if n > 256 and (

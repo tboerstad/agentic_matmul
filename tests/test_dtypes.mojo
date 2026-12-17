@@ -435,6 +435,7 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](97, 301, 2050, T(0.01))   # tall-K small M, narrow TILE_N + tails
     check[DType.float16, P](64, 1024, 512, T(0.01))   # wide-N small box, per-worker A
     check[DType.float16, P](200, 1024, 512, T(0.01))  # wide-N small box, shared A
+    check[DType.float16, P](3001, 300, 801, T(0.01))  # widened-copies band, B to 1 MB at 384 columns: no-pack tiles
     check[DType.float16, P](150, 601, 3001, T(f16_amx_tol(3001)))  # tall-K 110-191 rows: 2D grid on widened A
     check[DType.float16, P](56, 701, 1501, T(f16_amx_tol(1501)))  # tall-K under 192 rows: shared widened A, one K panel
     check[DType.float16, P](181, 899, 1201, T(f16_amx_tol(1201))) # same, M/N tails
