@@ -362,14 +362,16 @@ async def _helper(
 ):
     """One spinning helper. It touches only heap memory passed in (never a
     `_Global`): a helper can start after `main` has returned and the
-    runtime has freed its globals. It first tries the item of its core (see below) of each
-    job, then the lowest free item."""
+    runtime has freed its globals. It first tries its spawn slot's item
+    on its first job and the item of its core after that (see below),
+    then the lowest free item."""
     var idle_start = perf_counter_ns()
     # The yield epoch at spawn (a helper can start after a release it must
     # still obey). It is never refreshed: any later bump sends the helper
     # away at its next idle moment, including one issued while it worked.
     var epoch = spawn_epoch
     var polls = 0
+    var spun = False
     while True:
         var c = cells[0].load()
         if _open(c):
@@ -385,9 +387,16 @@ async def _helper(
             # handing it the item of its core too made a serial call right
             # after a threaded one find its slot-0 lines on another core
             # (bf16 64x64x256 after 334x384x6690 0.74-0.87x).
-            var home = Int(cells[_HOME].load())
-            var nc = max(home >> 16, 1)
-            var want = (_cpu() - (home & 0xFFFF) + nc) % nc
+            # Only once the helper has run a job and kept spinning: a helper
+            # just spawned (a cold pool) starts on whatever core the runtime
+            # gives it, so keying by core buys nothing there, and its first
+            # job asks for its spawn slot as before (keyed by core from the
+            # first job, cold calls read 0.93-0.96x across dtypes).
+            var want = slot
+            if spun:
+                var home = Int(cells[_HOME].load())
+                var nc = max(home >> 16, 1)
+                want = (_cpu() - (home & 0xFFFF) + nc) % nc
             var item = _claim2(cells, c >> 40, want)
             if item >= 0:
                 var arg = Int(cells[_ARG].load())
@@ -397,6 +406,7 @@ async def _helper(
                 _ = cells[_DONE].fetch_add(1)
                 idle_start = perf_counter_ns()
                 polls = 0
+                spun = True
             continue
         if cells[_EPOCH].load() != epoch:
             break
