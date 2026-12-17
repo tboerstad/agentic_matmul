@@ -4,7 +4,7 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
-from matmul.nopack import _nopack_rows
+from matmul.nopack import _nopack_rows, _widen_a_into
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
@@ -202,18 +202,7 @@ def _widen_rows[
 ):
     """Rows [r0, r0+rows) of src, widened to f32 into a dense rows x cols
     buffer at dst."""
-    comptime W = 16
-    var cols = src.cols
-    for r in range(rows):
-        var s = src.row(r0 + r)
-        var d = dst + r * cols
-        var j = 0
-        while j + W <= cols:
-            (d + j).unsafe_store((s + j).unsafe_load[width=W]().cast[DType.float32]())
-            j += W
-        while j < cols:
-            d[j] = s[j].cast[DType.float32]()
-            j += 1
+    _widen_a_into(src, r0, rows, dst)
 
 
 @always_inline

@@ -1244,8 +1244,11 @@ def matmul_dispatch[
     # it held (2x32x4000 0.65x, 2x40x6000 0.89x). f16 under ACCURATE takes
     # the same rule ahead of AMX-FP16 (2x64x8000 3.2x, 9x64x4000 1.24x,
     # 20x17x8000 1.12x, 20x64x6000 1.05-1.10x; 18x40x7562 and 10x90x10000
-    # level). Without AMX-FP16 f16 keeps the cascade's routes, and so it does
-    # while the pool is cold.
+    # level). Without AMX-FP16 the same holds for f16 (Emerald Rapids, 4
+    # cores, warm: 2x48x6000 32x, 2x64x8000 9.9x, 18x40x7562 1.95x, 16x40x8000
+    # 1.91x, 9x64x4000 1.78x, 20x17x8000 1.58x, 14x80x7500 1.44x, 18x85x7562
+    # 1.30x; 10x90x10000 level), where the cascade's few-row routes read B
+    # once per row block. A cold pool keeps the cascade's routes.
     # bf16 with 9-31 rows over a deep K on an AMX part: the tile kernel
     # split over K, one slice per core (`amx_few_rows_ks`), ahead of the
     # FMA K split below and the row or column split of the tile kernel.
@@ -1290,9 +1293,10 @@ def matmul_dispatch[
             and k >= 4000
             and (n <= 64 or (n <= 85 and k >= 7000))
             and ceildiv(k, 64) >= num_physical_cores()
-            # f16 only on a warm pool: cold (one call per 20 ms) the split
-            # read 0.82-0.92x on 2x64x8000 in review. From 2^19, where no
-            # other gate of the same call asks (the cascade asks below it).
+            # f16 only on a warm pool, with or without AMX-FP16: cold (one
+            # call per 20 ms) the split read 0.82-0.92x on 2x64x8000 in
+            # review. From 2^19, where no other gate of the same call asks
+            # (the cascade asks below it).
             and (
                 (
                     dtype == DType.bfloat16
@@ -1303,7 +1307,7 @@ def matmul_dispatch[
                 )
                 or (
                     dtype == DType.float16
-                    and amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm()
+                    and m * n * k >= (1 << 19) and pool_is_warm()
                 )
             )
         ):
