@@ -21,6 +21,7 @@ min(4, ACCS / R) vectors, so there is no short remainder block."""
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import RegisterTile, load_a_col, load_b_row
+from matmul.nopack import _widen_a_into
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
@@ -187,13 +188,14 @@ def prefetch_ncols_gemm[
     PFD: Int = 8,
     PFD2: Int = 4,
     ACCS: Int = 28,
+    WIDEN_BP: Bool = False,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """C = A * B over column bands per core, B read in place with software
     prefetch. MRMAX caps the rows per register tile and ACCS the
     accumulators per tile. f32 and f64 compute natively; any other dtype
     (f16, bf16) takes `_prefetch_ncols_widened`."""
     comptime if dtype != DType.float32 and dtype != DType.float64:
-        _prefetch_ncols_widened[dtype, MRMAX, KC, PFD, PFD2, ACCS](c, a, b)
+        _prefetch_ncols_widened[dtype, MRMAX, KC, PFD, PFD2, ACCS, WIDEN_BP](c, a, b)
         return
     comptime NELTS = simd_width_of[dtype]()
     var c_view = c.noalias_view()
@@ -233,6 +235,7 @@ def prefetch_ncols_gemm[
 
 def _prefetch_ncols_widened[
     dtype: DType, MRMAX: Int, KC: Int, PFD: Int, PFD2: Int, ACCS: Int,
+    WIDEN_BP: Bool = False,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """`prefetch_ncols_gemm` for a storage dtype narrower than f32. B is
     read in place in its own dtype and widened on load; each worker widens
@@ -252,11 +255,18 @@ def _prefetch_ncols_widened[
     var rows_per = ceildiv(m, ceildiv(m, MRMAX))
     var band = ceildiv(vecs, nw) * NELTS
     var a_len = (m * k + 15) // 16 * 16
-    var per = a_len + m * band
-    var scratch = Scratch(max(1, nw * per) * 4)
-    var base = scratch.ptr.unsafe_bitcast[Float32]()
+    # With WIDEN_BP each worker also widens its band of every K panel of B
+    # once into f32, which all its row blocks then read.
+    var bp_len = ((min(KC, k) * band + 15) // 16 * 16) if WIDEN_BP else 0
+    var per = a_len + (m * band + 15) // 16 * 16 + bp_len
+    # With WIDEN_BP the per-worker copies start 2 MB into the workspace, so
+    # that the small calls that follow (whose own buffers sit at its start)
+    # do not land on lines another core left modified.
+    comptime SKIP = (1 << 19) if WIDEN_BP else 0
+    var scratch = Scratch((max(1, nw * per) + SKIP) * 4)
+    var base = scratch.ptr.unsafe_bitcast[Float32]() + SKIP
 
-    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm rows_per, imm per, imm a_len, imm base}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm rows_per, imm per, imm a_len, imm base, imm band}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
@@ -264,20 +274,36 @@ def _prefetch_ncols_widened[
         var w = j1 - j0
         var ap = base + wid * per
         var cp = ap + a_len
-        for r in range(m):
-            var s = a_view.row(r)
-            var d = ap + r * k
-            var j = 0
-            while j + NELTS <= k:
-                (d + j).unsafe_store((s + j).unsafe_load[width=NELTS]().cast[CDT]())
-                j += NELTS
-            while j < k:
-                d[j] = s[j].cast[CDT]()
-                j += 1
+        var bpp = cp + (m * band + 15) // 16 * 16
+        _widen_a_into(a_view, 0, m, ap)
         var cw = Tile(cp, m, w, w)
         for pc in range(0, k, KC):
             var kc = min(KC, k - pc)
             var ak = Tile((ap + pc).as_imm(), m, kc, k)
+            comptime if WIDEN_BP:
+                for q in range(kc):
+                    var src = b_view.addr(pc + q, j0)
+                    var dst = bpp + q * w
+                    var j = 0
+                    while j + NELTS <= w:
+                        (dst + j).unsafe_store((src + j).unsafe_load[width=NELTS]().cast[CDT]())
+                        j += NELTS
+                    while j < w:
+                        dst[j] = src[j].cast[CDT]()
+                        j += 1
+                var bkw = Tile(bpp.as_imm(), kc, w, w)
+                comptime for t in range(1, MRMAX + 1):
+                    if rows_per == t:
+                        comptime NV = _nv[t, ACCS]()
+                        if pc == 0:
+                            _kb_panel[CDT, t, NV, NELTS, False, PFD, PFD2](
+                                cw, ak, bkw, rows_per
+                            )
+                        else:
+                            _kb_panel[CDT, t, NV, NELTS, True, PFD, PFD2](
+                                cw, ak, bkw, rows_per
+                            )
+                continue
             var bk = Tile(b_view.addr(pc, j0), kc, w, b_view.stride)
             comptime for t in range(1, MRMAX + 1):
                 if rows_per == t:
