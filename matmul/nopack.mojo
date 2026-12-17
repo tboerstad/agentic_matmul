@@ -639,6 +639,67 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
     fork_join(worker, num_workers)
 
 
+# Up to this many multiply-adds `nopack_jbe_gemm` splits its rows
+# statically, without the steal cursors (see `_jbe_static`).
+comptime _JBE_STATIC_MNK = 1 << 22
+# How long after the caller the helpers enter their items, in ns (EMR
+# timeline, warm pool: 700-1000 ns after the call against 300-650 for the
+# caller's item; 250 and 650 as the estimate both measured worse).
+comptime _JBE_HELPER_LAG_NS = 425
+
+
+@always_inline
+def _jbe_static[
+    dtype: DType, MR: Int, NR_VECS: Int, CHUNK: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
+](
+    c_view: Tile[dtype, c_org], a_view: Tile[dtype, a_org],
+    b_view: Tile[dtype, b_org], pw: Int, num_workers: Int,
+):
+    """`nopack_jbe_gemm` for a small job: one static row band per worker,
+    the caller's (item 0) longer by the rows it can run while the helpers
+    are still starting, and no stealing. On jobs this size the caller
+    started ~0.4 us before the helpers, finished first and stole about one
+    chunk per call whose A and C rows sat in another core's cache, and the
+    claims on the other workers' cursor lines cost 170-250 ns even when
+    nothing was left. Emerald Rapids, 4 cores, in one process against
+    dispatch: f32 133x71x30 1.28-1.37x, 64^3 1.25-1.32x, 200x40x40
+    1.26-1.35x, 28x986x54 1.18-1.30x, 377x87x72 1.05-1.07x; f64 133x71x30
+    1.23-1.38x, 64^3 1.25-1.29x, 56x126x176 1.03-1.04x; bit-identical
+    (each C element is computed by the same tile code)."""
+    comptime NELTS = simd_width_of[dtype]()
+    var m = a_view.rows
+    var n = c_view.cols
+    var k = a_view.cols
+    # Row cost: n * k multiply-adds at ~0.0155 ns (f32) or 0.030 ns (f64).
+    comptime C1024 = 31 if dtype == DType.float64 else 16
+    var row_ns = max(1, (n * k * C1024) >> 10)
+    var d = min(_JBE_HELPER_LAG_NS // row_ns, m // 3)
+    var rh = max(1, (m - d + num_workers // 2) // num_workers)
+    var rc = max(0, m - (num_workers - 1) * rh)
+
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rh, imm rc, imm pw}:
+        var v0 = 0 if worker_id == 0 else min(m, rc + (worker_id - 1) * rh)
+        var v1 = min(m, v0 + (rc if worker_id == 0 else rh))
+        var rows = v1 - v0
+        if rows <= 0:
+            return
+        var rb = ceildiv(rows, ceildiv(rows, MR))
+        var crow = CHUNK * rb
+        for i0 in range(v0, v1, crow):
+            var i1 = min(v1, i0 + crow)
+            for j in range(0, n, pw):
+                var w = min(pw, n - j)
+                var cw = Tile(c_view.ptr + j, m, w, c_view.stride)
+                var bw = Tile(b_view.ptr + j, k, w, b_view.stride)
+                for i in range(i0, i1, rb):
+                    _nopack_rows[dtype, dtype, MR, NR_VECS, NELTS](
+                        cw, a_view, bw, i, min(rb, i1 - i)
+                    )
+
+    fork_join(worker, num_workers)
+
+
 def nopack_jbe_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, L1B: Int = 24576, CHUNK: Int = 4,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -663,6 +724,9 @@ def nopack_jbe_gemm[
     var wmax = max(NR, (L1B // (size_of[Scalar[dtype]]() * k)) // NR * NR)
     var npan = ceildiv(n, wmax)
     var pw = ceildiv(ceildiv(n, npan), NR) * NR
+    if m * n * k <= _JBE_STATIC_MNK and num_workers > 1:
+        _jbe_static[dtype, MR, NR_VECS, CHUNK](c_view, a_view, b_view, pw, num_workers)
+        return
     # even row blocks: no short remainder block per band
     var rb = ceildiv(rows_per, ceildiv(rows_per, MR))
     var crow = CHUNK * rb
