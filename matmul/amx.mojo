@@ -1972,6 +1972,13 @@ def amx_bf16_gemm_geo[
         if k * n * 2 > (1 << 20) and (few_cand or num_workers > 1):
             big_b_warm = pool_is_warm()
         few_big = few_cand and k * n * 2 > (1 << 20) and big_b_warm
+        # The tail-row route (see `_amx_sweep_worker`) also wants a warm
+        # pool under 1 MB of B, where nothing above has asked.
+        if (
+            few_cand and k * n * 2 <= (1 << 20) and m > 32
+            and m % 32 >= 1 and m % 32 <= 2 and k >= 768
+        ):
+            few_big = pool_is_warm()
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         pack_a = (
             a_split
