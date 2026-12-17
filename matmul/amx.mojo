@@ -1716,7 +1716,7 @@ def _amx_tile_dtype[dtype: DType]() -> DType:
     return DType.bfloat16
 
 
-def _amx_split_2d(
+def _amx_split_2d[dtype: DType](
     split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
 ) -> Bool:
     """Whether 4 workers split C two by two (row halves times column halves)
@@ -1728,6 +1728,22 @@ def _amx_split_2d(
         return False
     if num_j_tiles > 24:
         return False
+    # bf16 hands the smaller of these grids to the balanced column split
+    # (see `_amx_sweep_worker`) where that applies: no K pieces (K <= 768
+    # or at most 5 row blocks) and a deficit of 2+ j-tiles per round.
+    # Emerald Rapids, 4 cores, in one process, against two by two: 384x160x700
+    # 1.43x, 352x160x700 1.42x, 576x160x512 1.35x, 160x160x2000 1.31x,
+    # 128x160x700 1.31x, 100x160x2000 1.30x, 416x192x512 1.19x, 128x288x1500
+    # 1.20x, 288x288x512 1.16x, 160x320x2000 1.08x, 64x320x2000 1.08x. Two by
+    # two kept: 640x160x512 0.89x, 640x192x512 0.71x, 416x320x512 0.88x,
+    # 320x320x512 0.97x, 256x320x700 1.0x.
+    comptime if dtype == DType.bfloat16:
+        if (
+            mblocks * num_j_tiles <= (60 if num_j_tiles >= 10 else 90)
+            and (k <= 768 or mblocks <= 5)
+            and 2 * (ceildiv(num_j_tiles, 4) * 4 - num_j_tiles) >= 4
+        ):
+            return False
     # Each worker packs half of B in place of a quarter, which smaller
     # products do not pay back.
     if mblocks * num_j_tiles * k < 48000:
@@ -2148,7 +2164,7 @@ def _amx_bf16_gemm_geo_impl[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
-    if ks == 0 and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if ks == 0 and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
         per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
@@ -2557,7 +2573,7 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
-    if not KS and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if not KS and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
         var wr = worker_id // 2
         var wc = worker_id % 2
         jt0 = (wc * num_j_tiles) // 2
@@ -2673,7 +2689,7 @@ def _amx_sweep_worker[
             and not ring and not tall and ntail == 0 and not pack_a
             and num_j_tiles % num_workers != 0 and num_j_tiles >= num_workers
             and 2 * (ceildiv(num_j_tiles, num_workers) * num_workers - num_j_tiles) >= num_workers
-            and not _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k)
+            and not _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
         ):
             var uu = num_j_tiles * mblocks
             var lo = (worker_id * uu) // num_workers
