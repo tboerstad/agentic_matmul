@@ -309,6 +309,17 @@ def _pause():
 #                 when they change) before the claim word is published
 #   cells[_DONE]  finished-item counter, never reset
 #   cells[_LOCK]  call lock, touched by callers only
+#   cells[_HOME]  the caller's core | cores << 16, on the epoch line (polled,
+#                 written only when the caller changes core)
+
+
+comptime _HOME = 9
+
+
+@always_inline
+def _cpu() -> Int:
+    """The core this thread runs on (sched_getcpu, ~3 ns)."""
+    return Int(external_call["sched_getcpu", Int32]())
 
 
 @always_inline
@@ -351,7 +362,7 @@ async def _helper(
 ):
     """One spinning helper. It touches only heap memory passed in (never a
     `_Global`): a helper can start after `main` has returned and the
-    runtime has freed its globals. It first tries its own `slot` of each
+    runtime has freed its globals. It first tries the item of its core (see below) of each
     job, then the lowest free item."""
     var idle_start = perf_counter_ns()
     # The yield epoch at spawn (a helper can start after a release it must
@@ -362,7 +373,22 @@ async def _helper(
     while True:
         var c = cells[0].load()
         if _open(c):
-            var item = _claim2(cells, c >> 40, slot)
+            # Ask for the item of this core, counted from the caller's
+            # core: the runtime moves the helper threads between cores (on
+            # a 4-core Emerald Rapids up to half of the calls changed the
+            # worker-to-core map), and an item keyed by helper found its
+            # packed B, C rows and scratch slot in another core's cache.
+            # Keyed by core, the same core runs the same item from call to
+            # call while the caller stays put (bf16 377x87x72 1.19-1.23x,
+            # 653x238x84 1.05-1.11x, 597x450x140 1.06-1.10x, sq384
+            # 1.08-1.23x; f32 and f64 grids 1.02x). The caller keeps item 0:
+            # handing it the item of its core too made a serial call right
+            # after a threaded one find its slot-0 lines on another core
+            # (bf16 64x64x256 after 334x384x6690 0.74-0.87x).
+            var home = Int(cells[_HOME].load())
+            var nc = max(home >> 16, 1)
+            var want = (_cpu() - (home & 0xFFFF) + nc) % nc
+            var item = _claim2(cells, c >> 40, want)
             if item >= 0:
                 var arg = Int(cells[_ARG].load())
                 var fa = Int(cells[_TAG].load())
@@ -449,6 +475,9 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
         cells[_ARG].store(arg)
     if cells[_TAG].load() != tag:
         cells[_TAG].store(tag)
+    var home = Int64(_cpu() | (num_physical_cores() << 16))
+    if cells[_HOME].load() != home:
+        cells[_HOME].store(home)
     var done0 = Int(cells[_DONE].load())
     # One store publishes the job; item 0 is the caller's and is never
     # offered (mask mode).
