@@ -1094,6 +1094,21 @@ def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     return ok and ceildiv(k, 64) >= num_physical_cores()
 
 
+@always_inline
+def _f32_fewrow_wide_jbe(m: Int, n: Int, k: Int) -> Bool:
+    """f32 shapes of 20-31 rows over 300+ columns and a short K that take
+    `nopack_jbe_gemm[8, 3]` (static bands under 2^22) while the pool is
+    warm, in place of the column split or the 6x2 M split. Emerald Rapids,
+    4 cores, in one process: 31x700x16 2.45x, 24x300x54 2.1x, 20x986x16
+    2.0x, 20x500x32 1.9x, 28x500x16 1.64x, 28x986x32 1.44x, 28x986x54
+    1.25x, 28x1500x54 1.22x, 24x700x96 1.12x. Wider or deeper lost
+    (24x3000x54 0.92x, 31x1500x96 0.95x, 24x700x128 0.97x), and so did
+    12-16 rows (12x1500x54 0.94x, 16x1500x96 0.93x)."""
+    return 20 <= m < 32 and n >= 300 and (
+        (n <= 1500 and k <= 54) or (n <= 700 and k <= 96)
+    )
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -1906,6 +1921,12 @@ def matmul_dispatch[
             ):
                 nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 return
+            # f32 20-31 rows over a wide N and a short K take the static
+            # even-block tile (see `_f32_fewrow_wide_jbe`).
+            comptime if dtype == DType.float32:
+                if _f32_fewrow_wide_jbe(m, n, k):
+                    nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                    return
             if m >= 16 and mnk >= (3 << (17 - SH)):
                 nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 return
@@ -1948,8 +1969,13 @@ def matmul_dispatch[
     comptime if dtype == DType.float32:
         var mnk_x = m * n * k
         if (
-            m >= 32 and n >= 96 and k <= 320 and (k <= 256 or m >= 48)
-            and not (m >= 150 and n < 160 and k >= 160)
+            (
+                (
+                    m >= 32 and n >= 96 and k <= 320 and (k <= 256 or m >= 48)
+                    and not (m >= 150 and n < 160 and k >= 160)
+                )
+                or _f32_fewrow_wide_jbe(m, n, k)
+            )
             and (1 << 19) <= mnk_x < (1 << 22)
             and pool_is_warm()
         ):
