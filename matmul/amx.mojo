@@ -1958,8 +1958,12 @@ def amx_bf16_gemm_geo[
     nt_req: Int = 0,
     ks_req: Int = 0,
     ks_rows: Int = 0,
+    pre: Int = 0,
 ):
-    """`ks_req` > 1 splits K into that many slices, one per worker (or per
+    """`pre` is the address of B prepacked by `PackedB` at K blocks of
+    `kc_req` (B itself is then not read); 0 packs B in the call.
+
+    `ks_req` > 1 splits K into that many slices, one per worker (or per
     `workers / ks_req` workers, which then split the columns, or the rows
     with `ks_rows` = 1); the other geometry arguments then apply within a
     slice. See `_amx_ks_worker`.
@@ -2353,6 +2357,16 @@ def amx_bf16_gemm_geo[
                 tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, False, 6, ks, ks_c, ks_stride,
             )
+        elif pre != 0:
+            _amx_sweep[PRE=True](
+                c_view, a_view, b_view, b_view,
+                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
+                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                mode, 0, Pointer[Float32, MutUntrackedOrigin](unsafe_from_address=pre), 0,
+            )
         else:
             _amx_sweep(
                 c_view, a_view, b_view, b_view,
@@ -2384,6 +2398,7 @@ def _amx_sweep_worker[
     NT: Bool = False,
     PIECES: Bool = False,
     KS: Bool = False,
+    PRE: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -2428,6 +2443,7 @@ def _amx_sweep_worker[
     ks_stride: Int,
 ):
     """One worker of `_amx_sweep` (see there), specialized per mode.
+    With PRE, B comes prepacked (`PackedB`) and `ks_c` holds its address.
 
     `slot` picks the worker's private buffers (the worker id, except under
     the K split, where `worker_id` is the column part and several slices
@@ -2520,6 +2536,11 @@ def _amx_sweep_worker[
         tall = False
     if ring:
         ntail = 0
+    # A prepacked B has no pack for these routes to fuse into.
+    comptime if PRE:
+        ring = False
+        tall = False
+        ntail = 0
     var tacc = stack_allocation[2048, Float32]()
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
@@ -2596,7 +2617,16 @@ def _amx_sweep_worker[
                         var kc = min(kc_len, kp - k0)
                         # A single K block is packed once per group and reused
                         # by every M block; K blocks are repacked per M block.
-                        if num_kblocks > 1 or not packed:
+                        comptime if PRE:
+                            # B came packed (`PackedB`, its address in
+                            # `ks_c`): K block kb of j-tile jt sits at
+                            # (kb * num_j_tiles + jt) * tile_elems, so the
+                            # group's tiles are already tile_elems apart, as
+                            # the pack below lays them.
+                            bp = ks_c.unsafe_bitcast[Scalar[tdt]]() + (
+                                kb * num_j_tiles + jg
+                            ) * tile_elems
+                        if not PRE and (num_kblocks > 1 or not packed):
                             packed = True
                             # Every packed panel is its own store stream;
                             # `pack_sub` j-tiles at a time keeps the stream
@@ -3191,6 +3221,7 @@ def _amx_sweep[
     s_org: ImmOrigin,
     //,
     CONVERT_A: Bool = False,
+    PRE: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -3234,7 +3265,8 @@ def _amx_sweep[
     ks_c: Pointer[Float32, MutUntrackedOrigin],
     ks_stride: Int,
 ):
-    """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers. A
+    """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers.
+    With PRE, B comes prepacked (`PackedB`) and `ks_c` holds its address. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
     rows are `a_view.stride` elements apart); B and C in the storage dtype.
 
@@ -3271,15 +3303,15 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, mode, ks, ks_c, ks_stride, worker_id,
                 )
             elif mode == 2:
-                _amx_sweep_worker[PIECES=True](
+                _amx_sweep_worker[PIECES=True, PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             elif mode == 1:
-                _amx_sweep_worker[NT=True](
+                _amx_sweep_worker[NT=True, PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
-                _amx_sweep_worker(
+                _amx_sweep_worker[PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
 

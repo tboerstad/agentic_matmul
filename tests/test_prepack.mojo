@@ -1,0 +1,123 @@
+# `pack_b` / `matmul_prepacked`: a bf16 B packed once for the AMX kernel.
+# Checks, over ragged and aligned shapes (M, N and K off and on multiples of
+# 32, one and several K blocks, few rows and many):
+#   * C matches an f64 reference within bf16 rounding;
+#   * C is bit-identical to the plain AMX sweep at the same geometry, which
+#     packs B in the call (`amx_bf16_gemm_geo` with no prepacked B);
+#   * one PackedB serves many calls and A of different heights;
+#   * a shape mismatch raises.
+# Run from the repo root: mojo run -I . tests/test_prepack.mojo
+from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
+from matmul.amx import _amx_geometry, _amx_geometry_bf16, amx_bf16_gemm_geo, amx_usable
+from std.math import abs, ceildiv
+
+comptime D = DType.bfloat16
+
+
+def fill(mut m: Matrix[D], seed: UInt64):
+    var h = seed
+    for i in range(m.rows):
+        for j in range(m.cols):
+            h = h * 6364136223846793005 + 1442695040888963407
+            m[i, j] = Scalar[D](Float32(Int((h >> 33) % 2001) - 1000) * 0.001)
+
+
+def check(m: Int, n: Int, k: Int) raises:
+    var a = Matrix[D](m, k)
+    var b = Matrix[D](k, n)
+    fill(a, UInt64(m * 31 + k))
+    fill(b, UInt64(n * 17 + k))
+    var pb = pack_b(b)
+    var c = Matrix[D](m, n)
+    for i in range(m):
+        for j in range(n):
+            c[i, j] = Scalar[D](77.0)
+    matmul_prepacked(c, a, pb)
+    # Against an f64 reference: the products of bf16 inputs are exact in
+    # f32, the sum is f32, and C rounds once to bf16.
+    var worst = Float64(0)
+    for i in range(m):
+        for j in range(n):
+            var r = Float64(0)
+            var mag = Float64(0)
+            for p in range(k):
+                var t = Float64(a[i, p]) * Float64(b[p, j])
+                r += t
+                mag += abs(t)
+            var err = abs(Float64(c[i, j]) - r) / (mag + 1e-30)
+            worst = max(worst, err)
+    if worst > 1e-2:
+        raise Error(String("prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
+    # Against the sweep that packs B itself, at the same geometry.
+    if pb.amx:
+        var kp = 32 * ceildiv(k, 32)
+        var g = _amx_geometry_bf16(m, k, n, True)
+        var group = g[1]
+        var mbb = g[2]
+        var piece = g[3]
+        var nt = g[4]
+        if min(32 * max(1, ceildiv(g[0], 32)), kp) != pb.kc_len:
+            var geo = _amx_geometry(k)
+            group = geo[1]
+            mbb = geo[2]
+            piece = 0
+            nt = 0
+        var c2 = Matrix[D](m, n)
+        amx_bf16_gemm_geo(c2, a, b, pb.kc_len, group, mbb, 0, piece, nt)
+        var diff = 0
+        for i in range(m):
+            for j in range(n):
+                if c[i, j] != c2[i, j]:
+                    diff += 1
+        if diff > 0:
+            raise Error(String("prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from the plain sweep in " + String(diff) + " elements")
+
+
+def reuse() raises:
+    # One PackedB, A of several heights, twice each.
+    var k = 1000
+    var n = 300
+    var b = Matrix[D](k, n)
+    fill(b, 5)
+    var pb = pack_b(b)
+    for rep in range(2):
+        for m in [1, 7, 33, 96, 257]:
+            var a = Matrix[D](m, k)
+            fill(a, UInt64(m + rep))
+            var c = Matrix[D](m, n)
+            var c_ref = Matrix[D](m, n)
+            matmul_prepacked(c, a, pb)
+            matmul_dispatch(c_ref, a, b)
+            for i in range(m):
+                for j in range(n):
+                    var d = abs(Float64(c[i, j]) - Float64(c_ref[i, j]))
+                    if d > 0.02 * (abs(Float64(c_ref[i, j])) + 1.0):
+                        raise Error(String("reuse m=") + String(m) + " mismatch at " + String(i) + "," + String(j))
+
+
+def mismatch() raises:
+    var b = Matrix[D](64, 32)
+    var pb = pack_b(b)
+    var a = Matrix[D](8, 63)
+    var c = Matrix[D](8, 32)
+    var raised = False
+    try:
+        matmul_prepacked(c, a, pb)
+    except:
+        raised = True
+    if not raised:
+        raise Error("matmul_prepacked accepted a K mismatch")
+
+
+def main() raises:
+    print("AMX bf16:", amx_usable[D]())
+    var shapes = [
+        (1, 64, 64), (5, 33, 70), (16, 16, 16), (32, 32, 32), (33, 47, 51),
+        (69, 368, 1133), (96, 300, 2048), (100, 100, 3100), (128, 129, 4100),
+        (300, 300, 300), (257, 500, 777), (512, 64, 6000), (64, 1000, 96),
+    ]
+    for s in shapes:
+        check(s[0], s[1], s[2])
+    reuse()
+    mismatch()
+    print("all passed")
