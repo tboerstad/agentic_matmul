@@ -1419,11 +1419,22 @@ def matmul_dispatch[
     # level or lost (700x300x320 0.95x), and so did K = 100 (500x400x100
     # 0.94-0.97x). Outside the bands it lost at 225+ rows over K from 500
     # (375x183x2109 0.82x), at 8 rows (8x368x1133 0.85x) and under 3 << 20
-    # (60x260x140 0.75x, 50x280x160 0.92x, 64x256x128 0.93x). Measured on 4
-    # cores and a 2 MB L2 only, so the gate asks for both.
+    # (60x260x140 0.75x, 50x280x160 0.92x, 64x256x128 0.93x).
+    # 16-39 rows win once B passes 6.5 MB, out of the four L2s
+    # (33x722x1907 1.20-1.22x, 24x900x1000 1.37x, 16x1536x600 1.37-1.41x,
+    # 36x1536x2000 1.22-1.26x, 39x300x3000 1.22-1.28x, 16x256x4000
+    # 1.21-1.26x; after an f32 call 1.17-1.34x, cold 1.0-1.22x). Below that
+    # the routes further down are faster (16x768x1024 0.73-0.78x,
+    # 16x368x1133 0.80x, 24x300x800 0.86-0.90x), and so they are at 16-19
+    # rows on N under 1024 and K under 2048 (16x700x1300 0.83-0.88x).
+    # Measured on 4 cores and a 2 MB L2 only, so the gate asks for both.
     comptime if dtype == DType.float64 and not _IS_16_REG:
         if (
             (40 <= m <= 200 and 256 <= n <= 1536 and 128 <= k <= 4000 and m * n * k >= (3 << 20))
+            or (
+                16 <= m < 40 and 256 <= n <= 1536 and k <= 4000
+                and k * n * 8 >= (13 << 19) and (m >= 20 or k >= 2048 or n >= 1024)
+            )
             or (
                 200 < m <= 700 and 300 <= n <= 600 and 128 <= k <= 320
                 and m * k * 8 <= _l2_nine_sixteenths()
