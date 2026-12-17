@@ -1262,8 +1262,25 @@ def matmul_dispatch[
                 # 3000x2000x100 1.32x, 1171x634x671 1.10x, 845x459x1159
                 # 1.09x over the copies (Emerald Rapids, 4 cores). Up to 256
                 # columns it lost (5000x128x512 0.88x, 4000x256x1000 0.95x),
-                # and its f32 A copy stays within the kept workspace.
-                if k <= 2048 and n > 256 and m * k <= (8 << 20):
+                # and its f32 A copy stays within the kept workspace. K up
+                # to 4096 still won there (334x384x3000 1.33x, 1000x1000x4096
+                # 1.17x, 2048x1024x4096 1.12x, 475x345x2643 1.14x); from
+                # about 5000 it read level or lost (334x384x6690 0.81-0.94x,
+                # 600x400x8000 0.77x). Past K = 2048 a bigger A copy slowed
+                # the small call that follows (128x128x512 after 1000x1000x4096
+                # 0.61-0.67x, after 500x500x4096 0.79x), so there A stops at
+                # 1.5M elements (6 MB as f32).
+                # Under 512 KB of f32 B the no-pack tiles on widened A and
+                # B ran ahead of both: 16384x256x64 1.56x, 8192x512x128
+                # 1.10x, 4096x1024x128 1.10x, 6000x512x96 1.13x (2048x2048x128,
+                # at 1 MB, lost 0.84x).
+                if n >= 96 and k * n * 4 <= (1 << 19) and m * k <= (8 << 20):
+                    nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+                    return
+                if n > 256 and (
+                    (k <= 2048 and m * k <= (8 << 20))
+                    or (k <= 4096 and m * k <= (3 << 19))
+                ):
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                     return
             var held = widen_acquire()
