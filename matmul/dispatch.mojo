@@ -478,18 +478,17 @@ def _thin_n[
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                     if 64 < n and n != 96:
-                        # Up to 512 rows over a K of at most 512, on 6 or 9
-                        # vectors (or 8, which 8x3 runs as 3 + 3 + 2), the
-                        # 8x3 tile (24 accumulators, like 6x4) splits N into
-                        # whole 3-vector panels and short M into fewer row
-                        # blocks: Emerald Rapids, 4 cores, separate processes
-                        # over 20 rounds: 56x126x176 1.08x, 100x90x300 1.05x,
-                        # 377x87x72 1.04x, 128x127x512 1.04x, 300x120x64
-                        # 1.03x. Taken on 7 vectors or a deeper K it lost
-                        # (150x110x120 0.88x, 64x100x1000 0.93x, 256x100x2000
-                        # 0.85x).
-                        var nvec = ceildiv(n, NELTS)
-                        if m <= 512 and k <= 512 and (nvec % 3 == 0 or nvec == 8):
+                        # Up to 512 rows over a K of at most 512, on 6
+                        # vectors (81-95 columns), the 8x3 tile (24
+                        # accumulators, like 6x4) splits N into two whole
+                        # 3-vector panels and short M into fewer row blocks:
+                        # Emerald Rapids, 4 cores, separate processes:
+                        # 377x87x72 1.03-1.06x, 100x90x300 1.015-1.035x.
+                        # On 8 or 9 vectors it lost warm (56x126x176
+                        # 0.87-0.975x, 256x136x256 0.96x), on 7 vectors or a
+                        # deeper K too (150x110x120 0.88x, 64x100x1000 0.93x,
+                        # 256x100x2000 0.85x).
+                        if m <= 512 and k <= 512 and ceildiv(n, NELTS) == 6:
                             nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                             return
                         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
