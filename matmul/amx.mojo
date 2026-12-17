@@ -1605,7 +1605,17 @@ def amx_bf16_gemm_geo[
     if num_workers > 1:
         bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
+    # The padded tail of A (its last m % 32 rows): with the M split only the
+    # worker of the last block reads it, but off the M split (the N or 2D
+    # split) every worker of the last row block does. Padded once on the
+    # calling core, each of them then fetched it from that core's cache: on
+    # a 4-core Emerald Rapids 69x368x1133 ran 30 us against 21 us for
+    # 64x368x1133 and 27 us for 96x368x1133. So off the M split each of
+    # those workers pads a copy of its own.
+    var tail_own = m_rem > 0 and not split_m and num_workers > 1 and ks == 0
     var mt_elems = 32 * kp if m_rem > 0 else 0
+    if tail_own:
+        mt_elems *= num_workers
     # K split: a padded A tail per worker, of its own slice, and one f32
     # partial of C per slice, padded to whole 32x32 blocks. The extra 16
     # columns keep the rows of a partial off a common 4 KB offset.
@@ -1677,7 +1687,7 @@ def amx_bf16_gemm_geo[
     # every worker needs it before its first row block.
     # With claimed chunks any worker may reach the last block first, so the
     # caller pads it.
-    var pad_in_worker = split_m and chunk == 0
+    var pad_in_worker = (split_m and chunk == 0) or tail_own
     var ctr = (sbase + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
     for w in range(num_workers if chunk > 0 else 0):
         for gi in range(ngroups):
@@ -1826,8 +1836,11 @@ def _amx_sweep_worker[
         mb1 = ((wr + 1) * mblocks) // 2
     if jt0 >= num_j_tiles or mb0 >= mblocks:
         return
+    # Off the M split every worker that sweeps the last A block pads its
+    # own copy of the tail (see `amx_bf16_gemm_geo`).
+    var mtb = mt_buf + (slot * 32 * kp if (pad_in_worker and not split_m and not KS) else 0)
     if m_rem > 0 and pad_in_worker and mb1 == mblocks:
-        _amx_pad_a_tail(a_view, mt_buf, kp)
+        _amx_pad_a_tail(a_view, mtb, kp)
 
     var bp = bp_buf + slot * bp_per_worker
     var kt = kt_buf + slot * 1024
@@ -2000,7 +2013,7 @@ def _amx_sweep_worker[
                                                 )
                                             elif padded_block:
                                                 _amx_k_run(
-                                                    mt_buf, 16 * kp, 2 * kp, 32, bpg,
+                                                    mtb, 16 * kp, 2 * kp, 32, bpg,
                                                     half, s_lo, s_hi, two_tall, two_wide,
                                                     nt, True, apc,
                                                 )
@@ -2103,7 +2116,7 @@ def _amx_sweep_worker[
                                                 )
                                             elif padded_block:
                                                 _amx_k_run(
-                                                    mt_buf + k0, 16 * kp, 2 * kp, 32, bpg,
+                                                    mtb + k0, 16 * kp, 2 * kp, 32, bpg,
                                                     half, 0, steps, two_tall, two_wide,
                                                     nt, True, ablk,
                                                 )
@@ -2141,7 +2154,7 @@ def _amx_sweep_worker[
                                           elif padded_block:
                                               for s in range(steps):
                                                   _amx_k_step[NT=True](
-                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           else:
@@ -2175,7 +2188,7 @@ def _amx_sweep_worker[
                                           elif padded_block:
                                               for s in range(steps):
                                                   _amx_k_step(
-                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           else:
