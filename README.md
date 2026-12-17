@@ -67,6 +67,15 @@ Granite Rapids VM FAST f32 ran 2.65x ACCURATE f32 and 1.34x torch "medium"
 (measured with a `--target-cpu sapphirerapids` build) ACCURATE f16 runs at the
 f32 FMA rate, 0.46x the old f16-accumulating path, and FAST keeps that path.
 
+For a bf16 weight that many calls reuse, `pack_b(w)` packs it once into the
+AMX tile layout and `matmul_prepacked(c, a, pb)` runs C = A * W without the
+per-call pack of B (`matmul/prepack.mojo`), as oneDNN and MKL do for weights
+packed in advance. On the 4-core Emerald Rapids VM that ran 1.06-2.3x the
+plain call (prefill 96x11008x2048 1.59x, 512x4096x4096 1.21x, 32x4096x4096
+2.2x), except where the plain call splits a deep K over the cores
+(334x384x6690, 1589x1174x5840: 0.89-0.90x). Without AMX it keeps a plain copy
+of B and calls `matmul_dispatch`.
+
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and
 `6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`).
@@ -126,13 +135,14 @@ matmul/           the library (a Mojo package)
   gemv.mojo         decode_gemv (M = 1)
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
+  prepack.mojo      pack_b / matmul_prepacked: a bf16 B packed once for AMX
   matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on
   tile.mojo         Tile, a zero-cost window into a row-major buffer
   cpu_cache.mojo    memoized cpuid L2/L3 detection
   workspace.mojo    Scratch, reusable 64-byte aligned pack workspace
   sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
 bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
-tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf)
+tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf, test_prepack)
 examples/         demo.mojo, the post-setup smoke test
 docs/             DESIGN.md, SOL.md, COMPARISON.md
 sol/              C speed-of-light tools (FMA peak + memory bandwidth)
