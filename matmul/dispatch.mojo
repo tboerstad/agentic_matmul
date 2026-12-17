@@ -982,6 +982,23 @@ def _f16_ncols_ok(m: Int, n: Int, k: Int, mnk: Int) -> Bool:
         )
 
 
+def _bf16_fma_rows_ok() -> Bool:
+    """Whether the bf16 FMA routes for 8-31 rows (`bf16_ksplit_gemm`,
+    `bf16_ncols_gemm`) may run ahead of the AMX tile kernel: only with more
+    than one core. On one core the serial tile kernel ran ahead of them
+    (Emerald Rapids, single-core build, separate processes: 18x85x7562 1.79x,
+    20x64x6000 2.2x, 24x96x2000 4.0x, 31x48x4000 3.0x, 12x64x8000 1.55x,
+    18x3012x26 1.07x, 12x5233x19 1.17x, 31x2000x60 2.95x,
+    16x2000x100 2.4x, 24x4000x16 1.8x, 8x4096x64 1.33x). The callers keep
+    the FMA routes on one core where the tile kernel held or lost: 2-8 rows
+    on the K split (4x64x4000 0.72x, 2x64x8000 0.48x, 8x128x4000 0.73x
+    through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and
+    25-31 rows under 2^21 on the column split (28x986x54 0.94x). Asked
+    after the shape tests: the core count is a runtime query that costs a
+    cold call 2-3 us."""
+    return num_physical_cores() > 1
+
+
 def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     """Whether a bf16 shape of 2-31 rows over a deep K and a narrow N runs
     the K split that reads B in place (`bf16_ksplit_gemm`, AVX-512). The
@@ -1157,6 +1174,11 @@ def matmul_dispatch[
             )
             and amx_usable[dtype]()
             and pool_is_warm()
+            and (
+                dtype != DType.bfloat16
+                or (m >= 25 and mnk_b < (1 << 21))
+                or _bf16_fma_rows_ok()
+            )
         ):
             comptime if simd_width_of[DType.float32]() == 16:
                 comptime assert BF16_NCOLS_KMAX >= 128, "the band's K fits bf16_ncols_gemm"
@@ -1210,10 +1232,15 @@ def matmul_dispatch[
     comptime if dtype == DType.bfloat16 and not _IS_16_REG and simd_width_of[DType.float32]() == 16:
         if _bf16_ksplit_ok(m, n, k) and (
             m <= 7
-            or (9 <= m <= 20 and k >= 4000 and (n <= 64 or (n <= 85 and k >= 7000)))
             or (
-                amx_usable[dtype]()
-                and (m * n * k >= (1 << 23) or pool_is_warm())
+                (m <= 8 or m * n * k < (1 << 21) or not amx_usable[dtype]() or _bf16_fma_rows_ok())
+                and (
+                    (9 <= m <= 20 and k >= 4000 and (n <= 64 or (n <= 85 and k >= 7000)))
+                    or (
+                        amx_usable[dtype]()
+                        and (m * n * k >= (1 << 23) or pool_is_warm())
+                    )
+                )
             )
         ):
             bf16_ksplit_gemm(c, a, b)
@@ -1228,8 +1255,17 @@ def matmul_dispatch[
             # read 0.82-0.92x on 2x64x8000 in review. From 2^19, where no
             # other gate of the same call asks (the cascade asks below it).
             and (
-                dtype == DType.bfloat16
-                or (amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm())
+                (
+                    dtype == DType.bfloat16
+                    and (
+                        m == 2 or m * n * k < (1 << 21) or not amx_usable[dtype]()
+                        or _bf16_fma_rows_ok()
+                    )
+                )
+                or (
+                    dtype == DType.float16
+                    and amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm()
+                )
             )
         ):
             # f16 reads B in place too (`bf16_ksplit_gemm` is written over
