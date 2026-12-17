@@ -459,7 +459,7 @@ comptime _AMX_PIECE_MIN_STEPS = 25
 comptime _AMX_NT_MIN_STEPS = 9
 
 
-def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, Int]:
+def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False) -> Tuple[Int, Int, Int, Int, Int]:
     """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
     steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
     (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
@@ -509,6 +509,20 @@ def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, 
     var geo = _amx_geometry(k)
     var steps = ceildiv(k, 32)
     if geo[0] < k:
+        # One or two j-tiles: the whole packed B (k x 64 bytes per j-tile)
+        # fits the L2 even past K 3072, so from 1024 rows the sweep takes
+        # the whole K in one block and keeps the accumulators in the tiles,
+        # in place of 2048-deep K blocks and their scratch round trips (bf16
+        # only, `one_kb_thin`: f16 is not measured; EMR,
+        # 4 cores, bf16: 2048x64x3200 1.42x, 2048x64x4096 1.38x, 4096x60x4096
+        # 1.35x, 1024x33x4096 1.32x, 2048x48x8192 1.27x, 3106x64x8172
+        # 1.23x, 1024x32x4096 1.21x). At 128-512 rows it read level, and
+        # three j-tiles (3106x65x8172) 1.02x.
+        var l2t = l2_cache_size()
+        var l2t_eff = l2t if l2t > 0 else 2 * 1024 * 1024
+        var jt = ceildiv(n, 32)
+        if one_kb_thin and m >= 1024 and n > 0 and jt <= 2 and jt * k * 64 <= (5 * l2t_eff) // 8:
+            return (k, jt, 64, 0, 0)
         return (geo[0], geo[1], geo[2], 0, 0)
     # Under 192 rows past K 768 the hinted B load lost on 4 cores
     # (128x2048x1024 0.89x, 64x640x3072 0.97x; 128x4096x512 1.03x), and past
@@ -1743,8 +1757,11 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy, 0.6-3x).
     In review (Emerald Rapids, 14 rounds) N past 256 under K 4000 lost too
     (16x512x2000 0.76x, 20x300x1500 0.83x), and so did 31x1024x8000
-    (0.93x) and 31x128x1500 (0.92x), so up to 31 rows N stops at 256
-    under K 4000 and at 512, and K under 2000 needs 24 rows or fewer.
+    (0.93x) and 31x128x1500 (0.92x), and on a shallower K at 9-31 rows
+    (12x256x3000 0.68x, 24x128x1500 0.87x, 10x96x2200 0.86x) and 33-63
+    rows (36x200x2000 0.73x, 33x300x2000 0.75x, 45x250x2500 0.80x). So up
+    to 31 rows N stops at 512, N 200 and wider needs K 4000, and K starts
+    at 2000 from 16 rows and at 3000 below; from 33 rows K starts at 4000.
 
     33-63 rows from K 1500 too, to N 300, where the second A block is a
     ragged one (in one process: 33x64x3000 2.3x, 40x128x4000 2.0x,
@@ -1774,12 +1791,12 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
         if cores < 2 or ceildiv(k, 32) < 11 * cores:
             return 0
         return cores
-    if m < 9 or m == 32 or n < 16 or k < 1500 or m * n * k < (1 << 21):
+    if m < 9 or m == 32 or n < 16 or k < 2000 or m * n * k < (1 << 21):
         return 0
     if m > 32:
-        if n > 300:
+        if n > 300 or k < 4000:
             return 0
-    elif (k < 2000 and (n < 128 or m > 24)) or (n > 256 and k < 4000) or n > 512:
+    elif n > 512 or (n >= 200 and k < 4000) or (k < 3000 and m < 16):
         return 0
     # Slices at least 11 steps (352) deep: on a many-core part a shallow
     # slice would leave each worker a few K steps for its fork and partials.
@@ -1835,7 +1852,7 @@ def amx_bf16_gemm[
                 c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0
             )
             return
-        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
+        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols, dtype == DType.bfloat16)
         var piece = g[3]
         # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
