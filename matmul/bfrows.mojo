@@ -148,6 +148,10 @@ def _widen_rows_as[
 ):
     """Rows [i, i+r) of `a` in f32 at dst, `stride` elements apart."""
     var k = a.cols
+    var lane = SIMD[DType.int32, 16]()
+    comptime for e in range(16):
+        lane[e] = Int32(e)
+    var mask = lane.lt(SIMD[DType.int32, 16](Int32(k % 16)))
     for q in range(r):
         var s = a.row(i + q)
         var d = dst + q * stride
@@ -155,9 +159,12 @@ def _widen_rows_as[
         while j + 16 <= k:
             (d + j).unsafe_store((s + j).unsafe_load[width=16]().cast[F32]())
             j += 16
-        while j < k:
-            d[j] = s[j].cast[F32]()
-            j += 1
+        # The row's tail through one masked load and store (a scalar tail
+        # cost more than the vectors at short K).
+        if j < k:
+            masked_store[16](
+                masked_load[16](s + j, mask, SIMD[SDT, 16](0)).cast[F32](), d + j, mask
+            )
 
 
 comptime _KS_KP = 256
