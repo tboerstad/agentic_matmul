@@ -1003,7 +1003,7 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     )
 
 
-@always_inline
+@no_inline
 def _amx_ring_steps[
     dtype: DType, tdt: DType, adt: DType, b_org: ImmOrigin, a_org: Origin,
     k_org: Origin, d_org: MutOrigin,
@@ -1062,6 +1062,102 @@ def _amx_ring_steps[
                 )
             else:
                 _amx_k_step(kt, 512, 64, lb, 512, two_tall, two_wide, ablk)
+
+
+
+@always_inline
+def _amx_tall_step[
+    tdt: DType, o1: Origin, o3: Origin, o4: Origin, //, dtype: DType
+](
+    at: Pointer[Scalar[tdt], o1], ah: Int, ast: Int,
+    a2s: Pointer[Scalar[tdt], o3], a2_stride: Int, lb: Pointer[Scalar[tdt], o4],
+):
+    """One 32-deep step of `_amx_tall_tile`: the six tile products of the
+    two blocks over the ring's two B panels, reloading the A tiles into
+    tile 6 as the order needs them."""
+    _tile_load[7](lb, 64)
+    _tile_load[6](at, ast)
+    _tile_dp[dtype, 0, 6, 7]()
+    _tile_load[6](at + ah, ast)
+    _tile_dp[dtype, 2, 6, 7]()
+    _tile_load[6](a2s, a2_stride)
+    _tile_dp[dtype, 4, 6, 7]()
+    _tile_load[7](lb + 512, 64)
+    _tile_dp[dtype, 5, 6, 7]()
+    _tile_load[6](at + ah, ast)
+    _tile_dp[dtype, 3, 6, 7]()
+    _tile_load[6](at, ast)
+    _tile_dp[dtype, 1, 6, 7]()
+
+@no_inline
+def _amx_tall_tile[
+    dtype: DType, tdt: DType, adt: DType, b_org: ImmOrigin, a_org: Origin,
+    k_org: Origin, m_org: Origin, c_org: MutOrigin, s_org: MutOrigin,
+](
+    b_view: Tile[dtype, b_org],
+    c_view: Tile[dtype, c_org],
+    ring: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    k0: Int, k: Int, j0: Int, steps: Int, src_steps: Int,
+    a0: Pointer[Scalar[adt], a_org], a_half: Int, a_stride: Int,
+    kt: Pointer[Scalar[tdt], k_org],
+    a2: Pointer[Scalar[tdt], m_org], a2_stride: Int,
+    scg: Pointer[Float32, s_org],
+    i0: Int, rows2: Int,
+):
+    """The K sweep of one whole 32-column j-tile for a worker whose rows are
+    one 32-row block and a last block of at most 16 rows (`rows2`, read from
+    the zero-padded copy `a2`): each B step is packed once into the L1 ring
+    (see `_amx_ring_steps`) and serves both blocks. The 32-row block
+    accumulates in tiles 0-3 and the short one in tiles 4-5, with A in tile
+    6 and B in tile 7 (`_amx_tall_step`); both are then narrowed into C.
+    Each C element sums the same products in the same order as on the
+    two-pass path."""
+    comptime if dtype == tdt:
+        _tile_zero[0]()
+        _tile_zero[1]()
+        _tile_zero[2]()
+        _tile_zero[3]()
+        _tile_zero[4]()
+        _tile_zero[5]()
+        for s in range(steps):
+            var lb = ring + (s % 2) * 1024
+            var kr0 = k0 + 32 * s
+            var live = min(32, k - kr0)
+            var rb = b_view.addr(kr0, j0)
+            if live == 32:
+                comptime for k2 in range(16):
+                    var v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
+                    var v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
+                    var iv = v0.interleave(v1)
+                    (lb + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]()))
+                    (lb + 512 + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]()))
+            else:
+                for k2 in range(16):
+                    var v0 = SIMD[dtype, 32](0)
+                    var v1 = SIMD[dtype, 32](0)
+                    if 2 * k2 < live:
+                        v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
+                    if 2 * k2 + 1 < live:
+                        v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
+                    var iv = v0.interleave(v1)
+                    (lb + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]()))
+                    (lb + 512 + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]()))
+            if s < src_steps:
+                _amx_tall_step[dtype](
+                    (a0 + s * 32).unsafe_bitcast[Scalar[tdt]](), a_half,
+                    a_stride, a2 + s * 32, a2_stride, lb,
+                )
+            else:
+                _amx_tall_step[dtype](kt, 512, 64, a2 + s * 32, a2_stride, lb)
+        _tile_store[0](scg, 64)
+        _tile_store[1](scg + 256, 64)
+        _tile_store[2](scg + 512, 64)
+        _tile_store[3](scg + 768, 64)
+        _amx_store_c_pair(c_view, scg, i0, j0, 16)
+        _amx_store_c_pair(c_view, scg + 512, i0 + 16, j0, 16)
+        _tile_store[4](scg, 64)
+        _tile_store[5](scg + 256, 64)
+        _amx_store_c_pair(c_view, scg, i0 + 32, j0, rows2)
 
 
 @always_inline
@@ -1909,12 +2005,22 @@ def _amx_sweep_worker[
     # 4 KB ring in the L1 right before the step's tile products
     # (`_amx_ring_steps`); a ragged last j-tile still packs the usual way.
     var ring = False
+    var tall = False
     comptime if dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not NT and not PIECES and not KS:
         # Not on a short K split by columns over C rows that are not whole
         # cache lines (32x300x500: 0.91-0.97x), where the straddled C lines
         # set the pace.
         ring = (
             mb1 - mb0 == 1 and num_kblocks == 1 and not dyn and not pack_a
+            and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
+        )
+        # A worker whose second and last block holds at most 16 rows (33-48
+        # rows on the column split) runs both blocks over one ring
+        # (`_amx_tall_tile`) instead of two passes over a packed B:
+        # 33x722x1907 1.19x, 33x1024x1024 1.5x, 40x722x1907 1.12x.
+        tall = (
+            mb1 - mb0 == 2 and mb1 == mblocks and m_rem > 0 and m - 32 * (mb1 - 1) <= 16
+            and num_kblocks == 1 and not dyn and not pack_a
             and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
         )
     # A second pass over the groups picks up what a slow worker has left
@@ -1995,7 +2101,7 @@ def _amx_sweep_worker[
                             # Every packed panel is its own store stream;
                             # `pack_sub` j-tiles at a time keeps the stream
                             # count within what the cache follows.
-                            if ring:
+                            if ring or tall:
                                 var tl = tiles - 1
                                 if (jg + tiles) * 32 > n:
                                     _pack_vnni_group(
@@ -2162,6 +2268,14 @@ def _amx_sweep_worker[
                                 var scg = sc + (g % 2) * 1024 if num_kblocks == 1 else (
                                     sc + ((ib - ic) * group + g) * 1024
                                 )
+                                if tall and rem == 32:
+                                    if ib == mb0:
+                                        _amx_tall_tile(
+                                            b_view, c_view, ring_buf, k0, k, j0, steps, src_steps,
+                                            a_view.addr(i0, k0), 16 * a_view.stride, a_stride,
+                                            kt, mt_buf + k0, 2 * kp, scg, i0, m - i0 - 32,
+                                        )
+                                    continue
 
                                 if kb == 0:
                                     _tile_zero[0]()
