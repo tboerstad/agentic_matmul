@@ -64,4 +64,15 @@ def main() raises:
     intact[DType.float16](300, 300, 5000, 0.001)
     intact[DType.bfloat16](320, 256, 7000, 0.02)
     intact[DType.float16](256, 320, 4999, 0.001)
+    # f16 takes the K split past 320 rows and columns and on whole K steps.
+    intact[DType.float16](334, 384, 6690, 0.001)
+    intact[DType.float16](1589, 1174, 5840, 0.001)
+    intact[DType.float16](512, 512, 4096, 0.001)
+    # f16 deep-K route.
+    intact[DType.float16](512, 2048, 11008, 0.001)
+    # f16 few rows over a deep K, B read in place (built binary, warm pool;
+    # under `mojo run` the pool is off and these take the AMX kernel).
+    intact[DType.float16](18, 85, 7562, 0.001)
+    intact[DType.float16](2, 64, 8000, 0.001)
+    intact[DType.float16](9, 40, 4000, 0.001)
     print("all passed")
