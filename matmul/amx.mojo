@@ -1645,6 +1645,11 @@ def amx_bf16_gemm_geo[
     var chunk = 0
     if split_m and num_kblocks == 1 and num_workers > 1 and ks == 0:
         chunk = 1
+    # With claimed chunks any worker may take units of the last A block:
+    # each pads its own copy when it first does.
+    if m_rem > 0 and split_m and chunk > 0:
+        tail_own = True
+        mt_elems = num_workers * 32 * kp
     var ctr_bytes = 64 * (num_workers * ngroups + 1) if chunk > 0 else 0
     var body_bytes = (
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
@@ -1837,9 +1842,13 @@ def _amx_sweep_worker[
     if jt0 >= num_j_tiles or mb0 >= mblocks:
         return
     # Off the M split every worker that sweeps the last A block pads its
-    # own copy of the tail (see `amx_bf16_gemm_geo`).
-    var mtb = mt_buf + (slot * 32 * kp if (pad_in_worker and not split_m and not KS) else 0)
-    if m_rem > 0 and pad_in_worker and mb1 == mblocks:
+    # own copy of the tail, and with claimed chunks each worker pads its
+    # copy when it first takes a unit of that block (see
+    # `amx_bf16_gemm_geo`).
+    var mtb = mt_buf + (
+        slot * 32 * kp if (pad_in_worker and (not split_m or chunk > 0) and not KS) else 0
+    )
+    if m_rem > 0 and pad_in_worker and mb1 == mblocks and chunk <= 0:
         _amx_pad_a_tail(a_view, mtb, kp)
 
     var bp = bp_buf + slot * bp_per_worker
@@ -1855,6 +1864,7 @@ def _amx_sweep_worker[
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
     var passes = 2 if (dyn and ngroups > 1) else 1
+    var tail_done = False
     var last_ib = -1
     for _ in range(passes):
         var jg = jt0
@@ -1947,6 +1957,9 @@ def _amx_sweep_worker[
                             var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
                             var two_tall = rows1 > 0
                             var padded_block = m_rem > 0 and ib == mblocks - 1
+                            if padded_block and dyn and pad_in_worker and not tail_done:
+                                _amx_pad_a_tail(a_view, mtb, kp)
+                                tail_done = True
                             # A claimed chunk often continues the A block of
                             # the last one: its copies are still in place.
                             var fresh = not dyn or ib != last_ib
