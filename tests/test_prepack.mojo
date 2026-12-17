@@ -33,7 +33,21 @@ def check(m: Int, n: Int, k: Int) raises:
     for i in range(m):
         for j in range(n):
             c[i, j] = Scalar[D](77.0)
+    # Under 2^23 the few-row K split runs only while the pool is warm, so
+    # warm it first and take the call and its plain-route reference back to
+    # back: both then see the same pool state and take the same route.
+    var cw = Matrix[D](m, n)
+    matmul_prepacked(cw, a, pb)
     matmul_prepacked(c, a, pb)
+    var c2_ref = Matrix[D](m, n)
+    if pb.amx:
+        var ks_few = amx_few_rows_ks(m, n, k)
+        if ks_few > 0 and (
+            (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
+        ):
+            amx_bf16_ksplit_few(c2_ref, a, b, ks_few)
+        else:
+            amx_bf16_gemm(c2_ref, a, b)
     # Against an f64 reference: the products of bf16 inputs are exact in
     # f32, the sum is f32, and C rounds once to bf16.
     var worst = Float64(0)
@@ -51,14 +65,7 @@ def check(m: Int, n: Int, k: Int) raises:
         raise Error(String("prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
     # Against the same route with B packed in the call.
     if pb.amx:
-        var c2 = Matrix[D](m, n)
-        var ks_few = amx_few_rows_ks(m, n, k)
-        if ks_few > 0 and (
-            (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
-        ):
-            amx_bf16_ksplit_few(c2, a, b, ks_few)
-        else:
-            amx_bf16_gemm(c2, a, b)
+        var c2 = c2_ref^
         var diff = 0
         for i in range(m):
             for j in range(n):
