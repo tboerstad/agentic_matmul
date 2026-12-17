@@ -175,16 +175,32 @@ def _widen_a_into[
     broadcast from memory runs on a load port."""
     comptime W = 16
     var cols = a.cols
-    for r in range(rows):
+    # Rows stored back to back widen as one run, and a row's tail (or the
+    # run's) goes through one masked load and store: at short rows the
+    # scalar tail cost more than the vectors (K = 30: 14 of 30 elements per
+    # row one at a time).
+    var runs = rows
+    var run_len = cols
+    if a.stride == cols:
+        runs = 1
+        run_len = rows * cols
+    var lane = SIMD[DType.int32, W]()
+    comptime for e in range(W):
+        lane[e] = Int32(e)
+    for r in range(runs):
         var s = a.row(r0 + r)
         var d = dst + r * cols
         var j = 0
-        while j + W <= cols:
+        while j + W <= run_len:
             (d + j).unsafe_store((s + j).unsafe_load[width=W]().cast[DType.float32]())
             j += W
-        while j < cols:
-            d[j] = s[j].cast[DType.float32]()
-            j += 1
+        if j < run_len:
+            var mask = lane.lt(SIMD[DType.int32, W](Int32(run_len - j)))
+            masked_store[W](
+                masked_load[W](s + j, mask, SIMD[dtype, W](0)).cast[DType.float32](),
+                d + j,
+                mask,
+            )
 
 
 @always_inline
