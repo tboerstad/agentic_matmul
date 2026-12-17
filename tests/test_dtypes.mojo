@@ -336,7 +336,8 @@ def main() raises:
     check[DType.bfloat16](32, 200, 4096, 0.02)    # AMX, 2 K blocks, 8-col tail
     check[DType.bfloat16](64, 200, 8192, 0.02)    # AMX, 4 K blocks, 8-col tail
     check[DType.bfloat16](96, 70, 4128, 0.02)     # AMX, short last K block
-    check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks)
+    check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks); one whole-K block since 1-2 j-tiles from 1024 rows take it
+    check[DType.bfloat16](900, 40, 4128, 0.02)    # AMX, the same under 1024 rows: K blocks
     # Padded edges: M and K that are not multiples of 32 load their partial
     # A block and partial K step from zero-padded copies.
     check[DType.bfloat16](17, 100, 333, 0.02)     # AMX, one partial A block, odd K
