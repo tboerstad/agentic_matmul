@@ -1251,6 +1251,17 @@ def matmul_dispatch[
             return
     comptime if dtype == DType.float16 and not FAST:
         if _widen_f16_ok(m, n, k):
+            comptime if not _IS_16_REG:
+                # Up to K = 2048 (one K panel) the 2D pack-B-only grid on
+                # f16 storage, which reads A from its own f32 copy, skips
+                # the f32 copies of B and C: 2048x2048x128 1.24x,
+                # 3000x2000x100 1.32x, 1171x634x671 1.10x, 845x459x1159
+                # 1.09x over the copies (Emerald Rapids, 4 cores). Up to 256
+                # columns it lost (5000x128x512 0.88x, 4000x256x1000 0.95x),
+                # and its f32 A copy stays within the kept workspace.
+                if k <= 2048 and n > 256 and m * k <= (8 << 20):
+                    pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+                    return
             var held = widen_acquire()
             if held:
                 var cache = held.value()
