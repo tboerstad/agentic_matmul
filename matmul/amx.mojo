@@ -641,6 +641,32 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var panels = ceildiv(n, 16)
+        # bf16 with at least three 32-row blocks per worker (four from N =
+        # 512), N from 256 and a short K: under the N split each worker
+        # writes only N / 4 columns of every C row, so every 4 KB page of C
+        # is written by all four cores, and on a 4-core Emerald Rapids those
+        # stores often ran about half as fast as the same stores to rows of
+        # the worker's own (in one process, narrowing to a private buffer
+        # laid out like C: 2.0x; to one buffer shared like C: 1.2x). The M
+        # split gives each worker whole rows, at the price of packing all of
+        # B. In separate alternating processes against the N split: 448x256x64
+        # 1.93x, 448x256x128 1.42x, 640x256x128 1.62x, 640x256x200 1.40x,
+        # 448x384x64 1.37x, 640x384x128 1.41x, 640x512x96 1.27x, 640x1024x96
+        # 1.27x, 640x2048x64 1.30x. The N split stays ahead from K = 160 at
+        # N >= 384 and from K = 256 at N = 256 (448x384x160 0.94x,
+        # 448x768x160 0.83x, 448x256x256 0.73x), at N >= 512 with fewer than
+        # four blocks per worker (448x512x128 0.96x), with two blocks per
+        # worker (256x256x96 0.83x), and past 384 KB of B (384x2048x256
+        # 0.88x).
+        if (
+            dtype == DType.bfloat16
+            and ceildiv(m, 32) >= 3 * workers
+            and (n < 512 or ceildiv(m, 32) >= 4 * workers)
+            and n >= 256
+            and (k <= 128 or (n <= 256 and k <= 200))
+            and k * n * 2 <= 384 * 1024
+        ):
+            return True
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
             pass
@@ -795,6 +821,7 @@ def _pack_vnni_group[
     kc: Int,
     tile_elems: Int,
     tiles: Int,
+    few_rows: Bool = False,
 ):
     """Pair-interleave the K block k0 .. k0+kc of `tiles` consecutive
     32-column j-tiles of B (columns j_base .. j_base + 32*tiles, clipped to
@@ -826,8 +853,18 @@ def _pack_vnni_group[
     # 128x128x256 1.07-1.12x, 96x96x96 1.07-1.09x, 192x192x256 1.10x.
     # Ragged N stays on the 16-column path: running the full j-tiles here
     # and the last one there lost (653x238x84 0.90-0.95x).
+    # Up to 4 MB of B (under 4096 rows) on an N of whole j-tiles, with at
+    # most 256 rows of A, in bf16 and on a warm pool (`few_rows`, set by
+    # the caller), the prefetches cost more than they save as well: 48x1024x1024 1.11x, 40x1024x2048 1.08x, 256x2048x1024
+    # 1.08x (after an f32 call 1.13-1.16x). With more rows a cold call (B
+    # from memory) needed them (300x1024x1024 0.95x), and with a ragged N
+    # they paid off too (33x722x1907, 128x722x1907 0.95-0.98x).
     comptime if dtype == tdt:
-        if cols == 32 * tiles and b.rows * b.stride * size_of[Scalar[dtype]]() <= (1 << 20):
+        var b_bytes = b.rows * b.stride * size_of[Scalar[dtype]]()
+        if cols == 32 * tiles and (
+            b_bytes <= (1 << 20)
+            or (few_rows and b_bytes <= (4 << 20) and b.rows < 4096 and n % 32 == 0)
+        ):
             var half = tile_elems // 2
             for k2 in range(real // 2):
                 var r0 = b.addr(k0 + 2 * k2, j_base)
@@ -1555,14 +1592,14 @@ def _amx_chunk[
     dtype: DType
 ](
     m: Int, n: Int, k: Int, mblocks: Int, num_workers: Int, num_kblocks: Int,
-    ks: Int, split_m: Bool,
+    ks: Int, split_m: Bool, big_b_warm: Bool,
 ) -> Int:
     """The `chunk` of `amx_bf16_gemm_geo`'s sweep (see there): 1 for claimed
     chunks, 0 for a static split, -1 for a static split whose workers may
     take the L1 ring of `_amx_ring_steps`."""
     var ring_ok = False
     comptime if dtype == DType.bfloat16:
-        ring_ok = num_workers == 1 or k * n * 2 <= (1 << 20) or pool_is_warm()
+        ring_ok = num_workers == 1 or k * n * 2 <= (1 << 20) or big_b_warm
     var static_rows = False
     comptime if dtype == DType.bfloat16:
         static_rows = ring_ok and (
@@ -1713,6 +1750,21 @@ def amx_bf16_gemm_geo[
     # rows gave back 5% (16x4096x4001), and past K 1024 the copy read level
     # or lost (256x2000x1100 0.87x in review).
     var pack_a = False
+    # The prefetch-free pack past 1 MB of B (see `_pack_vnni_group`) at
+    # most 256 rows, bf16 only, and only while the pool is warm: cold, B
+    # comes from memory and the prefetches pay off (review, one call per 20
+    # ms: 48x1024x1024 0.87-0.94x, 96x1024x1024 0.89-0.95x). The ask comes
+    # last, only from 2^23, where no earlier gate of the call has asked.
+    # One pool_is_warm() ask for both uses of a warm pool past 1 MB of B:
+    # this pack and the L1 ring (see `_amx_chunk`). A second ask in the
+    # same call would find the pool warm because of the first.
+    var big_b_warm = False
+    var few_big = False
+    comptime if dtype == DType.bfloat16:
+        var few_cand = m <= 256 and m * n * k >= (1 << 23)
+        if k * n * 2 > (1 << 20) and (few_cand or num_workers > 1):
+            big_b_warm = pool_is_warm()
+        few_big = few_cand and k * n * 2 > (1 << 20) and big_b_warm
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         pack_a = (
             a_split
@@ -1832,7 +1884,9 @@ def amx_bf16_gemm_geo[
     # warm (cold 32x1536x1536 0.94-0.98x then); a smaller B held up cold
     # (72x64x1000 1.07x, 120x100x2000 1.2x). `chunk` = -1 marks a static
     # split that may take it.
-    chunk = _amx_chunk[dtype](m, n, k, mblocks, num_workers, num_kblocks, ks, split_m)
+    chunk = _amx_chunk[dtype](
+        m, n, k, mblocks, num_workers, num_kblocks, ks, split_m, big_b_warm
+    )
     var ctr_bytes = 64 * (num_workers * ngroups + 1) if chunk > 0 else 0
     var body_bytes = (
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
@@ -1894,7 +1948,7 @@ def amx_bf16_gemm_geo[
             pad_in_worker, m, n, k,
             kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group,
             mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
-            sc_per_worker, pf_c, pack_sub, False, ctr_a, ngroups, chunk,
+            sc_per_worker, pf_c, pack_sub, False, False, ctr_a, ngroups, chunk,
             1, nt_req == 1, 0, 0, ks_c, 0,
         )
     else:
@@ -1914,7 +1968,7 @@ def amx_bf16_gemm_geo[
                 ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
                 pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
                 mode + 3, ks, ks_c, ks_stride,
             )
@@ -1923,7 +1977,7 @@ def amx_bf16_gemm_geo[
                 ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
                 pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, False, 6, ks, ks_c, ks_stride,
             )
         else:
@@ -1932,7 +1986,7 @@ def amx_bf16_gemm_geo[
                 ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
                 pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a,
+                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
                 mode, 0, ks_c, 0,
             )
@@ -1989,6 +2043,7 @@ def _amx_sweep_worker[
     pf_c: Bool,
     pack_sub: Int,
     pack_a: Bool,
+    few_big: Bool,
     ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
@@ -2153,6 +2208,7 @@ def _amx_sweep_worker[
                                     _pack_vnni_group(
                                         b_view, bp + t0 * tile_elems, (jg + t0) * 32,
                                         n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                                        few_big,
                                     )
                         var last = kb == num_kblocks - 1
                         var steps = kc // 32
@@ -2568,6 +2624,7 @@ def _amx_ks_worker[
     pf_c: Bool,
     pack_sub: Int,
     pack_a: Bool,
+    few_big: Bool,
     ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
@@ -2605,7 +2662,7 @@ def _amx_ks_worker[
         k_rem if sl == ks - 1 else 0, m_rem, num_j_tiles, per, split_m,
         num_workers // ks, group, mbb, mblocks, kc_len,
         ceildiv(kp_s, kc_len), tile_elems, bp_per_worker, sc_per_worker,
-        False, pack_sub, pack_a, ctr, ngroups, 0, np, nt, part, worker_id,
+        False, pack_sub, pack_a, False, ctr, ngroups, 0, np, nt, part, worker_id,
         ks_c + sl * (32 * mblocks * ks_stride), ks_stride,
     )
 
@@ -2650,6 +2707,7 @@ def _amx_ks_dispatch[
     pf_c: Bool,
     pack_sub: Int,
     pack_a: Bool,
+    few_big: Bool,
     ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
@@ -2676,15 +2734,15 @@ def _amx_ks_dispatch[
         )
     elif mode == 5:
         _amx_ks_worker[PIECES=True](
-            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
     elif mode == 4:
         _amx_ks_worker[NT=True](
-            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
     else:
         _amx_ks_worker(
-            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
+            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
 
 
@@ -2729,6 +2787,7 @@ def _amx_sweep[
     pf_c: Bool,
     pack_sub: Int,
     pack_a: Bool,
+    few_big: Bool,
     ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
     ngroups: Int,
     chunk: Int,
@@ -2761,31 +2820,31 @@ def _amx_sweep[
     slow or starts late. Every worker packs the whole group anyway under the
     row split, so any worker can run any unit."""
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm ctr, imm ngroups, imm chunk, imm np, imm nt, imm mode, imm ks, imm ks_c, imm ks_stride}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm bp_buf, imm kt_buf, imm mt_buf, imm sc_buf, imm pad_in_worker, imm m, imm n, imm k, imm kp, imm k_rem, imm m_rem, imm num_j_tiles, imm per, imm split_m, imm num_workers, imm group, imm mbb, imm mblocks, imm kc_len, imm num_kblocks, imm tile_elems, imm bp_per_worker, imm sc_per_worker, imm a_src, imm ac_buf, imm pf_c, imm pack_sub, imm pack_a, imm few_big, imm ctr, imm ngroups, imm chunk, imm np, imm nt, imm mode, imm ks, imm ks_c, imm ks_stride}:
         # One closure type for every mode: the fork_join pool keeps its
         # helpers per closure type, and switching types between calls
         # (a pieces shape, then a plain one) made the next calls respawn
         # them (653x238x84 0.84x right after 256x1024x800).
         comptime if CONVERT_A:
             _amx_sweep_worker[CONVERT_A=True](
-                c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
             )
         else:
             if mode >= 3:
                 _amx_ks_dispatch(
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, mode, ks, ks_c, ks_stride, worker_id,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, mode, ks, ks_c, ks_stride, worker_id,
                 )
             elif mode == 2:
                 _amx_sweep_worker[PIECES=True](
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             elif mode == 1:
                 _amx_sweep_worker[NT=True](
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
                 _amx_sweep_worker(
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
 
     fork_join(worker, num_workers)
