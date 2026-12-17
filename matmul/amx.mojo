@@ -1004,6 +1004,67 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 
 
 @always_inline
+def _amx_ring_steps[
+    dtype: DType, tdt: DType, adt: DType, b_org: ImmOrigin, a_org: Origin,
+    k_org: Origin, d_org: MutOrigin,
+](
+    b_view: Tile[dtype, b_org],
+    ring: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    k0: Int, k: Int, j0: Int, steps: Int, src_steps: Int,
+    a0: Pointer[Scalar[adt], a_org], a_half: Int, a_stride: Int,
+    kt: Pointer[Scalar[tdt], k_org],
+    two_tall: Bool, two_wide: Bool,
+    ablk: Pointer[Scalar[tdt], d_org],
+):
+    """The K sweep of one whole 32-column j-tile for a worker with a single
+    32-row A block: each 32-deep step of B is pair-interleaved into one of
+    two 2 KB slots of `ring` (two 16-column panels 1 KB apart) right before
+    its tile products, so the packed B lives in the L1 and is never written
+    to the L2. Steps below `src_steps` read A from `a0`, the rest from the
+    padded K tail `kt`. B rows past `k` pack as zeros, as in
+    `_pack_vnni_group`, so the sums are the same."""
+    comptime if dtype == tdt:
+        for s in range(steps):
+            var lb = ring + (s % 2) * 1024
+            var kr0 = k0 + 32 * s
+            var live = min(32, k - kr0)
+            var rb = b_view.addr(kr0, j0)
+            if live == 32:
+                comptime for k2 in range(16):
+                    var v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
+                    var v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
+                    var iv = v0.interleave(v1)
+                    (lb + k2 * 32).unsafe_store(
+                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]())
+                    )
+                    (lb + 512 + k2 * 32).unsafe_store(
+                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]())
+                    )
+            else:
+                for k2 in range(16):
+                    var v0 = SIMD[dtype, 32](0)
+                    var v1 = SIMD[dtype, 32](0)
+                    if 2 * k2 < live:
+                        v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
+                    if 2 * k2 + 1 < live:
+                        v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
+                    var iv = v0.interleave(v1)
+                    (lb + k2 * 32).unsafe_store(
+                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]())
+                    )
+                    (lb + 512 + k2 * 32).unsafe_store(
+                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]())
+                    )
+            if s < src_steps:
+                _amx_k_step(
+                    (a0 + s * 32).unsafe_bitcast[Scalar[tdt]](), a_half, a_stride,
+                    lb, 512, two_tall, two_wide, ablk,
+                )
+            else:
+                _amx_k_step(kt, 512, 64, lb, 512, two_tall, two_wide, ablk)
+
+
+@always_inline
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin, //,
     NT: Bool = False, FUSE: Bool = False, ANT: Bool = False,
@@ -1593,7 +1654,8 @@ def amx_bf16_gemm_geo[
     # panels' rows land in different sets (1-core Emerald Rapids: sq256
     # +8-10%, 69x368x1133 +12%, 332x8180x58 +11%).
     var tile_elems = kc_len * 32 + 64
-    var bp_per_worker = group * tile_elems
+    # The last 4 KB of each worker's slot hold the ring of `_amx_ring_steps`.
+    var bp_per_worker = group * tile_elems + 2048
     # Each worker packs into its own 2 MB slot of the workspace whatever the
     # call needs, so that from call to call a worker writes the lines it
     # wrote last time, which sit in its own L2. With slots sized per call, a
@@ -1830,6 +1892,7 @@ def _amx_sweep_worker[
         _amx_pad_a_tail(a_view, mt_buf, kp)
 
     var bp = bp_buf + slot * bp_per_worker
+    var ring_buf = bp + (bp_per_worker - 2048)
     var kt = kt_buf + slot * 1024
     var sc = sc_buf + slot * sc_per_worker
     var ablk = ac_buf + slot * 32 * kc_len
@@ -1839,6 +1902,21 @@ def _amx_sweep_worker[
     _amx_configure()
 
     var dyn = chunk > 0
+    # A worker with a single 32-row A block uses each packed B step once, so
+    # packing all of its B into the L2 first only adds a write and a reread
+    # of every line: with few rows that pack was 60% of the call (32x722x1907
+    # on 4 cores). Such a worker packs each step of a whole j-tile into a
+    # 4 KB ring in the L1 right before the step's tile products
+    # (`_amx_ring_steps`); a ragged last j-tile still packs the usual way.
+    var ring = False
+    comptime if dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not NT and not PIECES and not KS:
+        # Not on a short K split by columns over C rows that are not whole
+        # cache lines (32x300x500: 0.91-0.97x), where the straddled C lines
+        # set the pace.
+        ring = (
+            mb1 - mb0 == 1 and num_kblocks == 1 and not dyn and not pack_a
+            and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
+        )
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
     var passes = 2 if (dyn and ngroups > 1) else 1
@@ -1917,11 +1995,19 @@ def _amx_sweep_worker[
                             # Every packed panel is its own store stream;
                             # `pack_sub` j-tiles at a time keeps the stream
                             # count within what the cache follows.
-                            for t0 in range(0, tiles, pack_sub):
-                                _pack_vnni_group(
-                                    b_view, bp + t0 * tile_elems, (jg + t0) * 32,
-                                    n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
-                                )
+                            if ring:
+                                var tl = tiles - 1
+                                if (jg + tiles) * 32 > n:
+                                    _pack_vnni_group(
+                                        b_view, bp + tl * tile_elems, (jg + tl) * 32,
+                                        n, k0, kc, tile_elems, 1,
+                                    )
+                            else:
+                                for t0 in range(0, tiles, pack_sub):
+                                    _pack_vnni_group(
+                                        b_view, bp + t0 * tile_elems, (jg + t0) * 32,
+                                        n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                                    )
                         var last = kb == num_kblocks - 1
                         var steps = kc // 32
 
@@ -2172,12 +2258,24 @@ def _amx_sweep_worker[
                                                       ablk + s * 32, 16 * kc, 2 * kc,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
+                                          elif ring and rem == 32 and padded_block:
+                                              _amx_ring_steps(
+                                                  b_view, ring_buf, k0, k, j0, steps, steps,
+                                                  mt_buf + k0, 16 * kp, 2 * kp,
+                                                  kt, two_tall, two_wide, ablk,
+                                              )
                                           elif padded_block:
                                               for s in range(steps):
                                                   _amx_k_step(
                                                       mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
+                                          elif ring and rem == 32:
+                                              _amx_ring_steps(
+                                                  b_view, ring_buf, k0, k, j0, steps, src_steps,
+                                                  a_view.addr(i0, k0), 16 * a_view.stride, a_stride,
+                                                  kt, two_tall, two_wide, ablk,
+                                              )
                                           else:
                                               for s in range(src_steps):
                                                   _amx_k_step(
