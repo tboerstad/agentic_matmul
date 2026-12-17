@@ -148,14 +148,14 @@ struct _Shared(Movable):
     var cells: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: Int
-    # When the last AMX GEMM returned (see `amx_recent`), and whether it
-    # was a big one (see `amx_recent_small`).
+    # When the last AMX GEMM returned (see `amx_recent`), and its size in
+    # multiply-adds (see `amx_recent_small`).
     var last_amx: Int
-    var last_amx_big: Bool
+    var last_amx_mnk: Int
 
     def __init__(out self):
         self.last_amx = 0
-        self.last_amx_big = False
+        self.last_amx_mnk = 0
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
         var c = unsafe_alloc[Int64](48, alignment=64)
         for i in range(48):
@@ -231,13 +231,13 @@ def _spin_slot_slow() -> Int:
         return 1
 
 
-def amx_stamp(big: Bool = False):
-    """Record that an AMX GEMM just finished on this process; `big` marks
-    one past 2^27 multiply-adds (see `amx_recent_small`)."""
+def amx_stamp(mnk: Int = 0):
+    """Record that an AMX GEMM of `mnk` multiply-adds just finished on this
+    process (see `amx_recent_small`)."""
     try:
         var sh = _shared()
         sh[].last_amx = perf_counter_ns()
-        sh[].last_amx_big = big
+        sh[].last_amx_mnk = mnk
     except:
         pass
 
@@ -252,9 +252,9 @@ def amx_recent(window_ns: Int) -> Bool:
         return False
 
 
-def amx_recent_small(window_ns: Int) -> Bool:
-    """`amx_recent`, and the last AMX GEMM was not a big one. Right after a
-    big call the caches hold its data and a small threaded call pays to
+def amx_recent_small(window_ns: Int, max_mnk: Int) -> Bool:
+    """`amx_recent`, and the last AMX GEMM was at most `max_mnk`
+    multiply-adds. Right after a larger call the caches hold its data and a small threaded call pays to
     refill four cores instead of one (Emerald Rapids, 4 cores: bf16 128^3
     right after 1024^3 0.84x threaded, 256x128x64 after 845x459x1159
     0.68x)."""
@@ -262,7 +262,7 @@ def amx_recent_small(window_ns: Int) -> Bool:
         var sh = _shared()
         return (
             perf_counter_ns() - sh[].last_amx < window_ns
-            and not sh[].last_amx_big
+            and sh[].last_amx_mnk <= max_mnk
         )
     except:
         return False

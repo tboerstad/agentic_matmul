@@ -696,7 +696,7 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k < (1 << 21):
+        if m * n * k < (1 << 21) or (m * n * k == (1 << 21) and k > 64):
             return 1
         # From 2^21 to 2^22 all cores only right after an AMX call with the
         # pool warm. The first tile product on a core that has run no AMX
@@ -707,16 +707,17 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         # to 1.2x, cold level).
         # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
         # itself, and a second ask in the same call would find it warm.
-        # At exactly 2^21 (128^3, 64x128x256, 32x256x256, ...) only within
-        # 20 us of an AMX call that was not big: warm 1.1-2.3x (Emerald
-        # Rapids, 4 cores: 128^3 1.2-1.6x, 32x256x256 2.3x, 64x256x128
-        # 2.2x), level after an f32 300^3 and cold; right after a big call
-        # it lost (128^3 after 1024^3 0.84x, 256x128x64 after 845x459x1159
-        # 0.68x), so those stay serial.
+        # At exactly 2^21 with K up to 64 (256x256x32, 512x64x64,
+        # 128x256x64, ...) only within 20 us of an AMX call of at most 2^25:
+        # warm 1.07-1.6x (Emerald Rapids, 4 cores). Deeper K lost in review
+        # (64x64x512 0.74x, 32x256x256 0.80x, 128^3 0.83x warm), and right
+        # after a larger call so did the threaded call (128^3 after
+        # 300x1000x288 0.59x, after 1024^3 0.84x; 256x128x64 after
+        # 845x459x1159 0.68x).
         if m * n * k <= (1 << 22) and not (
             m >= 32
             and (
-                amx_recent_small(20_000) if m * n * k == (1 << 21)
+                amx_recent_small(20_000, 1 << 25) if m * n * k == (1 << 21)
                 else amx_recent(60_000)
             )
             and pool_is_warm()
@@ -1756,7 +1757,7 @@ def amx_bf16_gemm_geo[
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
     # (133x71x30 0.90x).
     if m * n * k >= (1 << 21):
-        amx_stamp(m * n * k > (1 << 27))
+        amx_stamp(m * n * k)
 
 
 @always_inline
