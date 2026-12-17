@@ -217,6 +217,19 @@ def pool_is_warm() -> Bool:
     return warm
 
 
+def pool_warm_peek() -> Bool:
+    """`pool_is_warm` without counting the question as activity: for a gate
+    whose cold fallback asks `pool_is_warm` itself, so that a cold call
+    asks once and the fallback still sees the pool cold."""
+    var slots = static_slots()
+    var spin1 = slots[SLOT_SPIN]
+    if spin1 == 0:
+        spin1 = _spin_slot_slow()
+    if spin1 <= 1:
+        return False
+    return perf_counter_ns() - slots[SLOT_LAST_END] < ((spin1 - 1) * 3) // 4
+
+
 @no_inline
 def _spin_slot_slow() -> Int:
     """Fill the spin-window slot from the pool's shared state (value + 1)."""

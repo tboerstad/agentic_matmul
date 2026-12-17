@@ -1557,6 +1557,49 @@ def _amx_split_2d(
     return two_d * 10 <= one_d * 9
 
 
+def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
+    """The K slices for a bf16 shape of 9-31 rows over a deep K
+    (`amx_bf16_ksplit_few`), one per core, or 0 when the shape does not
+    take that route.
+
+    With so few rows each worker of the row or column split packs and
+    sweeps all of K for one 32-row block, and the FMA K split
+    (`bf16_ksplit_gemm`) widens every B element for at most 31 products.
+    Splitting K over the cores instead gives each worker a quarter of B to
+    pack and keeps the products on the tile unit (Emerald Rapids, 4 cores,
+    warm, in one process, against main's routes): 18x85x7562 1.75-1.84x,
+    20x64x6000 1.9x, 12x64x8000 1.57x, 14x96x4000 1.8x, 31x48x4000 2.5x,
+    20x128x4000 3.6x, 16x200x2000 1.4x, 20x1024x2000 1.7x, 9x200x4000 2.3x,
+    16x800x4000 1.4x, 31x1024x8000 1.1-1.2x; 2-3x on most of 12-31 rows at
+    N 64-300. Lost: under 2^21 (9x40x2000 0.82x, 13x30x1500 0.83x; right
+    after an f32 call 10x64x2000 0.92x), K under
+    2000 at N 512 (16x512x1500 0.82-0.99x), N 768-1024 at K 2000-3000
+    (24x800x3000 0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy,
+    0.6-3x)."""
+    var cores = num_physical_cores()
+    if m < 9 or m > 31 or n < 16 or k < 2000 or m * n * k < (1 << 21):
+        return 0
+    if n > 1024 or (n > 512 and k < 4000):
+        return 0
+    # Slices at least 14 steps (448) deep: on a many-core part a shallow
+    # slice would leave each worker a few K steps for its fork and partials.
+    if cores < 2 or ceildiv(k, 32) < 14 * cores:
+        return 0
+    return cores
+
+
+def amx_bf16_ksplit_few[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], ks: Int):
+    """C = A * B over `ks` K slices, one per worker, each swept as one K
+    block in pieces with hinted B loads (the geometry of the wide K split
+    in `amx_bf16_gemm`). `ks` comes from `amx_few_rows_ks`."""
+    var kg = _amx_ks_geometry(a.cols, ks)
+    amx_bf16_gemm_geo(
+        c, a, b, kg[0], kg[1], 1, ks, _AMX_PIECE_STEPS, 1, ks, 0
+    )
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
