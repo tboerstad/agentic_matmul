@@ -509,19 +509,21 @@ def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False) ->
     var geo = _amx_geometry(k)
     var steps = ceildiv(k, 32)
     if geo[0] < k:
-        # One or two j-tiles: the whole packed B (k x 64 bytes per j-tile)
+        # One to four j-tiles: the whole packed B (k x 64 bytes per j-tile)
         # fits the L2 even past K 3072, so from 1024 rows the sweep takes
         # the whole K in one block and keeps the accumulators in the tiles,
         # in place of 2048-deep K blocks and their scratch round trips (bf16
         # only, `one_kb_thin`: f16 is not measured; EMR,
         # 4 cores, bf16: 2048x64x3200 1.42x, 2048x64x4096 1.38x, 4096x60x4096
         # 1.35x, 1024x33x4096 1.32x, 2048x48x8192 1.27x, 3106x64x8172
-        # 1.23x, 1024x32x4096 1.21x). At 128-512 rows it read level, and
-        # three j-tiles (3106x65x8172) 1.02x.
+        # 1.23x, 1024x32x4096 1.21x), and up to 4 j-tiles while they fit
+        # (2048x80x4096 1.30x, 2048x100x3500 1.27x, 3106x65x4096 1.24x,
+        # 1024x80x4600 1.22x, 4096x96x4096 1.15x, 1024x128x3200 1.14x). At
+        # 128-512 rows it read level; past 5/8 of the L2 (3106x65x8172) too.
         var l2t = l2_cache_size()
         var l2t_eff = l2t if l2t > 0 else 2 * 1024 * 1024
         var jt = ceildiv(n, 32)
-        if one_kb_thin and m >= 1024 and n > 0 and jt <= 2 and jt * k * 64 <= (5 * l2t_eff) // 8:
+        if one_kb_thin and m >= 1024 and n > 0 and jt <= 4 and jt * k * 64 <= (5 * l2t_eff) // 8:
             return (k, jt, 64, 0, 0)
         return (geo[0], geo[1], geo[2], 0, 0)
     # Under 192 rows past K 768 the hinted B load lost on 4 cores

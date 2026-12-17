@@ -314,9 +314,13 @@ def nopack_gemm[
         var k = a_view.cols
         var n = b_view.cols
         var b_len = (k * n + 15) // 16 * 16 if WIDEN_B else 0
-        var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
+        # The B copies start on a cache line: right behind an A of m*k
+        # floats they could sit half a line off, and every 64-byte B load of
+        # the tile then straddled two lines.
+        var a_len = (m * k + 15) // 16 * 16
+        var scratch = Scratch(max(1, a_len + num_workers * b_len) * 4)
         var aw = scratch.ptr.unsafe_bitcast[Float32]()
-        var bw0 = aw + m * k
+        var bw0 = aw + a_len
 
         def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers}:
             if steal:
@@ -550,9 +554,13 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
         var k = a_view.cols
         var n = b_view.cols
         var b_len = (k * n + 15) // 16 * 16
-        var scratch = Scratch(max(1, m * k + num_workers * b_len) * 4)
+        # The B copies start on a cache line: right behind an A of m*k
+        # floats they could sit half a line off, and every 64-byte B load of
+        # the tile then straddled two lines.
+        var a_len = (m * k + 15) // 16 * 16
+        var scratch = Scratch(max(1, a_len + num_workers * b_len) * 4)
         var aw = scratch.ptr.unsafe_bitcast[Float32]()
-        var bw0 = aw + m * k
+        var bw0 = aw + a_len
 
         def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len}:
             var i0 = worker_id * rows_per
