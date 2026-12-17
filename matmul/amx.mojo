@@ -1558,7 +1558,7 @@ def _amx_split_2d(
 
 
 def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
-    """The K slices for a bf16 shape of 9-31 rows over a deep K
+    """The K slices for a bf16 shape of 9-31 or 40-63 rows over a deep K
     (`amx_bf16_ksplit_few`), one per core, or 0 when the shape does not
     take that route.
 
@@ -1574,15 +1574,29 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     N 64-300. From K 1500 at N 128-300: 31x128x1500 2.8x, 24x128x1500
     2.9-3.2x, 20x300x1500 1.8-2.1x, 16x200x1500 1.75-1.9x, 12x300x1500
     1.3-1.4x (at N 64-96 it was level or lost: 20x64x1500 0.85-1.07x,
-    24x96x1700 0.96-1.24x). Lost: under 2^21 (9x40x2000 0.82x, 13x30x1500 0.83x; right
-    after an f32 call 10x64x2000 0.92x), K under
-    2000 at N 512 (16x512x1500 0.82-0.99x), N 768-1024 at K 2000-3000
-    (24x800x3000 0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy,
-    0.6-3x)."""
+    24x96x1700 0.96-1.24x). Lost: under 2^21 (9x40x2000 0.82x, 13x30x1500
+    0.83x; right after an f32 call 10x64x2000 0.92x), K under 2000 at N 512
+    (16x512x1500 0.82-0.99x), N 768-1024 at K 2000-3000 (24x800x3000
+    0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy, 0.6-3x).
+
+    40-63 rows from K 1500 too, where the second A block is a ragged one:
+    N to 128 at 40-48 rows (warm in separate processes: 40x64x4000 2.0x,
+    48x64x1500 2.0x, 40x128x8000 2.1x, 48x128x4000 1.9x), N to 200 at 49-63
+    rows (56x64x2000 2.7x, 63x128x8000 2.3x, 50x128x8000 3.1x, 56x200x4000
+    1.9x); right after an f32 call 1.02-1.68x, cold 0.99-1.12x. 33-39 rows
+    lost right after an f32 call (33x64x3000 0.94x), and N 300 cold
+    (63x300x2000 0.93x, 49x300x1500 0.95x, 63x300x8000 0.94x, against an
+    A/A copy at 0.97-1.05x), though warm it read 1.3-1.9x. Exactly 32 rows lost
+    (0.5-0.8x: the single-block ring route holds), and so did N 512 past
+    48 rows at K 8000 (50x512x8000 0.70x, 60x512x8000 0.73x), 33x512 (0.68-
+    0.93x) and 64 rows and more (64x64x1500 0.62x, 96x128x1500 0.60x)."""
     var cores = num_physical_cores()
-    if m < 9 or m > 31 or n < 16 or k < 1500 or m * n * k < (1 << 21):
+    if m < 9 or m > 63 or m == 32 or n < 16 or k < 1500 or m * n * k < (1 << 21):
         return 0
-    if k < 2000 and (n < 128 or n > 300):
+    if m > 32:
+        if m < 40 or n > (128 if m <= 48 else 200):
+            return 0
+    elif k < 2000 and (n < 128 or n > 300):
         return 0
     if n > 1024 or (n > 512 and k < 4000):
         return 0
