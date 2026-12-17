@@ -102,7 +102,7 @@ from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
 from std.math import ceildiv
-from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation
+from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation, bitcast
 from std.sys import CompilationTarget, num_physical_cores, size_of
 from std.sys.intrinsics import (
     llvm_intrinsic,
@@ -912,6 +912,168 @@ def _pack_vnni_group[
     while k2 < kc // 2:
         var r0 = b.addr(0, j_base)
         _pack_vnni_pair[ROWS=0](r0, r0, bp + k2 * 32, tile_elems, cols)
+        k2 += 1
+
+
+@always_inline
+def _bf16_pair_bcast[
+    a_org: ImmOrigin
+](a: Tile[DType.bfloat16, a_org], i: Int, kk: Int, two: Bool) -> SIMD[DType.bfloat16, 32]:
+    var p = a.addr(i, kk)
+    var v = SIMD[DType.bfloat16, 2](p[], p[1] if two else BFloat16(0))
+    var w = bitcast[DType.uint32, 1](v)
+    return bitcast[DType.bfloat16, 32](SIMD[DType.uint32, 16](w))
+
+
+@always_inline
+def _dp_bf16(
+    acc: SIMD[DType.float32, 16], x: SIMD[DType.bfloat16, 32], y: SIMD[DType.bfloat16, 32]
+) -> SIMD[DType.float32, 16]:
+    return llvm_intrinsic[
+        "llvm.x86.avx512bf16.dpbf16ps.512", SIMD[DType.float32, 16]
+    ](acc, x, y)
+
+
+@always_inline
+def _pack_tail_chunk[
+    NP: Int, NT: Int, b_org: ImmOrigin, bp_org: MutOrigin, a_org: ImmOrigin
+](
+    b: Tile[DType.bfloat16, b_org],
+    bp: Pointer[BFloat16, bp_org],
+    j0: Int,
+    p0: Int,
+    k0: Int,
+    real: Int,
+    tile_elems: Int,
+    ptail: Int,
+    a: Tile[DType.bfloat16, a_org],
+    i_t: Int,
+    acc: Pointer[Float32, MutUntrackedOrigin],
+    pf: Bool,
+):
+    """Pack panels p0 .. p0+NP of the group (panel p0 starts at column j0
+    of B) over the K block, and run NT tail rows of A against them with the
+    accumulators in registers. ptail > 0: the last panel has ptail columns."""
+    var half = tile_elems // 2
+    var acc0 = SIMD[DType.float32, 16 * NP](0)
+    var acc1 = SIMD[DType.float32, 16 * NP](0)
+    var lane = SIMD[DType.int32, 16]()
+    comptime for e in range(16):
+        lane[e] = Int32(e)
+    var mask = lane.lt(SIMD[DType.int32, 16](Int32(ptail if ptail > 0 else 16)))
+    var npairs = (real + 1) // 2
+    for k2 in range(npairs):
+        var kk = k0 + 2 * k2
+        var two = 2 * k2 + 1 < real
+        var r0 = b.addr(kk, j0)
+        var r1 = b.addr(kk + 1, j0) if two else r0
+        if pf:
+            comptime for o in range(0, NP * 16, 32):
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(min(kk + 16, b.rows - 1), j0 + o)
+                )
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(min(kk + 17, b.rows - 1), j0 + o)
+                )
+        var a0 = _bf16_pair_bcast(a, i_t, kk, two)
+        var a1 = a0
+        comptime if NT == 2:
+            a1 = _bf16_pair_bcast(a, i_t + 1, kk, two)
+        var row = bp + k2 * 32
+        comptime for q in range(NP):
+            var v0: SIMD[DType.bfloat16, 16]
+            var v1 = SIMD[DType.bfloat16, 16](0)
+            if q < NP - 1 or ptail == 0:
+                v0 = (r0 + 16 * q).unsafe_load[width=16]()
+                if two:
+                    v1 = (r1 + 16 * q).unsafe_load[width=16]()
+            else:
+                v0 = masked_load[16](r0 + 16 * q, mask, SIMD[DType.bfloat16, 16](0))
+                if two:
+                    v1 = masked_load[16](r1 + 16 * q, mask, SIMD[DType.bfloat16, 16](0))
+            var iv = v0.interleave(v1)
+            var p = p0 + q
+            (row + (p // 2) * tile_elems + (p % 2) * half).unsafe_store(offset=0, val=iv)
+            acc0 = acc0.insert[offset=16 * q](_dp_bf16(acc0.slice[16, offset=16 * q](), iv, a0))
+            comptime if NT == 2:
+                acc1 = acc1.insert[offset=16 * q](_dp_bf16(acc1.slice[16, offset=16 * q](), iv, a1))
+    comptime for q in range(NP):
+        var c0 = acc + (p0 + q) * 16
+        c0.unsafe_store(offset=0, val=c0.unsafe_load[width=16]() + acc0.slice[16, offset=16 * q]())
+        comptime if NT == 2:
+            var c1 = acc + 1024 + (p0 + q) * 16
+            c1.unsafe_store(offset=0, val=c1.unsafe_load[width=16]() + acc1.slice[16, offset=16 * q]())
+
+
+def _pack_vnni_group_tail[
+    b_org: ImmOrigin, bp_org: MutOrigin, a_org: ImmOrigin
+](
+    b: Tile[DType.bfloat16, b_org],
+    bp: Pointer[BFloat16, bp_org],
+    j_base: Int,
+    n: Int,
+    k0: Int,
+    kc: Int,
+    tile_elems: Int,
+    tiles: Int,
+    a: Tile[DType.bfloat16, a_org],
+    i_t: Int,
+    ntail: Int,
+    acc: Pointer[Float32, MutUntrackedOrigin],
+):
+    """`_pack_vnni_group` for bf16 that also runs the last `ntail` (1 or 2)
+    rows of A, rows i_t.., against the rows it packs (one vdpbf16ps per
+    packed 32-lane pair row and A row, accumulated into the f32 rows at
+    `acc`, 1024 floats apart per A row), so the tile kernel can skip the
+    padded last A block. Panels go 8 at a time (4 j-tiles), so the
+    accumulators stay in registers across the K block."""
+    var cols = min(32 * tiles, n - j_base)
+    var real = min(kc, b.rows - k0)
+    var full_panels = cols // 16
+    var ptail = cols - 16 * full_panels
+    var npan = full_panels + (1 if ptail > 0 else 0)
+    var pf = b.rows * b.stride * 2 > (1 << 20)
+    var p = 0
+    while p < npan:
+        var left = npan - p
+        var pt = ptail
+        var j0 = j_base + 16 * p
+        if left >= 8:
+            if left > 8:
+                pt = 0
+            if ntail == 2:
+                _pack_tail_chunk[8, 2](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            else:
+                _pack_tail_chunk[8, 1](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            p += 8
+        elif left >= 4:
+            if left > 4:
+                pt = 0
+            if ntail == 2:
+                _pack_tail_chunk[4, 2](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            else:
+                _pack_tail_chunk[4, 1](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            p += 4
+        elif left >= 2:
+            if left > 2:
+                pt = 0
+            if ntail == 2:
+                _pack_tail_chunk[2, 2](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            else:
+                _pack_tail_chunk[2, 1](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            p += 2
+        else:
+            if ntail == 2:
+                _pack_tail_chunk[1, 2](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            else:
+                _pack_tail_chunk[1, 1](b, bp, j0, p, k0, real, tile_elems, pt, a, i_t, acc, pf)
+            p += 1
+    var k2 = (real + 1) // 2
+    var half = tile_elems // 2
+    while k2 < kc // 2:
+        var row = bp + k2 * 32
+        for q in range(npan):
+            (row + (q // 2) * tile_elems + (q % 2) * half).unsafe_store(offset=0, val=SIMD[DType.bfloat16, 32](0))
         k2 += 1
 
 
@@ -2204,6 +2366,29 @@ def _amx_sweep_worker[
             and num_kblocks == 1 and chunk < 0 and not pack_a
             and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
         )
+    # A last A block of 1-2 rows costs a whole padded 32-row block of tile
+    # products. On the column split those rows run instead with vdpbf16ps
+    # inside the B pack (`_pack_vnni_group_tail`), and the tile kernel skips
+    # the block (Emerald Rapids, 4 cores, bf16 warm, 40 rounds: 33x2048x2048
+    # 1.44x, 33x4096x4096 1.33x, 33x2048x1024 1.23x, 66x1024x4096 1.18x,
+    # 65x722x1907 1.11x, 97x512x3000 1.10x, 129x700x1500 1.10x). Not at 97+
+    # rows with N under 360 (98x300x1500 0.88x), K under 768 (130x2048x512
+    # 0.96x), or two blocks under N 2048 with 2 tail rows (level); and with B under 8 MB only
+    # while the pool is warm (`few_big`): cold, B comes from memory and the
+    # extra pack work showed (65x722x1907, 66x368x1133 0.95x).
+    var ntail = 0
+    comptime if dtype == DType.bfloat16 and tdt == DType.bfloat16 and not CONVERT_A and not PIECES and not KS and _HAS_AVX512_BF16:
+        if not split_m and not dyn and not pack_a and m_rem >= 1 and m_rem <= 2 and group <= 32 and (few_big or k * n * 2 >= (8 << 20)) and ((mblocks >= 3 and k >= 768 and (n >= 360 or mblocks == 3)) or (mblocks == 2 and (n >= 2048 or m_rem == 1))):
+            ntail = m_rem
+    # On two blocks it also beats the tall ring for a 1-row tail (33 rows:
+    # 33x1024x1024 1.31x, 33x1500x1500 1.28x, 33x700x1001 1.26x, 33x512x2048
+    # 1.25x, 33x722x1907 1.21x over `_amx_tall_tile`); with 2 rows the two
+    # read level, so 34 rows keep the tall ring below N 2048.
+    if ntail > 0:
+        tall = False
+    if ring:
+        ntail = 0
+    var tacc = stack_allocation[2048, Float32]()
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
     var passes = 2 if (dyn and ngroups > 1) else 1
@@ -2272,6 +2457,7 @@ def _amx_sweep_worker[
                 first = False
                 var icb1 = ceildiv(u1, tiles)
                 for ic in range(u0 // tiles, icb1, mbb):
+                    var first_ic = ic == u0 // tiles
                     var ic1 = min(ic + mbb, icb1)
                     for kb in range(num_kblocks):
                         var k0 = kb * kc_len
@@ -2291,7 +2477,18 @@ def _amx_sweep_worker[
                                         n, k0, kc, tile_elems, 1,
                                     )
                             else:
+                                if ntail > 0 and first_ic and kb == 0:
+                                    for e in range(0, 2048, 16):
+                                        (tacc + e).unsafe_store(offset=0, val=SIMD[DType.float32, 16](0))
                                 for t0 in range(0, tiles, pack_sub):
+                                    comptime if dtype == DType.bfloat16 and tdt == DType.bfloat16 and not CONVERT_A and not PIECES and not KS and _HAS_AVX512_BF16:
+                                        if ntail > 0 and first_ic:
+                                            _pack_vnni_group_tail(
+                                                rebind[Tile[DType.bfloat16, b_org]](b_view), bp.unsafe_bitcast[BFloat16]() + t0 * tile_elems, (jg + t0) * 32,
+                                                n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                                                rebind[Tile[DType.bfloat16, a_org]](a_view), m - ntail, ntail, tacc + t0 * 32,
+                                            )
+                                            continue
                                     _pack_vnni_group(
                                         b_view, bp + t0 * tile_elems, (jg + t0) * 32,
                                         n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
@@ -2309,6 +2506,8 @@ def _amx_sweep_worker[
                             var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
                             var two_tall = rows1 > 0
                             var padded_block = m_rem > 0 and ib == mblocks - 1
+                            if ntail > 0 and padded_block:
+                                continue
                             if padded_block and dyn and pad_in_worker and not tail_done:
                                 _amx_pad_a_tail(a_view, mtb, kp)
                                 tail_done = True
@@ -2629,6 +2828,21 @@ def _amx_sweep_worker[
                                         c_view, scg + 768, i0 + 16, j0 + 16, rows1,
                                         cols1,
                                     )
+            if ntail > 0:
+                var gcols = min(32 * tiles, n - jg * 32)
+                for r in range(ntail):
+                    var crow = c_view.addr(m - ntail + r, jg * 32)
+                    var j = 0
+                    while j < gcols:
+                        var v = (tacc + r * 1024 + j).unsafe_load[width=16]().cast[dtype]()
+                        if j + 16 <= gcols:
+                            (crow + j).unsafe_store(offset=0, val=v)
+                        else:
+                            var lane = SIMD[DType.int32, 16]()
+                            comptime for e in range(16):
+                                lane[e] = Int32(e)
+                            masked_store[16](v, crow + j, lane.lt(SIMD[DType.int32, 16](Int32(gcols - j))))
+                        j += 16
             jg += tiles
             gi += 1
 
