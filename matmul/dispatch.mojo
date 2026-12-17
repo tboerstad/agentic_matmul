@@ -896,6 +896,17 @@ def _tall_k[
             # 130x400x1000 1.33x, 64x2000x3000 1.29x, 150x600x3000 1.15x,
             # 45x900x2000 1.13x). Past K = 3072 over 1000+ columns it read
             # level or lost (80x1000x4000 0.92x, 100x1500x5000 1.02x).
+            # From 110 rows over K 2500-4096 the 2D grid (B packed once per
+            # column panel, A from its own f32 copy) ran further ahead:
+            # warm 150x600x3000 1.21x, 120x600x3000 1.20x, 150x800x2500
+            # 1.32x, 110x600x3000 1.16x, 140x400x4000 1.13x, 160x900x3500
+            # 1.15x; mixed 1.14-1.32x, cold 1.14-1.26x (Emerald Rapids, 4
+            # cores). At K = 2000 it read level (120x700x2000 0.99x,
+            # 130x1000x2000 1.03x), and so did fewer rows in-process
+            # (100x600x3000 0.96x).
+            if 110 <= m < 192 and 2500 <= k <= 4096:
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+                return
             if m < 192 and (k <= 3072 or n < 1000):
                 _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](c, a, b, k)
                 return
