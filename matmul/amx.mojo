@@ -1915,6 +1915,21 @@ def amx_bf16_gemm_geo[
     if kfuse:
         pack_sub = min(group, 8)
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces or kfuse) else 0
+    # f16: like the pack slots, each worker's f32 accumulator scratch and A
+    # block copy keep their place from call to call (at least 32K elements
+    # per worker, with the padded A tail moved behind them, so its size does
+    # not shift them). Sized per call, a call after one with smaller slots
+    # found its scratch lines last written by another core: on a 4-core
+    # Granite Rapids (AMX-FP16) f16 sq256 ran 1.4-1.5x and box512 1.2-1.4x
+    # in the 40-shape grid sequence, sq320 1.06-1.1x, the rest level. On an
+    # Emerald Rapids bf16 gained nothing and read 0.93-0.96x on sq256, sq320,
+    # box512 and 332x8180x58, so bf16 keeps sizing them per call.
+    var fixed_sc = False
+    comptime if dtype == DType.float16:
+        fixed_sc = num_workers > 1
+    if fixed_sc:
+        sc_per_worker = max(sc_per_worker, 1 << 15)
+        ac_per_worker = max(ac_per_worker, 1 << 15)
     # Split by rows with one K block, the workers claim their work in
     # chunks of (A block, j-tile) units through one atomic cursor per worker
     # and group, and take from the other workers' cursors once their own
@@ -1984,6 +1999,10 @@ def amx_bf16_gemm_geo[
     var mt_buf = kt_buf + num_workers * 1024
     var sc_buf = (mt_buf + mt_elems).unsafe_bitcast[Float32]()
     var ac_buf = (sc_buf + num_workers * sc_per_worker).unsafe_bitcast[Scalar[TDT]]()
+    if fixed_sc:
+        sc_buf = (kt_buf + num_workers * 1024).unsafe_bitcast[Float32]()
+        ac_buf = (sc_buf + num_workers * sc_per_worker).unsafe_bitcast[Scalar[TDT]]()
+        mt_buf = (ac_buf + num_workers * ac_per_worker).unsafe_bitcast[Scalar[TDT]]()
     # Split by rows, only the worker that owns the last block reads the
     # padded copy, so it pads it itself while the others start; otherwise
     # every worker needs it before its first row block.
