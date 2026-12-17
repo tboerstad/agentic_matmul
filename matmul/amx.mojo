@@ -2651,6 +2651,40 @@ def _amx_sweep_worker[
     var passes = 2 if (dyn and ngroups > 1) else 1
     var tail_done = False
     var last_ib = -1
+    # Balanced column split: on a static N split whose j-tiles do not
+    # divide evenly (sq320: 10 j-tiles went 2/3/2/3, two workers ending ~5
+    # us after the others of 16), the (j-tile, A block) units are cut in
+    # column-major order into one equal run per worker. A worker packs every
+    # j-tile it touches and sweeps its A blocks, skipping those of its first
+    # j-tile before `bra` and of its last from `brb` on (a neighbour's).
+    # Emerald Rapids, 4 cores, bf16, in one process: sq320 1.10x, sq288
+    # 1.16x, 416^3 1.10x, 333x288x129 1.16x, 203x288x333 1.17x, 512x288x256
+    # 1.08x; level where the split is already even. Each C element sums the
+    # same products in the same order.
+    var bal = False
+    var bja = -1
+    var bjb = -1
+    var bra = 0
+    var brb = 0
+    comptime if dtype == DType.bfloat16 and not KS and not PRE and not CONVERT_A and not PIECES:
+        if (
+            not split_m and not dyn
+            and num_workers > 1 and num_kblocks == 1 and mblocks >= 2
+            and not ring and not tall and ntail == 0 and not pack_a
+            and num_j_tiles % num_workers != 0 and num_j_tiles >= num_workers
+            and 2 * (ceildiv(num_j_tiles, num_workers) * num_workers - num_j_tiles) >= num_workers
+            and not _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k)
+        ):
+            var uu = num_j_tiles * mblocks
+            var lo = (worker_id * uu) // num_workers
+            var hi = ((worker_id + 1) * uu) // num_workers
+            bja = lo // mblocks
+            bjb = (hi - 1) // mblocks
+            bra = lo - bja * mblocks
+            brb = hi - bjb * mblocks
+            jt0 = bja
+            jt1 = bjb + 1
+            bal = True
     for _ in range(passes):
         var jg = jt0
         var gi = 0
@@ -2901,6 +2935,10 @@ def _amx_sweep_worker[
                                                 )
                                     continue
                             for g in range(g_lo, g_hi):
+                                if bal and (
+                                    (jg + g == bja and ib < bra) or (jg + g == bjb and ib >= brb)
+                                ):
+                                    continue
                                 var j0 = (jg + g) * 32
                                 var rem = min(32, n - j0)
                                 var cols0 = min(16, rem)  # 1..16
