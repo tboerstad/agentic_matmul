@@ -232,10 +232,13 @@ def main() raises:
     check[DType.float32](1003, 1001, 97, 1e-3)  # f32 many rows, wide N, shallow K: all-B pack, M split
     check[DType.float32](73, 909, 3793, 1e-3)   # packed K split, 1-row M tail, ragged N
     check[DType.float32](9, 5454, 400, 1e-3)    # few rows, wide N: prefetching column split
+    check[DType.float32](20, 2254, 1071, 1e-3)  # same, 7-row tiles (3 vectors)
+    check[DType.float32](7, 2001, 400, 1e-3)    # same, one 7-row tile, N tail
     check[DType.float32](21, 3891, 1049, 2e-3)  # same, 3 row blocks, 3 K panels, ragged band
     check[DType.float32](63, 1001, 777, 2e-3)   # same at 64 rows
     check[DType.float32](2, 1231, 2459, 2e-3)   # same, 2 rows
     check[DType.float64](13, 3713, 1495, 1e-9)  # f64 prefetching column split
+    check[DType.float64](14, 1001, 700, 1e-9)   # same, 7-row tiles, N tail
     check[DType.float64](5, 869, 1059, 1e-9)    # same, 5 rows, ragged band
     check[DType.float32](21, 3878, 163, 1e-3)   # few rows, shallow K, B past 2 MB: column split
     check[DType.float32](7, 8725, 113, 1e-3)    # same, up to 8 rows to 6 MB
@@ -432,6 +435,8 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](97, 301, 2050, T(0.01))   # tall-K small M, narrow TILE_N + tails
     check[DType.float16, P](64, 1024, 512, T(0.01))   # wide-N small box, per-worker A
     check[DType.float16, P](200, 1024, 512, T(0.01))  # wide-N small box, shared A
+    check[DType.float16, P](33, 722, 1907, T(f16_amx_tol(1907)))  # 25-40 rows: prefetching column split
+    check[DType.float16, P](28, 701, 1001, T(f16_amx_tol(1001)))   # same, 7-row tiles, N tail
     check[DType.float16, P](2049, 701, 203, T(0.01))  # widened-copies band on the 2D grid, M/N/K tails
     check[DType.float16, P](334, 385, 3001, T(f16_amx_tol(3001)))  # same band past K 2048, small A
     check[DType.float16, P](16385, 257, 63, T(0.01))  # same band, small B: no-pack tiles on widened A and B

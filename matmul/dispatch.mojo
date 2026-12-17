@@ -1349,6 +1349,26 @@ def matmul_dispatch[
                 else:
                     nopack_zy_gemm[dtype, 9, NZ=2, WIDEN=True](c, a, b)
                 return
+            # From 25 to 40 rows, wherever the column split below would run
+            # over 256+ columns, the prefetching column split (B read in
+            # place in f16, prefetched a few K steps ahead) ran ahead of it:
+            # warm 33x722x1907 1.18x, 25x600x2500 1.24x, 33x1000x1000 1.21x,
+            # 40x700x1500 1.10x, 40x1500x600 1.13x; cold 1.44-1.71x (Emerald
+            # Rapids, 4 cores). From 48 rows it read level or lost
+            # (48x722x1907 0.97x, 56x700x1500 0.97x, 64x600x2500 cold
+            # 0.95x), and under 25 rows mixed (20 rows 0.99-1.13x, 13 rows
+            # 0.96-1.11x in-process).
+            if (
+                25 <= m <= 40
+                and n >= 256
+                and (n * 2) % 2048 != 0
+                and k >= 32
+                and m * n * k >= (1 << 22)
+                and 4 * k * n * 2
+                <= ((3 << 20) if m <= 40 else (2 << 20)) * num_physical_cores()
+            ):
+                prefetch_ncols_gemm[dtype](c, a, b)
+                return
             if (
                 8 <= m <= 64
                 and n >= (128 if m < 64 else 192)
