@@ -1109,6 +1109,19 @@ def _f32_fewrow_wide_jbe(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+@always_inline
+def _f64_fewrow_wide_jbe(m: Int, n: Int, k: Int) -> Bool:
+    """`_f32_fewrow_wide_jbe` for f64, on a narrower band (Emerald Rapids,
+    4 cores, in one process): 31x300x16 2.1x, 20x300x32 2.1x, 28x300x16
+    1.8x, 28x300x54 1.47x, 28x986x16 1.46x, 31x700x16 1.33x, 28x986x32
+    1.22x, 31x986x32 1.18x, 28x986x54 1.12x. K 96 and N 1500 read level or
+    lost (20x1500x54 0.96x, 28x1500x54 0.92x), and 12 rows from N 700 at
+    K 32 (12x986x54 0.81x)."""
+    return 20 <= m < 32 and 300 <= n <= 1000 and (
+        k <= 32 or (k <= 54 and (m >= 28 or n <= 400))
+    )
+
+
 def matmul_dispatch[
     dtype: DType = DType.float64, precision: Precision = Precision.ACCURATE
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -1927,6 +1940,10 @@ def matmul_dispatch[
                 if _f32_fewrow_wide_jbe(m, n, k):
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
+            comptime if dtype == DType.float64:
+                if _f64_fewrow_wide_jbe(m, n, k):
+                    nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+                    return
             if m >= 16 and mnk >= (3 << (17 - SH)):
                 nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 return
@@ -1966,6 +1983,14 @@ def matmul_dispatch[
     # call up to 1.86x; cold level. Narrower N or a deeper K lost (229x24x167
     # 0.84x, 40x205x426 0.91x, 125x32x413 0.93x), and so did 150+ rows under
     # 160 columns from K = 160 (166x128x194 0.96x, 162x119x204 0.97x).
+    comptime if dtype == DType.float64:
+        if (
+            (1 << 19) <= m * n * k < (1 << 22)
+            and _f64_fewrow_wide_jbe(m, n, k)
+            and pool_is_warm()
+        ):
+            nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+            return
     comptime if dtype == DType.float32:
         var mnk_x = m * n * k
         if (
