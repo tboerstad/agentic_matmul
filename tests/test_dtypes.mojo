@@ -323,6 +323,13 @@ def main() raises:
     # One or two j-tiles past K 3072 from 1024 rows: one whole-K block.
     check[DType.bfloat16](1024, 33, 4097, 0.02)
     check[DType.bfloat16](1100, 64, 3201, 0.02)
+    # AMX column split with a 1-2 row last A block run in the B pack
+    # (vdpbf16ps), with ragged N and K tails; B past 8 MB takes it cold too.
+    check[DType.bfloat16](33, 2050, 2047, 0.02)
+    check[DType.bfloat16](66, 1030, 4097, 0.02)
+    check[DType.bfloat16](129, 701, 1501, 0.02)
+    check[DType.bfloat16](65, 722, 1907, 0.02)
+    check[DType.bfloat16](33, 1025, 1023, 0.02)   # 2 blocks, 1-row tail over the tall ring
     # Tall K (matmul/amx.mojo _amx_geometry): once fewer than 4 j-tiles fit
     # at the full K (K > 3072 on a 2 MB L2) the kernel splits K into
     # 2048-deep blocks and carries the f32 accumulators in a scratch.
