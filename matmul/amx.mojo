@@ -608,6 +608,7 @@ def _amx_thin_m(m: Int, n: Int, k: Int) -> Bool:
     return m <= 32 or (n * 2) % 4096 == 0
 
 
+@always_inline
 def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """Whether the workers split M instead of N. Splitting N puts the
     boundary between two workers' columns inside a C row, and when a C row is
@@ -1197,6 +1198,7 @@ def _amx_pf_c[
         )
 
 
+@always_inline
 def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """Whether a bf16 or f16 shape splits the rows with the whole of B as one group
     per worker: at least 8 A blocks per worker, and all of B packed within
@@ -1995,6 +1997,64 @@ def amx_bf16_gemm_geo[
     32-deep steps (see `_amx_geometry_bf16`; storage-dtype tiles only), and
     `nt_req` = 1 loads the packed B with `tileloaddt1`. Both default off,
     which is the kernel as it was before them."""
+    if pre != 0:
+        _amx_bf16_gemm_geo_pre(
+            c, a, b, kc_req, group_req, mbb_req, workers_req, piece_req,
+            nt_req, ks_req, ks_rows, pre,
+        )
+        return
+    _amx_bf16_gemm_geo_impl[PRE=False](
+        c, a, b, kc_req, group_req, mbb_req, workers_req, piece_req, nt_req,
+        ks_req, ks_rows, 0,
+    )
+
+
+@no_inline
+def _amx_bf16_gemm_geo_pre[
+    dtype: DType
+](
+    mut c: Matrix[dtype],
+    a: Matrix[dtype],
+    b: Matrix[dtype],
+    kc_req: Int,
+    group_req: Int,
+    mbb_req: Int,
+    workers_req: Int,
+    piece_req: Int,
+    nt_req: Int,
+    ks_req: Int,
+    ks_rows: Int,
+    pre: Int,
+):
+    """`amx_bf16_gemm_geo` over a prepacked B. A function of its own, so
+    the prepacked sweeps stay out of the plain call's code: with them inline
+    in the plain entry, cold plain calls on the few-row and K split routes
+    ran 0.90-0.93x (Emerald Rapids, one call per 20 ms)."""
+    _amx_bf16_gemm_geo_impl[PRE=True](
+        c, a, b, kc_req, group_req, mbb_req, workers_req, piece_req, nt_req,
+        ks_req, ks_rows, pre,
+    )
+
+
+@always_inline
+def _amx_bf16_gemm_geo_impl[
+    dtype: DType, PRE: Bool
+](
+    mut c: Matrix[dtype],
+    a: Matrix[dtype],
+    b: Matrix[dtype],
+    kc_req: Int,
+    group_req: Int,
+    mbb_req: Int,
+    workers_req: Int,
+    piece_req: Int,
+    nt_req: Int,
+    ks_req: Int,
+    ks_rows: Int,
+    pre: Int,
+):
+    """The body of `amx_bf16_gemm_geo`; with PRE, `pre` is the prepacked B."""
+
     comptime assert (
         dtype == DType.bfloat16 or dtype == DType.float16 or dtype == DType.float32
     ), "AMX kernel is bf16/f16 (and f32 rounded to bf16) only"
@@ -2014,7 +2074,7 @@ def amx_bf16_gemm_geo[
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
-    if pre != 0:
+    comptime if PRE:
         # The prepacked B: per j-tile one VNNI tile over the whole padded K,
         # `cols` elements apart, 16 elements per K row (see `PackedB`).
         var kp_all = 32 * ceildiv(k, 32)
@@ -2366,7 +2426,7 @@ def amx_bf16_gemm_geo[
         var mode = 2 if pieces else (1 if (nt_req == 1 and num_kblocks == 1) else 0)
         if ks > 0:
             # The slices, then the sum of their partials.
-            if pre != 0:
+            comptime if PRE:
                 _amx_sweep[PRE=True](
                     c_view, a_view, b_view, b_view,
                     ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
@@ -2394,26 +2454,27 @@ def amx_bf16_gemm_geo[
                 tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, False, 6, ks, ks_c, ks_stride,
             )
-        elif pre != 0:
-            _amx_sweep[PRE=True](
-                c_view, a_view, b_view, b_view,
-                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
-                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
-                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
-                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
-                mode, 0, ks_c, 0,
-            )
         else:
-            _amx_sweep(
-                c_view, a_view, b_view, b_view,
-                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
-                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
-                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
-                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
-                mode, 0, ks_c, 0,
-            )
+            comptime if PRE:
+                _amx_sweep[PRE=True](
+                    c_view, a_view, b_view, b_view,
+                    ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                    pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                    split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                    tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
+                    ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                    mode, 0, ks_c, 0,
+                )
+            else:
+                _amx_sweep(
+                    c_view, a_view, b_view, b_view,
+                    ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                    pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                    split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                    tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
+                    ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                    mode, 0, ks_c, 0,
+                )
     scratch.release()
     # Only calls past 2^21, the smallest the recency rule threads: the
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
