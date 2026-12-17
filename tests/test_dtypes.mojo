@@ -432,6 +432,8 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](97, 301, 2050, T(0.01))   # tall-K small M, narrow TILE_N + tails
     check[DType.float16, P](64, 1024, 512, T(0.01))   # wide-N small box, per-worker A
     check[DType.float16, P](200, 1024, 512, T(0.01))  # wide-N small box, shared A
+    check[DType.float16, P](333, 8181, 58, T(0.01))   # wide-N 2D grid on a widened A, M/N tails
+    check[DType.float16, P](335, 2600, 401, T(0.01))  # same, row blocked, odd K
     check[DType.float16, P](6, 2048, 512, T(0.01))    # M = 6 wide-N small box
     check[DType.float16, P](6, 301, 2050, T(0.01))    # M = 6 tall-K, N and K tails
     # AMX-FP16 tile-kernel shapes (tdpfp16ps, same kernel and edge
