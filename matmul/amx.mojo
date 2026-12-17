@@ -1884,7 +1884,17 @@ def amx_bf16_gemm_geo[
     if num_workers > 1:
         bp_per_worker = max(bp_per_worker, 1 << 20)
     var sc_per_worker = mbb * group * 1024
+    # The padded tail of A (its last m % 32 rows): with the M split only the
+    # worker of the last block reads it, but off the M split (the N or 2D
+    # split) every worker of the last row block does. Padded once on the
+    # calling core, each of them then fetched it from that core's cache: on
+    # a 4-core Emerald Rapids 69x368x1133 ran 30 us against 21 us for
+    # 64x368x1133 and 27 us for 96x368x1133. So off the M split each of
+    # those workers pads a copy of its own.
+    var tail_own = m_rem > 0 and not split_m and num_workers > 1 and ks == 0
     var mt_elems = 32 * kp if m_rem > 0 else 0
+    if tail_own:
+        mt_elems *= num_workers
     # K split: a padded A tail per worker, of its own slice, and one f32
     # partial of C per slice, padded to whole 32x32 blocks. The extra 16
     # columns keep the rows of a partial off a common 4 KB offset.
@@ -1905,6 +1915,21 @@ def amx_bf16_gemm_geo[
     if kfuse:
         pack_sub = min(group, 8)
     var ac_per_worker = 32 * kc_len if (CONVERT_A or pack_a or pieces or kfuse) else 0
+    # f16: like the pack slots, each worker's f32 accumulator scratch and A
+    # block copy keep their place from call to call (at least 32K elements
+    # per worker, with the padded A tail moved behind them, so its size does
+    # not shift them). Sized per call, a call after one with smaller slots
+    # found its scratch lines last written by another core: on a 4-core
+    # Granite Rapids (AMX-FP16) f16 sq256 ran 1.4-1.5x and box512 1.2-1.4x
+    # in the 40-shape grid sequence, sq320 1.06-1.1x, the rest level. On an
+    # Emerald Rapids bf16 gained nothing and read 0.93-0.96x on sq256, sq320,
+    # box512 and 332x8180x58, so bf16 keeps sizing them per call.
+    var fixed_sc = False
+    comptime if dtype == DType.float16:
+        fixed_sc = num_workers > 1
+    if fixed_sc:
+        sc_per_worker = max(sc_per_worker, 1 << 15)
+        ac_per_worker = max(ac_per_worker, 1 << 15)
     # Split by rows with one K block, the workers claim their work in
     # chunks of (A block, j-tile) units through one atomic cursor per worker
     # and group, and take from the other workers' cursors once their own
@@ -1932,6 +1957,11 @@ def amx_bf16_gemm_geo[
     chunk = _amx_chunk[dtype](
         m, n, k, mblocks, num_workers, num_kblocks, ks, split_m, big_b_warm
     )
+    # With claimed chunks any worker may take units of the last A block:
+    # each pads its own copy when it first does.
+    if m_rem > 0 and split_m and chunk > 0:
+        tail_own = True
+        mt_elems = num_workers * 32 * kp
     var ctr_bytes = 64 * (num_workers * ngroups + 1) if chunk > 0 else 0
     var body_bytes = (
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
@@ -1969,12 +1999,16 @@ def amx_bf16_gemm_geo[
     var mt_buf = kt_buf + num_workers * 1024
     var sc_buf = (mt_buf + mt_elems).unsafe_bitcast[Float32]()
     var ac_buf = (sc_buf + num_workers * sc_per_worker).unsafe_bitcast[Scalar[TDT]]()
+    if fixed_sc:
+        sc_buf = (kt_buf + num_workers * 1024).unsafe_bitcast[Float32]()
+        ac_buf = (sc_buf + num_workers * sc_per_worker).unsafe_bitcast[Scalar[TDT]]()
+        mt_buf = (ac_buf + num_workers * ac_per_worker).unsafe_bitcast[Scalar[TDT]]()
     # Split by rows, only the worker that owns the last block reads the
     # padded copy, so it pads it itself while the others start; otherwise
     # every worker needs it before its first row block.
     # With claimed chunks any worker may reach the last block first, so the
     # caller pads it.
-    var pad_in_worker = split_m and chunk <= 0
+    var pad_in_worker = (split_m and chunk <= 0) or tail_own
     var ctr = (sbase + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
     for w in range(num_workers if chunk > 0 else 0):
         for gi in range(ngroups):
@@ -2124,8 +2158,15 @@ def _amx_sweep_worker[
         mb1 = ((wr + 1) * mblocks) // 2
     if jt0 >= num_j_tiles or mb0 >= mblocks:
         return
-    if m_rem > 0 and pad_in_worker and mb1 == mblocks:
-        _amx_pad_a_tail(a_view, mt_buf, kp)
+    # Off the M split every worker that sweeps the last A block pads its
+    # own copy of the tail, and with claimed chunks each worker pads its
+    # copy when it first takes a unit of that block (see
+    # `amx_bf16_gemm_geo`).
+    var mtb = mt_buf + (
+        slot * 32 * kp if (pad_in_worker and (not split_m or chunk > 0) and not KS) else 0
+    )
+    if m_rem > 0 and pad_in_worker and mb1 == mblocks and chunk <= 0:
+        _amx_pad_a_tail(a_view, mtb, kp)
 
     var bp = bp_buf + slot * bp_per_worker
     var ring_buf = bp + (bp_per_worker - 2048)
@@ -2166,6 +2207,7 @@ def _amx_sweep_worker[
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
     var passes = 2 if (dyn and ngroups > 1) else 1
+    var tail_done = False
     var last_ib = -1
     for _ in range(passes):
         var jg = jt0
@@ -2267,6 +2309,9 @@ def _amx_sweep_worker[
                             var rows1 = min(16, m - i0 - 16)  # > 0: a lower tile
                             var two_tall = rows1 > 0
                             var padded_block = m_rem > 0 and ib == mblocks - 1
+                            if padded_block and dyn and pad_in_worker and not tail_done:
+                                _amx_pad_a_tail(a_view, mtb, kp)
+                                tail_done = True
                             # A claimed chunk often continues the A block of
                             # the last one: its copies are still in place.
                             var fresh = not dyn or ib != last_ib
@@ -2333,7 +2378,7 @@ def _amx_sweep_worker[
                                                 )
                                             elif padded_block:
                                                 _amx_k_run(
-                                                    mt_buf, 16 * kp, 2 * kp, 32, bpg,
+                                                    mtb, 16 * kp, 2 * kp, 32, bpg,
                                                     half, s_lo, s_hi, two_tall, two_wide,
                                                     nt, True, apc,
                                                 )
@@ -2414,7 +2459,7 @@ def _amx_sweep_worker[
                                         _amx_tall_tile(
                                             b_view, c_view, ring_buf, k0, k, j0, steps, src_steps,
                                             a_view.addr(i0, k0), 16 * a_view.stride, a_stride,
-                                            kt, mt_buf + k0, 2 * kp, scg, i0, m - i0 - 32,
+                                            kt, mtb + k0, 2 * kp, scg, i0, m - i0 - 32,
                                         )
                                     continue
 
@@ -2444,7 +2489,7 @@ def _amx_sweep_worker[
                                                 )
                                             elif padded_block:
                                                 _amx_k_run(
-                                                    mt_buf + k0, 16 * kp, 2 * kp, 32, bpg,
+                                                    mtb + k0, 16 * kp, 2 * kp, 32, bpg,
                                                     half, 0, steps, two_tall, two_wide,
                                                     nt, True, ablk,
                                                 )
@@ -2482,7 +2527,7 @@ def _amx_sweep_worker[
                                           elif padded_block:
                                               for s in range(steps):
                                                   _amx_k_step[NT=True](
-                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           else:
@@ -2516,13 +2561,13 @@ def _amx_sweep_worker[
                                           elif ring and rem == 32 and padded_block:
                                               _amx_ring_steps(
                                                   b_view, ring_buf, k0, k, j0, steps, steps,
-                                                  mt_buf + k0, 16 * kp, 2 * kp,
+                                                  mtb + k0, 16 * kp, 2 * kp,
                                                   kt, two_tall, two_wide, ablk,
                                               )
                                           elif padded_block:
                                               for s in range(steps):
                                                   _amx_k_step(
-                                                      mt_buf + k0 + s * 32, 16 * kp, 2 * kp,
+                                                      mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           elif ring and rem == 32:
