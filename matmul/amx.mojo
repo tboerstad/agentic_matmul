@@ -1879,13 +1879,13 @@ def amx_bf16_gemm[
             return
         var nt = g[4]
         # On one core, bf16 at 49-191 rows with N from 256 and K 800-1099
-        # (700 from 96 rows) runs faster in L1 pieces of A with plain B
+        # runs faster in L1 pieces of A with plain B
         # loads (Emerald Rapids, single-core build, separate processes:
         # 160x512x900 1.27x, 96x512x1023 1.37x, 191x512x1000 1.22x,
         # 128x384x1000 1.20x, 80x300x1000 1.11x, 69x368x1000 1.10x,
         # 72x1024x1050 1.19x, 56x512x800 1.11x, 160x256x700 1.24x). From K
         # 1100 it read level (69x368x1133 1.00x, 96x512x1152 0.93x), and
-        # under 800 at fewer rows it lost (72x512x650 0.91x, 72x256x700
+        # under 800 it lost (72x512x650 0.91x, 72x256x700 0.96x, 96x512x700
         # 0.96x), as did 33-48 rows, where the tall-tile route holds
         # (48x256x800 0.63x, 16x1024x800 0.69x). On 4 cores it was level.
         if (
@@ -1894,8 +1894,8 @@ def amx_bf16_gemm[
             and a.rows > 48
             and a.rows < 192
             and b.cols >= 256
+            and a.cols >= 800
             and a.cols < 1100
-            and (a.cols >= 800 or (a.rows >= 96 and a.cols >= 700))
             and num_physical_cores() == 1
         ):
             piece = _AMX_PIECE_STEPS
