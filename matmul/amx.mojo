@@ -795,6 +795,7 @@ def _pack_vnni_group[
     kc: Int,
     tile_elems: Int,
     tiles: Int,
+    few_rows: Bool = False,
 ):
     """Pair-interleave the K block k0 .. k0+kc of `tiles` consecutive
     32-column j-tiles of B (columns j_base .. j_base + 32*tiles, clipped to
@@ -826,8 +827,18 @@ def _pack_vnni_group[
     # 128x128x256 1.07-1.12x, 96x96x96 1.07-1.09x, 192x192x256 1.10x.
     # Ragged N stays on the 16-column path: running the full j-tiles here
     # and the last one there lost (653x238x84 0.90-0.95x).
+    # Up to 4 MB of B (under 4096 rows) on an N of whole j-tiles, with at
+    # most 256 rows of A (`few_rows`), the prefetches cost more than they
+    # save as well: 48x1024x1024 1.11x, 40x1024x2048 1.08x, 256x2048x1024
+    # 1.08x (after an f32 call 1.13-1.16x). With more rows a cold call (B
+    # from memory) needed them (300x1024x1024 0.95x), and with a ragged N
+    # they paid off too (33x722x1907, 128x722x1907 0.95-0.98x).
     comptime if dtype == tdt:
-        if cols == 32 * tiles and b.rows * b.stride * size_of[Scalar[dtype]]() <= (1 << 20):
+        var b_bytes = b.rows * b.stride * size_of[Scalar[dtype]]()
+        if cols == 32 * tiles and (
+            b_bytes <= (1 << 20)
+            or (few_rows and b_bytes <= (4 << 20) and b.rows < 4096 and n % 32 == 0)
+        ):
             var half = tile_elems // 2
             for k2 in range(real // 2):
                 var r0 = b.addr(k0 + 2 * k2, j_base)
@@ -1921,6 +1932,7 @@ def _amx_sweep_worker[
                                 _pack_vnni_group(
                                     b_view, bp + t0 * tile_elems, (jg + t0) * 32,
                                     n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
+                                    m <= 256,
                                 )
                         var last = kb == num_kblocks - 1
                         var steps = kc // 32
