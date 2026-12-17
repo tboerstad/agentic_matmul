@@ -27,6 +27,7 @@ from matmul.microkernel import compute_dtype
 from matmul.nopack import nopack_gemm, nopack_jbe_gemm, nopack_ncols_gemm, nopack_zy_gemm, serial_gemm
 from matmul.precision import Precision
 from matmul.packed import (
+    colband_gemm,
     pack_b_all_msplit,
     pack_b_only_2d,
     packed_gemm,
@@ -951,6 +952,34 @@ def _widen_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _f16_ncols_ok(m: Int, n: Int, k: Int, mnk: Int) -> Bool:
+    """Whether a warm f16 shape of the 8-31 row shallow-K band (see the
+    caller) runs the column split. On AVX-512 it runs bf16's tiles
+    (`bf16_ncols_gemm`, over the storage dtype), which held where the older
+    8-row tiles lost: from 2^19 at 12 rows or fewer over 500+ columns, and
+    at K = 29-32 up to 24 rows (Granite Rapids, 4 cores, warm / right after
+    an f32 300^3 call: 8x700x100 1.9x / 2.11x, 9x700x90 1.77x / 1.72x,
+    10x800x80 1.51x / 1.64x, 12x500x100 1.46x / 1.57x, 12x700x64 1.23x /
+    1.57x, 18x2000x32 1.27x / 1.37x, 22x1000x30 1.11x / 1.36x, 20x1000x32
+    1.1x / 1.49x; 18x3012x26 1.11x, 12x3000x100 1.08x; cold keeps the
+    serial route). It lost under 2^20 at 400 columns (10x400x128 0.91x
+    warm), past 24 rows at K = 32 (31x4000x32 0.77x), and past 12 rows at
+    K over 32, where the AMX tile kernel holds (31x2000x60 0.70x, 24x400x64
+    0.77x, 16x256x128 0.93x). Without AVX-512 the 8-row tiles keep the
+    narrower band they were measured on.
+    """
+    comptime if simd_width_of[DType.float32]() == 16:
+        return (
+            (m <= 12 and (mnk >= (1 << 20) or n >= 500))
+            or (k <= 32 and m <= 24)
+            or (k <= 28 and mnk >= (1 << 21))
+        )
+    else:
+        return mnk >= (1 << 20) and (
+            m <= 12 or (k <= 28 and (m <= 24 or mnk >= (1 << 21)))
+        )
+
+
 def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
     """Whether a bf16 shape of 2-31 rows over a deep K and a narrow N runs
     the K split that reads B in place (`bf16_ksplit_gemm`, AVX-512). The
@@ -1122,15 +1151,12 @@ def matmul_dispatch[
             and (1 << 19) <= mnk_b < (1 << 22)
             and (
                 dtype == DType.bfloat16
-                or (
-                    mnk_b >= (1 << 20)
-                    and (m <= 12 or (k <= 28 and (m <= 24 or mnk_b >= (1 << 21))))
-                )
+                or _f16_ncols_ok(m, n, k, mnk_b)
             )
             and amx_usable[dtype]()
             and pool_is_warm()
         ):
-            comptime if dtype == DType.bfloat16 and simd_width_of[DType.float32]() == 16:
+            comptime if simd_width_of[DType.float32]() == 16:
                 comptime assert BF16_NCOLS_KMAX >= 128, "the band's K fits bf16_ncols_gemm"
                 bf16_ncols_gemm(c, a, b)
             else:
@@ -1409,6 +1435,43 @@ def matmul_dispatch[
     ):
         rowdot_gemm(c, a, b)
         return
+
+    # f64 column bands with K chunks and the B pack fused into the first
+    # tile of each piece (`colband_gemm`), ahead of the grid, K split and
+    # packed routes below. EMR, 4 cores, 2 MB L2, in process against those
+    # routes:
+    # 40-200 rows, 256-1536 columns, K 128-4000: 69x368x1133 1.19-1.23x
+    # (the grid packed each K-deep column in a pass of its own, 13-23% of
+    # the call), 128x450x800 1.5-1.7x; random shapes in the band 1.0-1.4x.
+    # 201-700 rows, 300-600 columns, K 128-320 while A fits 9/16 of the L2:
+    # 597x450x140 1.06-1.08x (the grid's row blocking re-read its packed
+    # columns from L2), 482x428x178 1.11-1.15x. A past that bound read
+    # level or lost (700x300x320 0.95x), and so did K = 100 (500x400x100
+    # 0.94-0.97x). Outside the bands it lost at 225+ rows over K from 500
+    # (375x183x2109 0.82x), at 8 rows (8x368x1133 0.85x) and under 3 << 20
+    # (60x260x140 0.75x, 50x280x160 0.92x, 64x256x128 0.93x).
+    # 16-39 rows win once B passes 6.5 MB, out of the four L2s
+    # (33x722x1907 1.20-1.22x, 24x900x1000 1.37x, 16x1536x600 1.37-1.41x,
+    # 36x1536x2000 1.22-1.26x, 39x300x3000 1.22-1.28x, 16x256x4000
+    # 1.21-1.26x; after an f32 call 1.17-1.34x, cold 1.0-1.22x). Below that
+    # the routes further down are faster (16x768x1024 0.73-0.78x,
+    # 16x368x1133 0.80x, 24x300x800 0.86-0.90x), and so they are at 16-19
+    # rows on N under 1024 and K under 2048 (16x700x1300 0.83-0.88x).
+    # Measured on 4 cores and a 2 MB L2 only, so the gate asks for both.
+    comptime if dtype == DType.float64 and not _IS_16_REG:
+        if (
+            (40 <= m <= 200 and 256 <= n <= 1536 and 128 <= k <= 4000 and m * n * k >= (3 << 20))
+            or (
+                16 <= m < 40 and 256 <= n <= 1536 and k <= 4000
+                and k * n * 8 >= (13 << 19) and (m >= 20 or k >= 2048 or n >= 1024)
+            )
+            or (
+                200 < m <= 700 and 300 <= n <= 600 and 128 <= k <= 320
+                and m * k * 8 <= _l2_nine_sixteenths()
+            )
+        ) and num_physical_cores() >= 4 and l2_cache_size() >= (2 << 20):
+            colband_gemm[dtype, 6, 4, 2](c, a, b, 512)
+            return
 
     # f64 on a narrow N (48-192 columns) over a deep K from 17 rows: the
     # K groups over packed B pieces with stealing (`ksplit_packed_gemm`)
