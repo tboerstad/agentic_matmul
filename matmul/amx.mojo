@@ -877,6 +877,16 @@ def _pack_vnni_group[
                     dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
                     (dst + half).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
             k2_done = real // 2
+    # f16 on B rows a whole number of 1 KB apart packs without the
+    # prefetches: those rows map to few L1/L2 sets, and the 16-rows-ahead
+    # lines evicted the rows being packed (Granite Rapids, 4 cores:
+    # 96x4096x2048 1.08x, 64x2048x2048 1.07x, 512x4096x4096 1.05x,
+    # 512x2048x11008 1.04x, 256x512x512 1.03x; other strides untouched).
+    # bf16 keeps them: on Emerald Rapids' slow AMX state the skip lost
+    # (512x2048x11008 0.88-0.94x).
+    var pf = True
+    comptime if dtype == DType.float16:
+        pf = (b.stride * size_of[Scalar[dtype]]()) % 1024 != 0
     for k2 in range(k2_done, real // 2):
         var r0 = b.addr(k0 + 2 * k2, j_base)
         var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
@@ -886,7 +896,7 @@ def _pack_vnni_group[
         # line of each row left the rest of the span to demand misses:
         # covering the span is +6-30% on prefill and +7-10% on up-m512.
         comptime LINE = 64 // size_of[Scalar[dtype]]()
-        for o in range(0, cols, LINE):
+        for o in range(0, cols if pf else 0, LINE):
             prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
                 b.addr(k0 + 2 * k2 + 16, j_base + o)
             )
@@ -1431,6 +1441,16 @@ def _amx_ks_geometry(k: Int, ks: Int) -> Tuple[Int, Int]:
     return (kslice, max(2, ((5 * l2_eff) // 8) // (kslice * 64)))
 
 
+def _amx_kfuse_band(m: Int, n: Int, k: Int) -> Bool:
+    """The shapes the deep-K route takes once K runs past one K block (see
+    `amx_bf16_gemm`)."""
+    return (
+        _AMX_KFUSE_MIN_M <= m <= _AMX_KFUSE_MAX_M
+        and k >= _AMX_KFUSE_MIN_K
+        and n >= _AMX_KFUSE_MIN_N
+    )
+
+
 def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """How many K slices a bf16 or f16 shape is split into, one per worker
     (0: no K split). PROTOTYPE gate, measured on a 4-core
@@ -1476,7 +1496,21 @@ def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     # 0.88x, 512x512x4096 0.88x, 334x384x6690 0.91x, 1600x1600x3000 0.91x),
     # and held at 300 rows with a ragged K (300x300x5000 1.07x,
     # 300x224x5000 1.08x), so it is kept to that band.
-    if m > 320 or n > 320 or k % 32 == 0:
+    # f16 runs on AMX only on Granite Rapids, which has no such slow state,
+    # and there the wider band holds (4 cores: 334x384x6690 1.39x,
+    # 640x480x3333 1.4x, 475x345x2643 1.38x, 800x800x3500 1.36x,
+    # 1000x700x5000 1.32x, 4096x512x5000 1.27x, 2048x1024x4096 1.17x,
+    # 1589x1174x5840 1.15x, 1024x1024x8192 1.14x, 512x512x4096 1.1x), except
+    # under 128 rows (64x1024x8192 0.91x) and where the deep-K route takes
+    # the shape (512x4096x4096 0.95x and 256x2048x8192 0.95x of it). As in
+    # the bf16 band, a small call right after runs a few microseconds slower
+    # (64x64x256 after 334x384x6690 0.74x, 128x128x512 0.83x, 256^3 0.92x;
+    # after 1589x1174x5840 256^3 1.7x, 64x64x256 0.78x) against the 0.1-0.3
+    # ms the split saves.
+    var narrow = True
+    comptime if dtype == DType.float16:
+        narrow = m < 128 or _amx_kfuse_band(m, n, k)
+    if narrow and (m > 320 or n > 320 or k % 32 == 0):
         return 0
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
@@ -1529,7 +1563,17 @@ def amx_bf16_gemm[
     in a pre-pass, B as it packs), the products accumulate in f32, and C
     stays f32, like torch.set_float32_matmul_precision("medium")."""
     if _amx_thin_m(a.rows, b.cols, a.cols):
-        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64)
+        # f16 loads the packed B with tileloaddt1 unless B rows are a whole
+        # number of 4 KB pages apart (Granite Rapids, 4 cores, in one
+        # process: 10x2847x2721 1.25x, 16x2847x2721 1.3x, 16x11008x2048
+        # 1.3x, 32x2847x2721 1.27x, 8x3000x3000 1.28x, 12x5000x3000 1.19x,
+        # 20x6000x2500 1.22x, 16x4000x4000 1.14x; 10x2048x2048 level, and
+        # N = 4096 lost: 16x4096x4096 0.83-0.89x, 10x4096x4096 0.87x).
+        var nt = 0
+        comptime if dtype == DType.float16:
+            if (b.cols * 2) % 4096 != 0:
+                nt = 1
+        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64, 0, 0, nt)
         return
     # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
@@ -1554,16 +1598,11 @@ def amx_bf16_gemm[
         # already reuse each packed B group over many A blocks and this lost
         # (f16 on Granite Rapids: 1024x1280x3200 0.95x, 2048x2048x11008
         # 0.93-0.95x), and so did two K blocks (512x1280x3200 0.97x) and N
-        # under 1280 (512x768x8192 0.90-0.96x). f16 won here too on Granite
-        # Rapids (192x1536x5000 1.32x) but has not been checked for the cost
-        # to the next small call, so it stays on the plain K blocks for now.
-        if (
-            dtype == DType.bfloat16
-            and g[0] < a.cols
-            and _AMX_KFUSE_MIN_M <= a.rows <= _AMX_KFUSE_MAX_M
-            and a.cols >= _AMX_KFUSE_MIN_K
-            and b.cols >= _AMX_KFUSE_MIN_N
-        ):
+        # under 1280 (512x768x8192 0.90-0.96x). f16 takes it too (Granite
+        # Rapids, 4 cores: 192x1536x5000 1.33x, 160x1280x3584 1.21x,
+        # 256x2048x8192 1.15x, 300x4096x6000 1.15x, 512x2048x11008 1.11x,
+        # 512x4096x4096 1.1x), with the small calls after it level.
+        if g[0] < a.cols and _amx_kfuse_band(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(
                 c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0, 0, 1
             )
