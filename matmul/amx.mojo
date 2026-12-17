@@ -1559,6 +1559,7 @@ def _amx_split_2d(
 
 def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     """The K slices for a bf16 shape of 9-31 or 33-63 rows over a deep K
+    (or 64-511 rows over a narrow N and a deeper K, see below)
     (`amx_bf16_ksplit_few`), one per core, or 0 when the shape does not
     take that route.
 
@@ -1594,7 +1595,24 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     the single-block ring route holds), and so did 64 rows and more
     (64x64x1500 0.62x, 96x128x1500 0.60x)."""
     var cores = num_physical_cores()
-    if m < 9 or m > 63 or m == 32 or n < 16 or k < 1500 or m * n * k < (1 << 21):
+    if m >= 64:
+        # A narrow N over a deep K from 64 rows, below the N = 224 where the
+        # wide K split (`_amx_ks_slices`) starts (in one process: 64x64x10000
+        # 2.8x, 72x128x6000 2.05x, 96x64x6000 1.68x, 127x64x4000 3.05x,
+        # 110x200x6000 1.95x, 200x48x8000 1.89x, 300x128x8000 1.76x,
+        # 300x200x4000 1.46x). Under K 4000 it was level or lost (64x64x3000
+        # 1.02x, 96x128x3000 0.82x), and from 128 rows at K 4000 it needs
+        # N 200 (128x128x4000 1.00x, 300x48x4000 0.78x). From 512 rows it
+        # won only at N 200 (512x200x4000 1.45x; 512x48x4000 0.83x,
+        # 1024x128x4000 0.88x), which is left out.
+        if m >= 512 or n < 16 or n >= 224 or k < 4000:
+            return 0
+        if m >= 128 and n < 200 and k < 8000:
+            return 0
+        if cores < 2 or ceildiv(k, 32) < 11 * cores:
+            return 0
+        return cores
+    if m < 9 or m == 32 or n < 16 or k < 1500 or m * n * k < (1 << 21):
         return 0
     if m > 32:
         if n > 300:

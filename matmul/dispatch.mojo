@@ -1191,13 +1191,17 @@ def matmul_dispatch[
     # Under 2^23 only on a warm pool: at one call per 20 ms the split lost
     # to the FMA K split there (10x64x2000 0.47x, 24x96x2000 0.86x,
     # 12x17x8000 0.87x) and held from 2^23 (18x85x7562 1.05x, 31x512x3000
-    # 1.09x, 31x1024x8000 level). The routes below ask `pool_is_warm`
+    # 1.09x, 31x1024x8000 level). From 64 rows K under 6000 also takes
+    # it only warm: cold it lost (300x200x4000 0.87x, 64x48x4000 0.87x,
+    # 96x200x4000 0.88x) and from K 6000 it held (64x64x10000 1.42x,
+    # 72x128x6000 1.29x, 96x64x6000 1.26x). The routes below ask `pool_is_warm`
     # themselves, and a second ask in the same call would find the pool
     # warm (asking counts as activity), so this one only peeks.
     comptime if dtype == DType.bfloat16:
         var ks_few = amx_few_rows_ks(m, n, k)
         if ks_few > 0 and amx_usable[dtype]() and (
-            m * n * k >= (1 << 23) or pool_warm_peek()
+            (m * n * k >= (1 << 23) and (m < 64 or k >= 6000))
+            or pool_warm_peek()
         ):
             amx_bf16_ksplit_few(c, a, b, ks_few)
             return
