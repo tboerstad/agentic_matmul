@@ -888,6 +888,17 @@ def _tall_k[
                     c, a, b
                 )
                 return
+        comptime if WIDEN and dtype == DType.float16:
+            # f16 under 192 rows: one K panel on the finer tile with A
+            # widened to f32 once and shared, where the per-worker packed A
+            # of the rungs below ran 0.55-0.9x of it (in-process, Emerald
+            # Rapids, 4 cores: 56x700x1500 1.76x, 180x900x1200 1.43x,
+            # 130x400x1000 1.33x, 64x2000x3000 1.29x, 150x600x3000 1.15x,
+            # 45x900x2000 1.13x). Past K = 3072 over 1000+ columns it read
+            # level or lost (80x1000x4000 0.92x, 100x1500x5000 1.02x).
+            if m < 192 and (k <= 3072 or n < 1000):
+                _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](c, a, b, k)
+                return
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         elif m < 192:
