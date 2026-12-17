@@ -106,6 +106,9 @@ def main() raises:
     var ks = [256, 288, 300, 320, 352, 512, 512, 999, 306]
     for s in range(len(ms)):
         check[DType.float32](ms[s], ns[s], ks[s], 1e-4)
+    check[DType.float32](40, 1498, 16, 1e-4)   # 2^19-2^22 short-K band: even-block tile
+    check[DType.float32](46, 543, 49, 1e-4)    # same, ragged
+    check[DType.float32](81, 371, 139, 1e-4)   # same, odd rows
     # Routes the square band above never reaches, picked for the
     # 16-register (AVX2) cascade: the small wide box on the 2D grid, and
     # the small-M wide-N and tall-K picks on their narrow TILE_N rungs
