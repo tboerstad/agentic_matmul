@@ -20,6 +20,7 @@ from matmul.microkernel import (
     masked_microkernel,
     partial_n_microkernel,
 )
+from matmul.nopack import _widen_a_into
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.atomic import Atomic
@@ -395,6 +396,12 @@ def pack_b_only_2d[
     comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     comptime NR_VECS = NR // NELTS
+    # f16 reads A from an f32 copy: a broadcast of an f16 A element costs
+    # two ALU ops on the FMA ports per row and K step, where an f32
+    # broadcast from memory runs on a load port. f16 332x8180x128 ran the
+    # grid at 341 GFLOPS from f16 A and 514 on the shared widened A of
+    # `_prefill` (Emerald Rapids, 4 cores, no AMX-FP16).
+    comptime WIDEN_A = dtype == DType.float16 and CDT == DType.float32
 
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -452,8 +459,15 @@ def pack_b_only_2d[
     # row blocking.
     var bp_bytes = num_workers * buf_cols * k * NR * size_of[Scalar[CDT]]()
     var cur_off = (bp_bytes + 63) & ~63
-    var scratch = Scratch(cur_off + num_workers * 64)
+    # f16: A widened to f32 once (see WIDEN_A), from 2 MB in: the widening
+    # fork writes it row band by row band from every core, and a small call
+    # that follows uses the workspace's first lines, which then sat
+    # modified in other cores' caches (256^3 after 400x2600x400 0.87x).
+    var aw_off = max(cur_off + num_workers * 64, 2 << 20) if WIDEN_A else cur_off + num_workers * 64
+    var aw_bytes = (m * k * 4 + 63) & ~63 if WIDEN_A else 0
+    var scratch = Scratch(aw_off + aw_bytes)
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
+    var aw = (scratch.ptr + aw_off).unsafe_bitcast[Float32]()
     # Each worker walks its static share through a cursor of its own (runs
     # of a quarter column of tiles, or one row group when row blocking), and
     # a worker that finishes takes what is left of the others' shares from
@@ -469,9 +483,27 @@ def pack_b_only_2d[
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
 
     @always_inline
-    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin]) {imm c_view, imm a_view, imm m, imm k}:
+    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin]) {imm c_view, imm a_view, imm aw, imm m, imm k}:
         var i0 = ip * MR
         var rows = min(MR, m - i0)
+        comptime if WIDEN_A:
+            var at = Tile(aw.as_imm(), m, k, k)
+            if rows == MR and cols == NR:
+                full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                    c_view.sub(i0, jr), at.addr(i0, 0), 1, k,
+                    bp_panel, k, True,
+                )
+            elif rows == MR:
+                partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                    c_view.sub(i0, jr), at.addr(i0, 0), 1, k,
+                    bp_panel, k, cols, True,
+                )
+            else:
+                masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
+                    c_view.sub(i0, jr), at.sub(i0, 0), bp_panel, k,
+                    rows, cols, True,
+                )
+            return
         if rows == MR and cols == NR:
             full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
                 c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
@@ -553,6 +585,14 @@ def pack_b_only_2d[
                         have_e = -2
                     run_tile(ip, jr, cols, bp_base)
 
+    comptime if WIDEN_A:
+        def widen(worker_id: Int) {imm a_view, imm aw, imm m, imm k, imm num_workers}:
+            var r0 = m * worker_id // num_workers
+            var r1 = m * (worker_id + 1) // num_workers
+            if r1 > r0:
+                _widen_a_into(a_view, r0, r1 - r0, aw + r0 * k)
+
+        fork_join(widen, num_workers)
     fork_join(worker, num_workers)
     scratch.release()
 
