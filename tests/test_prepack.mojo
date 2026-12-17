@@ -2,14 +2,15 @@
 # Checks, over ragged and aligned shapes (M, N and K off and on multiples of
 # 32, one and several K blocks, few rows and many):
 #   * C matches an f64 reference within bf16 rounding;
-#   * C is bit-identical to the plain AMX sweep at the same geometry, which
-#     packs B in the call (`amx_bf16_gemm_geo` with no prepacked B);
+#   * C is bit-identical to the same AMX route with B packed in the call
+#     (`amx_bf16_gemm`, or the few-row K split), K splits included;
 #   * one PackedB serves many calls and A of different heights;
 #   * a shape mismatch raises.
 # Run from the repo root: mojo run -I . tests/test_prepack.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
-from matmul.amx import _amx_geometry, _amx_geometry_bf16, amx_bf16_gemm_geo, amx_usable
-from std.math import abs, ceildiv
+from matmul.amx import amx_bf16_gemm, amx_bf16_ksplit_few, amx_few_rows_ks, amx_usable
+from matmul.fork_join import pool_warm_peek
+from std.math import abs
 
 comptime D = DType.bfloat16
 
@@ -48,22 +49,16 @@ def check(m: Int, n: Int, k: Int) raises:
             worst = max(worst, err)
     if worst > 1e-2:
         raise Error(String("prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
-    # Against the sweep that packs B itself, at the same geometry.
+    # Against the same route with B packed in the call.
     if pb.amx:
-        var kp = 32 * ceildiv(k, 32)
-        var g = _amx_geometry_bf16(m, k, n, True)
-        var group = g[1]
-        var mbb = g[2]
-        var piece = g[3]
-        var nt = g[4]
-        if min(32 * max(1, ceildiv(g[0], 32)), kp) != pb.kc_len:
-            var geo = _amx_geometry(k)
-            group = geo[1]
-            mbb = geo[2]
-            piece = 0
-            nt = 0
         var c2 = Matrix[D](m, n)
-        amx_bf16_gemm_geo(c2, a, b, pb.kc_len, group, mbb, 0, piece, nt)
+        var ks_few = amx_few_rows_ks(m, n, k)
+        if ks_few > 0 and (
+            (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
+        ):
+            amx_bf16_ksplit_few(c2, a, b, ks_few)
+        else:
+            amx_bf16_gemm(c2, a, b)
         var diff = 0
         for i in range(m):
             for j in range(n):
@@ -115,6 +110,8 @@ def main() raises:
         (1, 64, 64), (5, 33, 70), (16, 16, 16), (32, 32, 32), (33, 47, 51),
         (69, 368, 1133), (96, 300, 2048), (100, 100, 3100), (128, 129, 4100),
         (300, 300, 300), (257, 500, 777), (512, 64, 6000), (64, 1000, 96),
+        (24, 200, 4000), (20, 128, 3001), (300, 300, 5000), (334, 384, 6690),
+        (10, 2847, 700), (256, 2048, 4096),
     ]
     for s in shapes:
         check(s[0], s[1], s[2])

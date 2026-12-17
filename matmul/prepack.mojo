@@ -11,28 +11,33 @@ advance; `pack_b` does the same here:
     var pb = pack_b(w)          # once per weight matrix
     matmul_prepacked(c, a, pb)  # C = A * W, any number of times
 
-`matmul_prepacked` returns the same C as `matmul_dispatch` up to the
-rounding of the route: it always runs the AMX tile sweep, where
-`matmul_dispatch` may pick a K split or an FMA route for some shapes.
+`matmul_prepacked` takes the tile kernel's own route for the shape, K
+splits included (`amx_bf16_gemm`, and the few-row K split ahead of it as
+`matmul_dispatch` takes it), so its C matches `matmul_dispatch`'s up to the
+rounding of the route: `matmul_dispatch` may also pick an FMA route for
+some shapes, and its few-row ring and tail-row routes have no prepacked
+form.
 Without AMX (or off x86) `pack_b` keeps a plain copy of B and
 `matmul_prepacked` is `matmul_dispatch` on it.
 
-Layout: B is cut into K blocks of `kc_len` rows (`_amx_geometry`'s depth
-for this K, rounded to 32) and 32-column j-tiles. Block kb of j-tile jt is
-one VNNI tile of `tile_elems` elements at (kb * num_j_tiles + jt) *
-tile_elems, exactly what `_pack_vnni_group` writes into a worker's slot;
-rows past K and columns past N are zeros.
+Layout: B is cut into 32-column j-tiles, each one VNNI tile over the whole
+padded K (`kc_len` rows) at jt * tile_elems (`amx_prepacked_tile_elems`), as
+`_pack_vnni_group` writes a single K block into a worker's slot; rows past K
+and columns past N are zeros. Within a tile the 32-deep K step s of a panel
+sits at s * 512, so any K block or K slice of the kernel's geometry is one
+offset into it.
 """
 
 from matmul.amx import (
-    _amx_geometry,
-    _amx_geometry_bf16,
     _pack_vnni_group,
-    amx_bf16_gemm_geo,
+    amx_bf16_gemm,
+    amx_bf16_ksplit_few,
+    amx_few_rows_ks,
+    amx_prepacked_tile_elems,
     amx_usable,
 )
 from matmul.dispatch import matmul_dispatch
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from std.ffi import external_call
 from std.math import ceildiv
@@ -61,22 +66,23 @@ struct PackedB(Movable):
     var bytes: Int
     # A copy of B without AMX, or nothing.
     var plain: Matrix[_BF16]
-    # Stands in for B in the kernel's signature; never read with a
-    # prepacked B.
+    # Stands in for B in the kernel's signature: its shape is B's, its data
+    # is never read.
     var stub: Matrix[_BF16]
 
     def __init__(out self, b: Matrix[_BF16]):
         self.k = b.rows
         self.n = b.cols
         var kp = 32 * ceildiv(self.k, 32)
-        self.kc_len = min(32 * max(1, ceildiv(_amx_geometry(self.k)[0], 32)), kp)
-        self.num_kblocks = ceildiv(kp, self.kc_len)
+        self.kc_len = kp
+        self.num_kblocks = 1
         self.num_j_tiles = ceildiv(self.n, 32)
-        # The same tile stride as the pack slots: one spare 64-byte row per
-        # 16-column panel keeps the panels off a common offset in a page.
-        self.tile_elems = self.kc_len * 32 + 64
+        self.tile_elems = amx_prepacked_tile_elems(kp)
         self.amx = amx_usable[_BF16]() and self.k > 0 and self.n > 0
+        # B's shape, for the kernel's route and geometry choices.
         self.stub = Matrix[_BF16](1, 32)
+        self.stub.rows = self.k
+        self.stub.cols = self.n
         if self.amx:
             var elems = self.num_kblocks * self.num_j_tiles * self.tile_elems
             self.bytes = (elems * 2 + (2 << 20) - 1) & ~((2 << 20) - 1)
@@ -144,22 +150,11 @@ def matmul_prepacked(
         return
     var k = pb.k
     var n = pb.n
-    var kp = 32 * ceildiv(k, 32)
-    # The geometry `amx_bf16_gemm` would take, at the packed K block. A
-    # geometry that wants another depth (the thin route's whole K) falls
-    # back to the plain one for this K.
-    var g = _amx_geometry_bf16(m, k, n, True)
-    var group = g[1]
-    var mbb = g[2]
-    var piece = g[3]
-    var nt = g[4]
-    if min(32 * max(1, ceildiv(g[0], 32)), kp) != pb.kc_len:
-        var geo = _amx_geometry(k)
-        group = geo[1]
-        mbb = geo[2]
-        piece = 0
-        nt = 0
-    amx_bf16_gemm_geo(
-        c, a, pb.stub, pb.kc_len, group, mbb, 0, piece, nt, 0, 0,
-        Int(pb.buf),
-    )
+    # The few-row K split, on the same terms as in `matmul_dispatch`.
+    var ks_few = amx_few_rows_ks(m, n, k)
+    if ks_few > 0 and (
+        (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
+    ):
+        amx_bf16_ksplit_few(c, a, pb.stub, ks_few, Int(pb.buf))
+        return
+    amx_bf16_gemm(c, a, pb.stub, Int(pb.buf))

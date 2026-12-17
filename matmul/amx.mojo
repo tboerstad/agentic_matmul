@@ -1811,19 +1811,19 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
 
 def amx_bf16_ksplit_few[
     dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], ks: Int):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], ks: Int, pre: Int = 0):
     """C = A * B over `ks` K slices, one per worker, each swept as one K
     block in pieces with hinted B loads (the geometry of the wide K split
     in `amx_bf16_gemm`). `ks` comes from `amx_few_rows_ks`."""
     var kg = _amx_ks_geometry(a.cols, ks)
     amx_bf16_gemm_geo(
-        c, a, b, kg[0], kg[1], 1, ks, _AMX_PIECE_STEPS, 1, ks, 0
+        c, a, b, kg[0], kg[1], 1, ks, _AMX_PIECE_STEPS, 1, ks, 0, pre
     )
 
 
 def amx_bf16_gemm[
     dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], pre: Int = 0):
     """C = A * B on the AMX tile units (tdpbf16ps for bf16 and f32, tdpfp16ps
     for f16). Caller guarantees (via the dispatch gate) `amx_shape_ok_for
     [dtype](m, n, k)` and `amx_usable[dtype]()`; on a target that cannot emit
@@ -1843,7 +1843,7 @@ def amx_bf16_gemm[
         comptime if dtype == DType.float16:
             if (b.cols * 2) % 4096 != 0:
                 nt = 1
-        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64, 0, 0, nt)
+        amx_bf16_gemm_geo(c, a, b, _AMX_KC_THIN, _AMX_GROUP_THIN, 64, 0, 0, nt, pre=pre)
         return
     # f16 on AMX-FP16 takes the same pieces and hinted B loads (Granite
     # Rapids, 4 cores: 384^3 1.5x, 128x128x512 1.3x, 2048x2048x1024 1.2x,
@@ -1853,7 +1853,7 @@ def amx_bf16_gemm[
         if ks > 1:
             var kg = _amx_ks_geometry(a.cols, ks)
             amx_bf16_gemm_geo(
-                c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0
+                c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0, pre
             )
             return
         var g = _amx_geometry_bf16(a.rows, a.cols, b.cols, dtype == DType.bfloat16)
@@ -1874,7 +1874,7 @@ def amx_bf16_gemm[
         # 512x4096x4096 1.1x), with the small calls after it level.
         if g[0] < a.cols and _amx_kfuse_band(a.rows, b.cols, a.cols):
             amx_bf16_gemm_geo(
-                c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0, 0, 1
+                c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0, 0, 1, pre=pre
             )
             return
         var nt = g[4]
@@ -1914,10 +1914,10 @@ def amx_bf16_gemm[
             and group >= 6
         ):
             group = group // 2
-        amx_bf16_gemm_geo(c, a, b, g[0], group, g[2], 0, piece, nt)
+        amx_bf16_gemm_geo(c, a, b, g[0], group, g[2], 0, piece, nt, pre=pre)
         return
     var geo = _amx_geometry(a.cols)
-    amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
+    amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2], pre=pre)
 
 @no_inline
 def _amx_chunk[
@@ -1944,6 +1944,23 @@ def _amx_chunk[
 
 
 
+def amx_prepacked_tile_elems(kp: Int) -> Int:
+    """Elements from one j-tile to the next in a prepacked B (`PackedB`) of
+    padded depth `kp`: the tile's two panels of kp / 2 rows x 32 bf16, each
+    with the spare 64-byte row of the pack slots, and from 512 rows a pad
+    that puts consecutive tiles an odd multiple of 8 KB apart within the
+    128 KB that the L2 sets span. A K block shorter than the tile reads one
+    chunk of every tile in its group; at a stride that is a whole number of
+    128 KB those chunks all fall into the same L2 sets and evict each other
+    (512x4096x4096 at 0.60x of the in-call pack), and at an odd multiple of
+    8 KB the tiles of a group spread over the sets, and the second panels
+    land in between."""
+    var te = kp * 32 + 64
+    if kp >= 512:
+        te += ((8192 + 16384 - (kp * 64) % 16384) % 16384) // 2
+    return te
+
+
 def amx_bf16_gemm_geo[
     dtype: DType
 ](
@@ -1960,8 +1977,8 @@ def amx_bf16_gemm_geo[
     ks_rows: Int = 0,
     pre: Int = 0,
 ):
-    """`pre` is the address of B prepacked by `PackedB` at K blocks of
-    `kc_req` (B itself is then not read); 0 packs B in the call.
+    """`pre` is the address of B prepacked by `PackedB` (B is then read only
+    for its shape); 0 packs B in the call.
 
     `ks_req` > 1 splits K into that many slices, one per worker (or per
     `workers / ks_req` workers, which then split the columns, or the rows
@@ -1997,6 +2014,15 @@ def amx_bf16_gemm_geo[
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
+    if pre != 0:
+        # The prepacked B: per j-tile one VNNI tile over the whole padded K,
+        # `cols` elements apart, 16 elements per K row (see `PackedB`).
+        var kp_all = 32 * ceildiv(k, 32)
+        b_view = Tile(
+            Pointer[Scalar[dtype], MutUntrackedOrigin](unsafe_from_address=pre).as_imm()
+            .unsafe_origin_cast[origin_of(b.data)](),
+            kp_all, amx_prepacked_tile_elems(kp_all), 16,
+        )
 
     var num_j_tiles = ceildiv(n, 32)
     var num_workers = workers_req
@@ -2340,15 +2366,26 @@ def amx_bf16_gemm_geo[
         var mode = 2 if pieces else (1 if (nt_req == 1 and num_kblocks == 1) else 0)
         if ks > 0:
             # The slices, then the sum of their partials.
-            _amx_sweep(
-                c_view, a_view, b_view, b_view,
-                ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
-                pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
-                split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
-                tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
-                ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
-                mode + 3, ks, ks_c, ks_stride,
-            )
+            if pre != 0:
+                _amx_sweep[PRE=True](
+                    c_view, a_view, b_view, b_view,
+                    ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                    pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                    split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                    tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
+                    ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                    mode + 3, ks, ks_c, ks_stride,
+                )
+            else:
+                _amx_sweep(
+                    c_view, a_view, b_view, b_view,
+                    ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
+                    pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per,
+                    split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
+                    tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
+                    ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
+                    mode + 3, ks, ks_c, ks_stride,
+                )
             _amx_sweep(
                 c_view, a_view, b_view, b_view,
                 ac_buf.unsafe_bitcast[Scalar[dtype]](), bp_d, kt_d, mt_d, sc_buf,
@@ -2365,7 +2402,7 @@ def amx_bf16_gemm_geo[
                 split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks,
                 tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big,
                 ctr_a, ngroups, chunk, np, mode == 1 or ((pieces or kfuse) and nt_req == 1),
-                mode, 0, Pointer[Float32, MutUntrackedOrigin](unsafe_from_address=pre), 0,
+                mode, 0, ks_c, 0,
             )
         else:
             _amx_sweep(
@@ -2443,7 +2480,7 @@ def _amx_sweep_worker[
     ks_stride: Int,
 ):
     """One worker of `_amx_sweep` (see there), specialized per mode.
-    With PRE, B comes prepacked (`PackedB`) and `ks_c` holds its address.
+    With PRE, `b_view` is B prepacked by `PackedB` (see `te` below).
 
     `slot` picks the worker's private buffers (the worker id, except under
     the K split, where `worker_id` is the column part and several slices
@@ -2484,7 +2521,13 @@ def _amx_sweep_worker[
     var sc = sc_buf + slot * sc_per_worker
     var ablk = ac_buf + slot * 32 * kc_len
     var a_stride = a_view.stride * 2  # bytes per A row
-    var half = tile_elems // 2  # bf16 elements per packed 16-column panel
+    # A prepacked B (`PackedB`) comes as `b_view`: one K block of the whole
+    # padded K per j-tile, `b_view.cols` elements apart, 16 elements per K
+    # row (so a K offset of k0 rows is k0 * 16 elements on).
+    var te = tile_elems
+    comptime if PRE:
+        te = b_view.cols
+    var half = te // 2  # bf16 elements per packed 16-column panel
 
     _amx_configure()
 
@@ -2618,14 +2661,11 @@ def _amx_sweep_worker[
                         # A single K block is packed once per group and reused
                         # by every M block; K blocks are repacked per M block.
                         comptime if PRE:
-                            # B came packed (`PackedB`, its address in
-                            # `ks_c`): K block kb of j-tile jt sits at
-                            # (kb * num_j_tiles + jt) * tile_elems, so the
-                            # group's tiles are already tile_elems apart, as
-                            # the pack below lays them.
-                            bp = ks_c.unsafe_bitcast[Scalar[tdt]]() + (
-                                kb * num_j_tiles + jg
-                            ) * tile_elems
+                            # K block kb of j-tile jt in the prepacked B
+                            # (see `te` above).
+                            bp = Pointer[Scalar[tdt], MutUntrackedOrigin](
+                                unsafe_from_address=Int(b_view.ptr)
+                            ) + jg * te + k0 * 16
                         if not PRE and (num_kblocks > 1 or not packed):
                             packed = True
                             # Every packed panel is its own store stream;
@@ -2714,7 +2754,7 @@ def _amx_sweep_worker[
                                             var cols0 = min(16, rem)  # 1..16
                                             var cols1 = rem - cols0  # > 0: a second panel
                                             var two_wide = cols1 > 0
-                                            var bpg = bp + g * tile_elems
+                                            var bpg = bp + g * te
                                             var scg = sc + g * 1024
 
                                             if pc == 0:
@@ -2805,7 +2845,7 @@ def _amx_sweep_worker[
                                 var cols0 = min(16, rem)  # 1..16
                                 var cols1 = rem - cols0  # > 0: a second panel
                                 var two_wide = cols1 > 0
-                                var bpg = bp + g * tile_elems
+                                var bpg = bp + g * te
                                 # One K block: the tiles go straight to C, so
                                 # two 4 KB scratch blocks (L1-resident), taken in
                                 # turn, serve every j-tile. A single block made
@@ -3058,6 +3098,7 @@ def _amx_ks_worker[
     //,
     NT: Bool = False,
     PIECES: Bool = False,
+    PRE: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -3122,7 +3163,9 @@ def _amx_ks_worker[
     var b_sub = Tile(
         b_view.ptr + kofs * b_view.stride, cols_s, b_view.cols, b_view.stride
     )
-    _amx_sweep_worker[KS=True, NT=NT, PIECES=PIECES](
+    # A prepacked B (`b_view.stride` 16, see `_amx_sweep_worker`) offsets
+    # the same way: a slice kofs rows down starts kofs * 16 elements on.
+    _amx_sweep_worker[KS=True, NT=NT, PIECES=PIECES, PRE=PRE](
         c_view, a_sub, b_sub, b_sub, ac_buf, bp_buf, kt_buf,
         mt_buf + worker_id * 32 * (32 * ceildiv(steps_all, ks)), sc_buf, True, m, n, cols_s, kp_s,
         k_rem if sl == ks - 1 else 0, m_rem, num_j_tiles, per, split_m,
@@ -3141,6 +3184,8 @@ def _amx_ks_dispatch[
     a_org: ImmOrigin,
     b_org: ImmOrigin,
     s_org: ImmOrigin,
+    //,
+    PRE: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -3199,15 +3244,15 @@ def _amx_ks_dispatch[
             num_workers, worker_id,
         )
     elif mode == 5:
-        _amx_ks_worker[PIECES=True](
+        _amx_ks_worker[PIECES=True, PRE=PRE](
             c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
     elif mode == 4:
-        _amx_ks_worker[NT=True](
+        _amx_ks_worker[NT=True, PRE=PRE](
             c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
     else:
-        _amx_ks_worker(
+        _amx_ks_worker[PRE=PRE](
             c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, ks, ks_c, ks_stride,
         )
 
@@ -3266,7 +3311,7 @@ def _amx_sweep[
     ks_stride: Int,
 ):
     """The worker sweep of `amx_bf16_gemm_geo` over its prepared buffers.
-    With PRE, B comes prepacked (`PackedB`) and `ks_c` holds its address. A
+    With PRE, `b_view` is B prepacked by `PackedB`. A
     is in the tile dtype (the source, or its padded bf16 copy for f32, whose
     rows are `a_view.stride` elements apart); B and C in the storage dtype.
 
@@ -3299,7 +3344,7 @@ def _amx_sweep[
             )
         else:
             if mode >= 3:
-                _amx_ks_dispatch(
+                _amx_ks_dispatch[PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, mode, ks, ks_c, ks_stride, worker_id,
                 )
             elif mode == 2:
