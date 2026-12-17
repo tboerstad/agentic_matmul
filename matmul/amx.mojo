@@ -1578,6 +1578,10 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     0.83x; right after an f32 call 10x64x2000 0.92x), K under 2000 at N 512
     (16x512x1500 0.82-0.99x), N 768-1024 at K 2000-3000 (24x800x3000
     0.63-0.70x, 20x960x3000 0.98x), 8 rows and fewer (noisy, 0.6-3x).
+    In review (Emerald Rapids, 14 rounds) N past 256 under K 4000 lost too
+    (16x512x2000 0.76x, 20x300x1500 0.83x), and so did 31x1024x8000
+    (0.93x) and 31x128x1500 (0.92x), so up to 31 rows N stops at 256
+    under K 4000 and at 512, and K under 2000 needs 24 rows or fewer.
 
     33-63 rows from K 1500 too, to N 300, where the second A block is a
     ragged one (in one process: 33x64x3000 2.3x, 40x128x4000 2.0x,
@@ -1595,9 +1599,7 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     if m > 32:
         if n > 300:
             return 0
-    elif (k < 2000 and (n < 128 or n > 300)) or (n > 512 and k < 4000):
-        return 0
-    if n > 1024:
+    elif (k < 2000 and (n < 128 or m > 24)) or (n > 256 and k < 4000) or n > 512:
         return 0
     # Slices at least 11 steps (352) deep: on a many-core part a shallow
     # slice would leave each worker a few K steps for its fork and partials.
