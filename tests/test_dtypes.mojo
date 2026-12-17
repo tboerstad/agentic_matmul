@@ -320,6 +320,9 @@ def main() raises:
     check[DType.bfloat16](64, 11007, 2048, 0.02)  # AMX, short last group + tail
     check[DType.bfloat16](64, 520, 3072, 0.02)    # AMX, deepest single K block
     check[DType.bfloat16](64, 520, 3071, 0.02)    # AMX, same with a K tail
+    # One or two j-tiles past K 3072 from 1024 rows: one whole-K block.
+    check[DType.bfloat16](1024, 33, 4097, 0.02)
+    check[DType.bfloat16](1100, 64, 3201, 0.02)
     # AMX column split with a 1-2 row last A block run in the B pack
     # (vdpbf16ps), with ragged N and K tails; B past 8 MB takes it cold too.
     check[DType.bfloat16](33, 2050, 2047, 0.02)
@@ -333,7 +336,8 @@ def main() raises:
     check[DType.bfloat16](32, 200, 4096, 0.02)    # AMX, 2 K blocks, 8-col tail
     check[DType.bfloat16](64, 200, 8192, 0.02)    # AMX, 4 K blocks, 8-col tail
     check[DType.bfloat16](96, 70, 4128, 0.02)     # AMX, short last K block
-    check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks)
+    check[DType.bfloat16](2080, 40, 4128, 0.02)   # AMX, two M blocks (65 A blocks); one whole-K block since 1-2 j-tiles from 1024 rows take it
+    check[DType.bfloat16](900, 40, 4128, 0.02)    # AMX, the same under 1024 rows: K blocks
     # Padded edges: M and K that are not multiples of 32 load their partial
     # A block and partial K step from zero-padded copies.
     check[DType.bfloat16](17, 100, 333, 0.02)     # AMX, one partial A block, odd K

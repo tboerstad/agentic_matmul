@@ -459,7 +459,7 @@ comptime _AMX_PIECE_MIN_STEPS = 25
 comptime _AMX_NT_MIN_STEPS = 9
 
 
-def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, Int]:
+def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False) -> Tuple[Int, Int, Int, Int, Int]:
     """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
     steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
     (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
@@ -509,6 +509,20 @@ def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0) -> Tuple[Int, Int, Int, Int, 
     var geo = _amx_geometry(k)
     var steps = ceildiv(k, 32)
     if geo[0] < k:
+        # One or two j-tiles: the whole packed B (k x 64 bytes per j-tile)
+        # fits the L2 even past K 3072, so from 1024 rows the sweep takes
+        # the whole K in one block and keeps the accumulators in the tiles,
+        # in place of 2048-deep K blocks and their scratch round trips (bf16
+        # only, `one_kb_thin`: f16 is not measured; EMR,
+        # 4 cores, bf16: 2048x64x3200 1.42x, 2048x64x4096 1.38x, 4096x60x4096
+        # 1.35x, 1024x33x4096 1.32x, 2048x48x8192 1.27x, 3106x64x8172
+        # 1.23x, 1024x32x4096 1.21x). At 128-512 rows it read level, and
+        # three j-tiles (3106x65x8172) 1.02x.
+        var l2t = l2_cache_size()
+        var l2t_eff = l2t if l2t > 0 else 2 * 1024 * 1024
+        var jt = ceildiv(n, 32)
+        if one_kb_thin and m >= 1024 and n > 0 and jt <= 2 and jt * k * 64 <= (5 * l2t_eff) // 8:
+            return (k, jt, 64, 0, 0)
         return (geo[0], geo[1], geo[2], 0, 0)
     # Under 192 rows past K 768 the hinted B load lost on 4 cores
     # (128x2048x1024 0.89x, 64x640x3072 0.97x; 128x4096x512 1.03x), and past
@@ -1754,7 +1768,7 @@ def amx_bf16_gemm[
                 c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0
             )
             return
-        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols)
+        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols, dtype == DType.bfloat16)
         var piece = g[3]
         # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
