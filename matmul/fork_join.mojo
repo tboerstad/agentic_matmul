@@ -148,11 +148,14 @@ struct _Shared(Movable):
     var cells: Pointer[Atomic[Int64], MutUntrackedOrigin]
     var gen: Int64
     var spin_ns: Int
-    # When the last AMX GEMM returned (see `amx_recent`).
+    # When the last AMX GEMM returned (see `amx_recent`), and whether it
+    # was a big one (see `amx_recent_small`).
     var last_amx: Int
+    var last_amx_big: Bool
 
     def __init__(out self):
         self.last_amx = 0
+        self.last_amx_big = False
         self.spin_ns = _SPIN_NS if _in_mapped_object() else 0
         var c = unsafe_alloc[Int64](48, alignment=64)
         for i in range(48):
@@ -228,10 +231,13 @@ def _spin_slot_slow() -> Int:
         return 1
 
 
-def amx_stamp():
-    """Record that an AMX GEMM just finished on this process."""
+def amx_stamp(big: Bool = False):
+    """Record that an AMX GEMM just finished on this process; `big` marks
+    one past 2^27 multiply-adds (see `amx_recent_small`)."""
     try:
-        _shared()[].last_amx = perf_counter_ns()
+        var sh = _shared()
+        sh[].last_amx = perf_counter_ns()
+        sh[].last_amx_big = big
     except:
         pass
 
@@ -242,6 +248,22 @@ def amx_recent(window_ns: Int) -> Bool:
     stalls 1.3-3.5 us per core) and each worker's share is still in its L1."""
     try:
         return perf_counter_ns() - _shared()[].last_amx < window_ns
+    except:
+        return False
+
+
+def amx_recent_small(window_ns: Int) -> Bool:
+    """`amx_recent`, and the last AMX GEMM was not a big one. Right after a
+    big call the caches hold its data and a small threaded call pays to
+    refill four cores instead of one (Emerald Rapids, 4 cores: bf16 128^3
+    right after 1024^3 0.84x threaded, 256x128x64 after 845x459x1159
+    0.68x)."""
+    try:
+        var sh = _shared()
+        return (
+            perf_counter_ns() - sh[].last_amx < window_ns
+            and not sh[].last_amx_big
+        )
     except:
         return False
 

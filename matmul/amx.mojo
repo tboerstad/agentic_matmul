@@ -94,7 +94,9 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
+from matmul.fork_join import (
+    fork_join, pool_is_warm, amx_recent, amx_recent_small, amx_stamp,
+)
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import SLOT_AMX_BF16, SLOT_AMX_FP16, static_slots
@@ -694,7 +696,7 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (0.68-0.89x).
     """
     comptime if dtype == DType.bfloat16:
-        if m * n * k <= (1 << 21):
+        if m * n * k < (1 << 21):
             return 1
         # From 2^21 to 2^22 all cores only right after an AMX call with the
         # pool warm. The first tile product on a core that has run no AMX
@@ -705,8 +707,19 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         # to 1.2x, cold level).
         # From 32 rows: the 8-31 row band asks pool_is_warm() below 2^22
         # itself, and a second ask in the same call would find it warm.
+        # At exactly 2^21 (128^3, 64x128x256, 32x256x256, ...) only within
+        # 20 us of an AMX call that was not big: warm 1.1-2.3x (Emerald
+        # Rapids, 4 cores: 128^3 1.2-1.6x, 32x256x256 2.3x, 64x256x128
+        # 2.2x), level after an f32 300^3 and cold; right after a big call
+        # it lost (128^3 after 1024^3 0.84x, 256x128x64 after 845x459x1159
+        # 0.68x), so those stay serial.
         if m * n * k <= (1 << 22) and not (
-            m >= 32 and amx_recent(60_000) and pool_is_warm()
+            m >= 32
+            and (
+                amx_recent_small(20_000) if m * n * k == (1 << 21)
+                else amx_recent(60_000)
+            )
+            and pool_is_warm()
         ):
             return 1
         return num_physical_cores()
@@ -1739,11 +1752,11 @@ def amx_bf16_gemm_geo[
                 mode, 0, ks_c, 0,
             )
     scratch.release()
-    # Only calls past 2^21, the smallest the recency rule threads: the
+    # Only calls from 2^21, the smallest the recency rule threads: the
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
     # (133x71x30 0.90x).
-    if m * n * k > (1 << 21):
-        amx_stamp()
+    if m * n * k >= (1 << 21):
+        amx_stamp(m * n * k > (1 << 27))
 
 
 @always_inline
