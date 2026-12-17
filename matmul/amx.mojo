@@ -1550,6 +1550,30 @@ def amx_bf16_gemm[
     var geo = _amx_geometry(a.cols)
     amx_bf16_gemm_geo(c, a, b, geo[0], geo[1], geo[2])
 
+@no_inline
+def _amx_chunk[
+    dtype: DType
+](
+    m: Int, n: Int, k: Int, mblocks: Int, num_workers: Int, num_kblocks: Int,
+    ks: Int, split_m: Bool,
+) -> Int:
+    """The `chunk` of `amx_bf16_gemm_geo`'s sweep (see there): 1 for claimed
+    chunks, 0 for a static split, -1 for a static split whose workers may
+    take the L1 ring of `_amx_ring_steps`."""
+    var ring_ok = False
+    comptime if dtype == DType.bfloat16:
+        ring_ok = num_workers == 1 or k * n * 2 <= (1 << 20) or pool_is_warm()
+    var static_rows = False
+    comptime if dtype == DType.bfloat16:
+        static_rows = ring_ok and (
+            (mblocks == num_workers and (m % 32 != 0 or n >= 128))
+            or (mblocks < num_workers and m % 32 != 0)
+        )
+    if split_m and num_kblocks == 1 and num_workers > 1 and ks == 0 and not static_rows:
+        return 1
+    return -1 if ring_ok else 0
+
+
 
 def amx_bf16_gemm_geo[
     dtype: DType
@@ -1788,11 +1812,27 @@ def amx_bf16_gemm_geo[
     # chunks of (A block, j-tile) units through one atomic cursor per worker
     # and group, and take from the other workers' cursors once their own
     # range is done (see `_amx_sweep`). `chunk` is the units per claim, 0
-    # when the split is static.
+    # or -1 when the split is static (-1: a worker may take the L1 ring).
     var ngroups = ceildiv(per, group)
     var chunk = 0
-    if split_m and num_kblocks == 1 and num_workers > 1 and ks == 0:
-        chunk = 1
+    # bf16 with as many row blocks as workers, or fewer with a ragged last
+    # one, keeps the static split while the pool is warm: each worker then
+    # holds at most one block, which takes the L1 ring of `_amx_ring_steps`,
+    # and the claims bought nothing back (in one process, static over
+    # claimed: 90x64x700 2.6x, 72x64x1000 2.0x, 80x48x2000 1.8x,
+    # 120x100x2000 1.7x, 100x200x1000 1.4x, 110x150x600 1.4x, 72x40x3000
+    # 1.35x, 128x200x1000 1.14x, 128x48x1000 1.1x; 128x128x512, 128x96x4000,
+    # 96x128x512 level). With fewer whole blocks than workers the claims let
+    # the idle worker help (96x64x512 0.91-0.93x static), and whole blocks
+    # on a narrow N lost cold (128x48x1000 0.92x).
+    # The ring reads B in place without prefetches, which a cold call (B
+    # coming from memory) pays for: one call per 20 ms read 32x1536x1536
+    # 0.79x, 16x1024x1024 0.86-0.93x, 33x1024x1024 0.83x in review. So on
+    # more than one worker with a B past 1 MB it runs only while the pool is
+    # warm (cold 32x1536x1536 0.94-0.98x then); a smaller B held up cold
+    # (72x64x1000 1.07x, 120x100x2000 1.2x). `chunk` = -1 marks a static
+    # split that may take it.
+    chunk = _amx_chunk[dtype](m, n, k, mblocks, num_workers, num_kblocks, ks, split_m)
     var ctr_bytes = 64 * (num_workers * ngroups + 1) if chunk > 0 else 0
     var body_bytes = (
         num_workers * (2 * bp_per_worker + 4 * sc_per_worker + 2 * 1024)
@@ -1835,7 +1875,7 @@ def amx_bf16_gemm_geo[
     # every worker needs it before its first row block.
     # With claimed chunks any worker may reach the last block first, so the
     # caller pads it.
-    var pad_in_worker = split_m and chunk == 0
+    var pad_in_worker = split_m and chunk <= 0
     var ctr = (sbase + ((body_bytes + 63) & ~63)).unsafe_bitcast[Int64]()
     for w in range(num_workers if chunk > 0 else 0):
         for gi in range(ngroups):
@@ -2011,7 +2051,7 @@ def _amx_sweep_worker[
         # cache lines (32x300x500: 0.91-0.97x), where the straddled C lines
         # set the pace.
         ring = (
-            mb1 - mb0 == 1 and num_kblocks == 1 and not dyn and not pack_a
+            mb1 - mb0 == 1 and num_kblocks == 1 and chunk < 0 and not pack_a
             and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
         )
         # A worker whose second and last block holds at most 16 rows (33-48
@@ -2020,7 +2060,7 @@ def _amx_sweep_worker[
         # 33x722x1907 1.19x, 33x1024x1024 1.5x, 40x722x1907 1.12x.
         tall = (
             mb1 - mb0 == 2 and mb1 == mblocks and m_rem > 0 and m - 32 * (mb1 - 1) <= 16
-            and num_kblocks == 1 and not dyn and not pack_a
+            and num_kblocks == 1 and chunk < 0 and not pack_a
             and not (num_workers > 1 and (n * 2) % 64 != 0 and k < 768)
         )
     # A second pass over the groups picks up what a slow worker has left
