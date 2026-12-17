@@ -46,6 +46,8 @@ comptime SLOT_LAST_END = 7
 comptime SLOT_WORKSPACE = 8
 comptime SLOT_WORKSPACE_HUGE = 9
 comptime SLOT_L3 = 10
+# The number of physical cores + 1 (see dispatch.mojo).
+comptime SLOT_CORES = 11
 
 
 @no_inline

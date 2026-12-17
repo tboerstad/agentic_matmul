@@ -36,6 +36,7 @@ from matmul.packed import (
     packed_ksplit_gemm,
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
+from matmul.static_slots import SLOT_CORES, static_slots
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -888,6 +889,28 @@ def _tall_k[
                     c, a, b
                 )
                 return
+        comptime if WIDEN and dtype == DType.float16:
+            # f16 under 192 rows: one K panel on the finer tile with A
+            # widened to f32 once and shared, where the per-worker packed A
+            # of the rungs below ran 0.55-0.9x of it (in-process, Emerald
+            # Rapids, 4 cores: 56x700x1500 1.76x, 180x900x1200 1.43x,
+            # 130x400x1000 1.33x, 64x2000x3000 1.29x, 150x600x3000 1.15x,
+            # 45x900x2000 1.13x). Past K = 3072 over 1000+ columns it read
+            # level or lost (80x1000x4000 0.92x, 100x1500x5000 1.02x).
+            # From 110 rows over K 2500-4096 the 2D grid (B packed once per
+            # column panel, A from its own f32 copy) ran further ahead:
+            # warm 150x600x3000 1.21x, 120x600x3000 1.20x, 150x800x2500
+            # 1.32x, 110x600x3000 1.16x, 140x400x4000 1.13x, 160x900x3500
+            # 1.15x; mixed 1.14-1.32x, cold 1.14-1.26x (Emerald Rapids, 4
+            # cores). At K = 2000 it read level (120x700x2000 0.99x,
+            # 130x1000x2000 1.03x), and so did fewer rows in-process
+            # (100x600x3000 0.96x).
+            if 110 <= m < 192 and 2500 <= k <= 4096:
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+                return
+            if m < 192 and (k <= 3072 or n < 1000):
+                _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](c, a, b, k)
+                return
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         elif m < 192:
@@ -980,6 +1003,35 @@ def _f16_ncols_ok(m: Int, n: Int, k: Int, mnk: Int) -> Bool:
         return mnk >= (1 << 20) and (
             m <= 12 or (k <= 28 and (m <= 24 or mnk >= (1 << 21)))
         )
+
+
+def _bf16_fma_rows_ok() -> Bool:
+    """Whether the bf16 FMA routes for 8-31 rows (`bf16_ksplit_gemm`,
+    `bf16_ncols_gemm`) may run ahead of the AMX tile kernel: only with more
+    than one core. On one core the serial tile kernel ran ahead of them
+    (Emerald Rapids, single-core build, separate processes: 18x85x7562 1.79x,
+    20x64x6000 2.2x, 24x96x2000 4.0x, 31x48x4000 3.0x, 12x64x8000 1.55x,
+    18x3012x26 1.07x, 12x5233x19 1.17x, 31x2000x60 2.95x,
+    16x2000x100 2.4x, 24x4000x16 1.8x, 8x4096x64 1.33x). The callers keep
+    the FMA routes on one core where the tile kernel held or lost: 2-8 rows
+    on the K split (4x64x4000 0.72x, 2x64x8000 0.48x, 8x128x4000 0.73x
+    through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and
+    25-31 rows under 2^21 on the column split (28x986x54 0.94x). The core
+    count comes from a static slot: the runtime query costs a cold call
+    2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold on 4 cores)."""
+    var v = static_slots()[SLOT_CORES]
+    if v == 0:
+        v = _cores_slow() + 1
+    return v > 2
+
+
+@no_inline
+def _cores_slow() -> Int:
+    """Asks the runtime for the physical core count and keeps it in its
+    static slot."""
+    var cores = num_physical_cores()
+    static_slots()[SLOT_CORES] = cores + 1
+    return cores
 
 
 def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -1157,6 +1209,11 @@ def matmul_dispatch[
             )
             and amx_usable[dtype]()
             and pool_is_warm()
+            and (
+                dtype != DType.bfloat16
+                or (m >= 25 and mnk_b < (1 << 21))
+                or _bf16_fma_rows_ok()
+            )
         ):
             comptime if simd_width_of[DType.float32]() == 16:
                 comptime assert BF16_NCOLS_KMAX >= 128, "the band's K fits bf16_ncols_gemm"
@@ -1210,10 +1267,15 @@ def matmul_dispatch[
     comptime if dtype == DType.bfloat16 and not _IS_16_REG and simd_width_of[DType.float32]() == 16:
         if _bf16_ksplit_ok(m, n, k) and (
             m <= 7
-            or (9 <= m <= 20 and k >= 4000 and (n <= 64 or (n <= 85 and k >= 7000)))
             or (
-                amx_usable[dtype]()
-                and (m * n * k >= (1 << 23) or pool_is_warm())
+                (m <= 8 or m * n * k < (1 << 21) or not amx_usable[dtype]() or _bf16_fma_rows_ok())
+                and (
+                    (9 <= m <= 20 and k >= 4000 and (n <= 64 or (n <= 85 and k >= 7000)))
+                    or (
+                        amx_usable[dtype]()
+                        and (m * n * k >= (1 << 23) or pool_is_warm())
+                    )
+                )
             )
         ):
             bf16_ksplit_gemm(c, a, b)
@@ -1228,8 +1290,17 @@ def matmul_dispatch[
             # read 0.82-0.92x on 2x64x8000 in review. From 2^19, where no
             # other gate of the same call asks (the cascade asks below it).
             and (
-                dtype == DType.bfloat16
-                or (amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm())
+                (
+                    dtype == DType.bfloat16
+                    and (
+                        m == 2 or m * n * k < (1 << 21) or not amx_usable[dtype]()
+                        or _bf16_fma_rows_ok()
+                    )
+                )
+                or (
+                    dtype == DType.float16
+                    and amx_usable[dtype]() and m * n * k >= (1 << 19) and pool_is_warm()
+                )
             )
         ):
             # f16 reads B in place too (`bf16_ksplit_gemm` is written over
@@ -1348,6 +1419,26 @@ def matmul_dispatch[
                     nopack_zy_gemm[dtype, 12, WIDEN=True](c, a, b)
                 else:
                     nopack_zy_gemm[dtype, 9, NZ=2, WIDEN=True](c, a, b)
+                return
+            # From 25 to 40 rows, wherever the column split below would run
+            # over 256+ columns, the prefetching column split (B read in
+            # place in f16, prefetched a few K steps ahead) ran ahead of it:
+            # warm 33x722x1907 1.18x, 25x600x2500 1.24x, 33x1000x1000 1.21x,
+            # 40x700x1500 1.10x, 40x1500x600 1.13x; cold 1.44-1.71x (Emerald
+            # Rapids, 4 cores). From 48 rows it read level or lost
+            # (48x722x1907 0.97x, 56x700x1500 0.97x, 64x600x2500 cold
+            # 0.95x), and under 25 rows mixed (20 rows 0.99-1.13x, 13 rows
+            # 0.96-1.11x in-process).
+            if (
+                25 <= m <= 40
+                and n >= 256
+                and (n * 2) % 2048 != 0
+                and k >= 32
+                and m * n * k >= (1 << 22)
+                and 4 * k * n * 2
+                <= ((3 << 20) if m <= 40 else (2 << 20)) * num_physical_cores()
+            ):
+                prefetch_ncols_gemm[dtype](c, a, b)
                 return
             if (
                 8 <= m <= 64
