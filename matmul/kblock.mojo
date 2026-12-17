@@ -167,6 +167,19 @@ def _kb_panel[
                         )
 
 
+@always_inline
+def _nv[t: Int, ACCS: Int]() -> Int:
+    """Vectors per row in a t-row tile. At 7 rows, 4 vectors make 28
+    accumulators, which with the 4 B vectors and the A broadcast spill past
+    the 32 vector registers; 3 fit. f32 at 7 rows per block (7, 13-14,
+    19-21, 25-28 rows) ran 1.1-1.5x faster on 3 (9x5454x400 at 7 rows
+    1.12x, 28x2254x1071 1.39x, 14x4000x381 1.48x), f16 20 and 28 rows
+    1.0-1.27x."""
+    comptime if t == 7:
+        return min(3, ACCS // t)
+    return min(4, ACCS // t)
+
+
 def prefetch_ncols_gemm[
     dtype: DType,
     MRMAX: Int = 9,
@@ -205,7 +218,7 @@ def prefetch_ncols_gemm[
             var bk = Tile(b_view.addr(pc, j0), kc, j1 - j0, b_view.stride)
             comptime for t in range(1, MRMAX + 1):
                 if rows_per == t:
-                    comptime NV = min(4, ACCS // t)
+                    comptime NV = _nv[t, ACCS]()
                     if pc == 0:
                         _kb_panel[dtype, t, NV, NELTS, False, PFD, PFD2](
                             cw, ak, bk, rows_per
@@ -268,7 +281,7 @@ def _prefetch_ncols_widened[
             var bk = Tile(b_view.addr(pc, j0), kc, w, b_view.stride)
             comptime for t in range(1, MRMAX + 1):
                 if rows_per == t:
-                    comptime NV = min(4, ACCS // t)
+                    comptime NV = _nv[t, ACCS]()
                     if pc == 0:
                         _kb_panel[CDT, t, NV, NELTS, False, PFD, PFD2, BDT=dtype](
                             cw, ak, bk, rows_per
