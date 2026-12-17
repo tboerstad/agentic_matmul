@@ -1920,6 +1920,26 @@ def matmul_dispatch[
                     nopack_jbe_gemm[dtype, 8, 3](c, a, b)
                     return
 
+    # f32 from 32 rows over 96+ columns and a short K keeps the even-block
+    # tile of the tiny band up to 2^22 while the pool is warm (Emerald
+    # Rapids, 4 cores, 80 random shapes): 40x1498x16 2.56x, 46x543x48 1.68x,
+    # 42x1321x54 1.46x, 47x731x60 1.45x, 44x641x137 1.39x, 71x294x183
+    # 1.27x, 81x370x138 1.26x, 57x394x119 1.25x, 49x132x259 1.19x,
+    # 56x126x176 1.14x, 50x100x300 1.15x, the rest level; after an f32 300^3
+    # call up to 1.86x; cold level. Narrower N or a deeper K lost (229x24x167
+    # 0.84x, 40x205x426 0.91x, 125x32x413 0.93x), and so did 150+ rows under
+    # 160 columns from K = 160 (166x128x194 0.96x, 162x119x204 0.97x).
+    comptime if dtype == DType.float32:
+        var mnk_x = m * n * k
+        if (
+            m >= 32 and n >= 96 and k <= 320 and (k <= 256 or m >= 48)
+            and not (m >= 150 and n < 160 and k >= 160)
+            and (1 << 19) <= mnk_x < (1 << 22)
+            and pool_is_warm()
+        ):
+            nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+            return
+
     # f16 (ACCURATE) from 32 rows threads the widened M-split tile from 2^18
     # while the pool is warm, as the f32 tiny band above does (Emerald
     # Rapids, 4 cores, no AMX-FP16): 400x10x66 2.8-3.0x, 1000x8x33 2.7-3.0x,
