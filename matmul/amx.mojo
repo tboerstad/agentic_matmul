@@ -641,6 +641,32 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         var panels = ceildiv(n, 16)
+        # bf16 with at least three 32-row blocks per worker (four from N =
+        # 512), N from 256 and a short K: under the N split each worker
+        # writes only N / 4 columns of every C row, so every 4 KB page of C
+        # is written by all four cores, and on a 4-core Emerald Rapids those
+        # stores often ran about half as fast as the same stores to rows of
+        # the worker's own (in one process, narrowing to a private buffer
+        # laid out like C: 2.0x; to one buffer shared like C: 1.2x). The M
+        # split gives each worker whole rows, at the price of packing all of
+        # B. In separate alternating processes against the N split: 448x256x64
+        # 1.93x, 448x256x128 1.42x, 640x256x128 1.62x, 640x256x200 1.40x,
+        # 448x384x64 1.37x, 640x384x128 1.41x, 640x512x96 1.27x, 640x1024x96
+        # 1.27x, 640x2048x64 1.30x. The N split stays ahead from K = 160 at
+        # N >= 384 and from K = 256 at N = 256 (448x384x160 0.94x,
+        # 448x768x160 0.83x, 448x256x256 0.73x), at N >= 512 with fewer than
+        # four blocks per worker (448x512x128 0.96x), with two blocks per
+        # worker (256x256x96 0.83x), and past 384 KB of B (384x2048x256
+        # 0.88x).
+        if (
+            dtype == DType.bfloat16
+            and ceildiv(m, 32) >= 3 * workers
+            and (n < 512 or ceildiv(m, 32) >= 4 * workers)
+            and n >= 256
+            and (k <= 128 or (n <= 256 and k <= 200))
+            and k * n * 2 <= 384 * 1024
+        ):
+            return True
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
             pass
