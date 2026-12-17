@@ -309,6 +309,15 @@ def nopack_gemm[
     var b_view = b.noalias_view()
     var m = a_view.rows
     var num_workers = num_physical_cores()
+    comptime if WIDEN and not WIDEN_B and KC == 0:
+        # B read in f16 saves every worker its own f32 copy of B; on one
+        # core there is one copy, and from 33 rows with that copy within
+        # 1 MB it pays for itself (one core, Emerald Rapids: 133x71x30 1.2x,
+        # 64x80x100 1.19x, 100x100x1000 1.24x, 110x200x300 1.25x,
+        # 56x126x176 1.12x; a 2.6 MB copy at 18 rows lost 0.41x).
+        if num_workers == 1 and m >= 33 and a_view.cols * b_view.cols * 4 <= (1 << 20):
+            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True](c, a, b)
+            return
     var rows_per = ceildiv(m, num_workers)
     # Every worker walks the MR-row blocks of its own band in order through a
     # cursor of its own, and a worker that finishes takes the blocks left in
