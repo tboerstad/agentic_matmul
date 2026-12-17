@@ -440,6 +440,8 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](200, 1024, 512, T(0.01))  # wide-N small box, shared A
     check[DType.float16, P](334, 385, 6691, T(f16_amx_tol(6691)))  # widened-copies band past K 4096: K groups over widened B pieces
     check[DType.float16, P](601, 599, 5003, T(f16_amx_tol(5003)))  # same, M/N/K tails
+    check[DType.float16, P](229, 24, 167, T(0.01))   # thin N: A widened per row block
+    check[DType.float16, P](257, 37, 255, T(0.01))   # same, 33-40 columns, ragged band
     check[DType.float16, P](18, 85, 7563, T(f16_amx_tol(7563)))  # few rows, deep K: in-place K split (warm pool)
     check[DType.float16, P](2, 64, 8001, T(f16_amx_tol(8001)))   # two rows, same split
     check[DType.float16, P](13, 41, 6001, T(f16_amx_tol(6001)))  # same, ragged N

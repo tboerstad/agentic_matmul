@@ -592,13 +592,22 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
             var i1 = min(m, i0 + rows_per)
             if i1 <= i0:
                 return
-            _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
+            # Up to 256 KB of f16 A per band, each block's rows widen right
+            # before the block runs, so the tile reads them back from L1
+            # (229x24x167 1.09x, 256x18x256 1.10x, 500x22x80 1.11x). A
+            # bigger band widens up front: from DRAM (cold) the per-block
+            # copy lost the streamed read (3000x24x1000 0.87x).
+            var per_block = (i1 - i0) * k * 2 <= (256 << 10)
+            if not per_block:
+                _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
             var at = Tile(aw.as_imm(), m, k, k)
             var bp = bw0 + worker_id * b_len
             _widen_a_into(b_view, 0, k, bp)
             var bt = Tile(bp.as_imm(), k, n, n)
             for i in range(i0, i1, R):
                 var r = min(R, i1 - i)
+                if per_block:
+                    _widen_a_into(a_view, i, r, aw + i * k)
                 if r == R:
                     _zy_block[
                         dtype, R, NZ=NZ, ADT=DType.float32, BDT=DType.float32
