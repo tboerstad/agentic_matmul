@@ -1365,6 +1365,17 @@ def matmul_dispatch[
                 ):
                     pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                     return
+                # Past K = 4096 up to 768 columns, the K groups over packed
+                # B pieces that f32 runs here (`ksplit_packed_gemm`), on f16
+                # storage: B widens as it packs and each worker widens the A
+                # columns of its piece, so the f32 copies go (Emerald Rapids,
+                # 4 cores): warm 600x600x10000 1.29x, 334x700x6000 1.15x,
+                # the rest level (334x384x6690 1.00x); mixed 1.0-1.23x, cold
+                # 1.05-1.17x. 1000 columns lost in-process (200x1000x8000
+                # 0.90x).
+                if k > 4096 and 129 <= n <= 768 and m <= 2048:
+                    ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 512)
+                    return
             var held = widen_acquire()
             if held:
                 var cache = held.value()

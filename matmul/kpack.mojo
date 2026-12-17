@@ -77,8 +77,14 @@ def ksplit_packed_gemm[
     about `kc_req` rows (see the module docstring). The column vectors are
     shared out evenly over ceil(vectors / MAXV) panels (5 vectors run as
     3 + 2), so no panel is a lone vector. A second pass of the same closure
-    adds the partials into C, rows split over the workers."""
-    comptime NE = simd_width_of[dtype]()
+    adds the partials into C, rows split over the workers.
+
+    f16 and bf16 compute in f32 (`WIDEN`): B pieces widen as they pack, each
+    worker widens the A columns of its piece (all rows, kc deep) into its own
+    buffer, and the f32 partials narrow into C when they are added."""
+    comptime WIDEN = dtype == DType.float16 or dtype == DType.bfloat16
+    comptime CDT = DType.float32 if WIDEN else dtype
+    comptime NE = simd_width_of[CDT]()
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
@@ -105,8 +111,10 @@ def ksplit_packed_gemm[
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
     var c_len = m * nvw
     var bp_len = kc * nvw
-    var scratch = Scratch((ng * c_len + nw * bp_len) * size_of[Scalar[dtype]]() + 64)
-    var base = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+    # WIDEN: each worker's f32 copy of the A columns of its piece.
+    var ap_len = ((m * kc + 15) // 16 * 16) if WIDEN else 0
+    var scratch = Scratch((ng * c_len + nw * (bp_len + ap_len)) * size_of[Scalar[CDT]]() + 64)
+    var base = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
     var c_ptr = c_view.ptr
     var phase = 0
     # FUSE: groups finished so far, on a cache line of its own.
@@ -114,7 +122,7 @@ def ksplit_packed_gemm[
     done_cell[0] = 0
     var done_a = done_cell.unsafe_bitcast[Atomic[Int64]]()
 
-    def worker(wid: Int) {imm phase, imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm ng, imm gper, imm nv, imm nvw, imm npan, imm kc, imm c_len, imm bp_len, imm steps, imm cur_a, imm done_a}:
+    def worker(wid: Int) {imm phase, imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm ng, imm gper, imm nv, imm nvw, imm npan, imm kc, imm c_len, imm bp_len, imm ap_len, imm steps, imm cur_a, imm done_a}:
         @always_inline
         def add_rows() {imm c_ptr, imm base, imm m, imm n, imm nw, imm ng, imm nvw, imm c_len, imm wid}:
             # C = the partials added in group order.
@@ -126,19 +134,20 @@ def ksplit_packed_gemm[
                     var s = (base + i * nvw + j).unsafe_load[width=NE]()
                     for g in range(1, ng):
                         s += (base + g * c_len + i * nvw + j).unsafe_load[width=NE]()
-                    (crow + j).unsafe_store(s)
+                    (crow + j).unsafe_store(s.cast[dtype]())
                     j += NE
                 while j < n:
                     var s1 = base[i * nvw + j]
                     for g in range(1, ng):
                         s1 += base[g * c_len + i * nvw + j]
-                    crow[j] = s1
+                    crow[j] = s1.cast[dtype]()
                     j += 1
 
         if phase == 1:
             add_rows()
             return
-        var bp = base + ng * c_len + wid * bp_len
+        var bp = base + ng * c_len + wid * (bp_len + ap_len)
+        var apw = bp + bp_len
         for vv in range(nw):
             var v = (wid + vv) % nw
             var e = min((v + 1) * gper, ng)
@@ -163,25 +172,61 @@ def ksplit_packed_gemm[
                         if w < pv * NE:
                             unsafe_memset_zero(dst, kw * pv * NE)
                         for p in range(kw):
-                            unsafe_memcpy(dest=dst + p * pv * NE, src=b_view.addr(p0 + p, j0), count=w)
+                            comptime if WIDEN:
+                                var s = b_view.addr(p0 + p, j0)
+                                var d = dst + p * pv * NE
+                                var j = 0
+                                while j + NE <= w:
+                                    (d + j).unsafe_store((s + j).unsafe_load[width=NE]().cast[CDT]())
+                                    j += NE
+                                while j < w:
+                                    d[j] = s[j].cast[CDT]()
+                                    j += 1
+                            else:
+                                unsafe_memcpy(dest=dst + p * pv * NE, src=b_view.addr(p0 + p, j0).unsafe_bitcast[Scalar[CDT]](), count=w)
                         v0 += pv
                         boff += kw * pv * NE
+                    comptime if WIDEN:
+                        # The A columns of this piece, all rows, as f32 at
+                        # stride kw.
+                        for r in range(m):
+                            var s = a_view.addr(r, p0)
+                            var d = apw + r * kw
+                            var j = 0
+                            while j + NE <= kw:
+                                (d + j).unsafe_store((s + j).unsafe_load[width=NE]().cast[CDT]())
+                                j += NE
+                            while j < kw:
+                                d[j] = s[j].cast[CDT]()
+                                j += 1
                     for i in range(0, m, MR):
                         var r = min(MR, m - i)
                         v0 = 0
                         boff = 0
                         for pi in range(npan):
                             var pv = nv // npan + (1 if pi < nv % npan else 0)
-                            if p0 == k0:
-                                _kpack_rows[dtype, MR, MAXV, FIRST=True](
-                                    r, pv, cp + i * nvw + v0 * NE, nvw,
-                                    a_view.addr(i, p0), a_view.stride, bp + boff, kw,
-                                )
+                            comptime if WIDEN:
+                                if p0 == k0:
+                                    _kpack_rows[CDT, MR, MAXV, FIRST=True](
+                                        r, pv, cp + i * nvw + v0 * NE, nvw,
+                                        (apw + i * kw).as_imm(), kw, bp + boff, kw,
+                                    )
+                                else:
+                                    _kpack_rows[CDT, MR, MAXV, FIRST=False](
+                                        r, pv, cp + i * nvw + v0 * NE, nvw,
+                                        (apw + i * kw).as_imm(), kw, bp + boff, kw,
+                                    )
                             else:
-                                _kpack_rows[dtype, MR, MAXV, FIRST=False](
-                                    r, pv, cp + i * nvw + v0 * NE, nvw,
-                                    a_view.addr(i, p0), a_view.stride, bp + boff, kw,
-                                )
+                                if p0 == k0:
+                                    _kpack_rows[CDT, MR, MAXV, FIRST=True](
+                                        r, pv, cp + i * nvw + v0 * NE, nvw,
+                                        a_view.addr(i, p0).unsafe_bitcast[Scalar[CDT]](), a_view.stride, bp + boff, kw,
+                                    )
+                                else:
+                                    _kpack_rows[CDT, MR, MAXV, FIRST=False](
+                                        r, pv, cp + i * nvw + v0 * NE, nvw,
+                                        a_view.addr(i, p0).unsafe_bitcast[Scalar[CDT]](), a_view.stride, bp + boff, kw,
+                                    )
                             v0 += pv
                             boff += kw * pv * NE
                 comptime if FUSE:
