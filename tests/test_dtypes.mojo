@@ -326,6 +326,7 @@ def main() raises:
     check[DType.bfloat16](66, 1030, 4097, 0.02)
     check[DType.bfloat16](129, 701, 1501, 0.02)
     check[DType.bfloat16](65, 722, 1907, 0.02)
+    check[DType.bfloat16](33, 1025, 1023, 0.02)   # 2 blocks, 1-row tail over the tall ring
     # Tall K (matmul/amx.mojo _amx_geometry): once fewer than 4 j-tiles fit
     # at the full K (K > 3072 on a 2 MB L2) the kernel splits K into
     # 2048-deep blocks and carries the f32 accumulators in a scratch.

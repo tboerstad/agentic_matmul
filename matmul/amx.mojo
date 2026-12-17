@@ -2332,14 +2332,20 @@ def _amx_sweep_worker[
     # 1.44x, 33x4096x4096 1.33x, 33x2048x1024 1.23x, 66x1024x4096 1.18x,
     # 65x722x1907 1.11x, 97x512x3000 1.10x, 129x700x1500 1.10x). Not at 97+
     # rows with N under 360 (98x300x1500 0.88x), K under 768 (130x2048x512
-    # 0.96x), or two blocks under N 2048 (level); and with B under 8 MB only
+    # 0.96x), or two blocks under N 2048 with 2 tail rows (level); and with B under 8 MB only
     # while the pool is warm (`few_big`): cold, B comes from memory and the
     # extra pack work showed (65x722x1907, 66x368x1133 0.95x).
     var ntail = 0
     comptime if dtype == DType.bfloat16 and tdt == DType.bfloat16 and not CONVERT_A and not PIECES and not KS and _HAS_AVX512_BF16:
-        if not split_m and not dyn and not pack_a and m_rem >= 1 and m_rem <= 2 and group <= 32 and (few_big or k * n * 2 >= (8 << 20)) and ((mblocks >= 3 and k >= 768 and (n >= 360 or mblocks == 3)) or (mblocks == 2 and n >= 2048)):
+        if not split_m and not dyn and not pack_a and m_rem >= 1 and m_rem <= 2 and group <= 32 and (few_big or k * n * 2 >= (8 << 20)) and ((mblocks >= 3 and k >= 768 and (n >= 360 or mblocks == 3)) or (mblocks == 2 and (n >= 2048 or m_rem == 1))):
             ntail = m_rem
-    if ring or tall:
+    # On two blocks it also beats the tall ring for a 1-row tail (33 rows:
+    # 33x1024x1024 1.31x, 33x1500x1500 1.28x, 33x700x1001 1.26x, 33x512x2048
+    # 1.25x, 33x722x1907 1.21x over `_amx_tall_tile`); with 2 rows the two
+    # read level, so 34 rows keep the tall ring below N 2048.
+    if ntail > 0:
+        tall = False
+    if ring:
         ntail = 0
     var tacc = stack_allocation[2048, Float32]()
     # A second pass over the groups picks up what a slow worker has left
