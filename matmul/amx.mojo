@@ -2522,6 +2522,71 @@ def _amx_bf16_gemm_geo_impl[
         amx_stamp()
 
 
+@no_inline
+def _amx_sweep_worker_rag[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    CONVERT_A: Bool = False,
+    NT: Bool = False,
+    PIECES: Bool = False,
+    KS: Bool = False,
+    PRE: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    few_big: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+    slot: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+):
+    """`_amx_sweep_worker` for a bf16 ragged N over at most two row blocks
+    (the ring and tall routes with a ragged last j-tile), out of line so the
+    plain worker keeps its code."""
+    _amx_sweep_worker[CONVERT_A=CONVERT_A, NT=NT, PIECES=PIECES, KS=KS, PRE=PRE, RAG=True](
+        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, slot, ks_c, ks_stride,
+    )
+
+
 @always_inline
 def _amx_sweep_worker[
     dtype: DType,
@@ -2536,6 +2601,7 @@ def _amx_sweep_worker[
     PIECES: Bool = False,
     KS: Bool = False,
     PRE: Bool = False,
+    RAG: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -2599,7 +2665,7 @@ def _amx_sweep_worker[
     # the short j-tile is the one with a j-tile fewer (23 j-tiles on 4
     # workers: 6/6/6/5 in place of 5/6/6/6).
     var rag = False
-    comptime if dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not PRE:
+    comptime if RAG and dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not PRE:
         rag = n % 32 != 0 and mblocks <= 2
     if rag and not split_m:
         jt0 = ceildiv(worker_id * num_j_tiles, num_workers)
@@ -3470,6 +3536,14 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
+                # A ragged N over at most two row blocks runs its own copy
+                # of the worker (see `_amx_sweep_worker_rag`).
+                comptime if dtype == DType.bfloat16 and not PRE:
+                    if n % 32 != 0 and mblocks <= 2:
+                        _amx_sweep_worker_rag[PRE=PRE](
+                            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                        )
+                        return
                 _amx_sweep_worker[PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
