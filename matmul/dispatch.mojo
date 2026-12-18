@@ -371,7 +371,19 @@ def _thin_n[
             ):
                 pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 return
-        if n < NELTS and NELTS == 16:
+        comptime F16W = dtype == DType.float16 and not FAST and NELTS == 16
+        if F16W and n <= NELTS:
+            # f16 (ACCURATE) up to one vector of N read A and B in place,
+            # where each f16 broadcast and B row costs ALU ops on the FMA
+            # ports for one FMA: the widened 12x1 tile (A, and a copy of B,
+            # widened to f32 per worker) runs 3-4x faster (Emerald Rapids, 4
+            # cores, warm: 500x16x100 99 -> 349 GFLOPS, 1024x16x64 4.1x,
+            # 3000x13x30 2.8x, 2000x8x200 3.2x, 1000x12x1000 2.9x,
+            # 20000x16x500 2.5x; f32 reads 400-480 there). The copies start
+            # 2 MB into the workspace: at its front, small calls right after
+            # ran 0.5-0.87x (128x128x128 after 1000x12x1000).
+            nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+        elif n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
             nopack_gemm[dtype, 12, 1, FAST=FAST](c, a, b)

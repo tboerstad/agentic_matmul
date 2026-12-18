@@ -1448,6 +1448,82 @@ def _amx_k_step[
             _tile_dp[dtype, 3, 5, 7]()
 
 
+@no_inline
+def _amx_k_run_pf[
+    dtype: DType, a_org: Origin, b_org: Origin, p_org: Origin
+](
+    a0: Pointer[Scalar[dtype], a_org],
+    b0: Pointer[Scalar[dtype], b_org],
+    b_half: Int,
+    s_lo: Int,
+    s_hi: Int,
+    two_wide: Bool,
+    nt: Bool,
+    pf0: Pointer[Scalar[dtype], p_org],
+    pf_l: Int,
+    idx0: Int,
+    stride_el: Int,
+    r2_0: Int,
+):
+    """`_amx_k_run` for a full-height j-tile that reads the piece's A copy
+    (tiles 1024 elements apart at a0), with one prefetch into the L2 after
+    each tile product: line `idx0` on of the next piece of A, 32 rows of
+    `pf_l` lines at pf0, rows `stride_el` elements apart, row by row."""
+    var r = idx0 // pf_l
+    var col = idx0 % pf_l
+    var live = r < 32
+    var row = pf0 + (r if live else 0) * stride_el
+    if not live:
+        col = 0
+    # Second stream (r2_0 < 32): the rows the first leaves uncovered.
+    var r2 = r2_0
+    var col2 = 0
+    var row2 = pf0 + (r2 if r2 < 32 else 0) * stride_el
+    for s in range(s_lo, s_hi):
+        var pp = row + col * 32
+        if r2 < 32:
+            var p2 = row2 + col2 * 32
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 32)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 64)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 96)
+            col2 += 4
+            if col2 >= pf_l:
+                col2 = 0
+                r2 += 1
+                row2 = row2 + stride_el
+        var a = a0 + s * 1024
+        var b = b0 + s * 512
+        _tile_load[4](a, 64)
+        _tile_load[5](a + 512, 64)
+        if nt:
+            _tile_load_nt[6](b, 64)
+        else:
+            _tile_load[6](b, 64)
+        _tile_dp[dtype, 0, 4, 6]()
+        prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp)
+        _tile_dp[dtype, 2, 5, 6]()
+        prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 32)
+        if two_wide:
+            if nt:
+                _tile_load_nt[7](b + b_half, 64)
+            else:
+                _tile_load[7](b + b_half, 64)
+            _tile_dp[dtype, 1, 4, 7]()
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 64)
+            _tile_dp[dtype, 3, 5, 7]()
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 96)
+        if live:
+            col += 4
+            if col >= pf_l:
+                col = 0
+                r += 1
+                if r >= 32:
+                    live = False
+                else:
+                    row = row + stride_el
+
+
 @always_inline
 def _amx_k_run[
     dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin
@@ -2582,6 +2658,12 @@ def _amx_sweep_worker[
     var sc = sc_buf + slot * sc_per_worker
     var ablk = ac_buf + slot * 32 * kc_len
     var a_stride = a_view.stride * 2  # bytes per A row
+    # The pieces sweep (bf16) prefetches the next piece of A into the L2
+    # and runs odd pieces' j-tiles backwards (see the pieces loop).
+    # Only from 2048 rows or on a ragged K: 1024-row aligned-K shapes lost
+    # 2-5% in review (1024^3 0.95x).
+    var pfa_env = dtype == DType.bfloat16 and (m >= 2048 or k % 32 != 0)
+    var serp_env = pfa_env
     # A prepacked B (`PackedB`) comes as `b_view`: one K block of the whole
     # padded K per j-tile, `b_view.cols` elements apart, 16 elements per K
     # row (so a K offset of k0 rows is k0 * 16 elements on).
@@ -2809,7 +2891,39 @@ def _amx_sweep_worker[
                                         # Step s of the piece's copy sits at
                                         # ablk + 1024 (s - s_lo).
                                         var apc = ablk + (0 - s_lo * 1024)
-                                        for g in range(g_lo, g_hi):
+                                        # Next piece of A: this block's next
+                                        # columns, or the next block's first.
+                                        # The first j-tile of a piece reads its
+                                        # A from the source and was ~1.4 us a
+                                        # piece slower than the others with the
+                                        # source in the L3; the last j-tiles of
+                                        # the piece before prefetch it into the
+                                        # L2, one line after each tile product
+                                        # (four up front per step, or a cursor
+                                        # with a divide per line, cost more than
+                                        # they saved). With the serpentine order
+                                        # below, 1 core: 2048^3 1.04-1.05x,
+                                        # 1024^3 1.01x.
+                                        var pfa_on = pfa_env and not padded_block
+                                        var pf_base = a_view.addr(i0, 0) + s_hi * 32
+                                        var pf_l = ((pc + 2) * steps) // np - s_hi
+                                        if lastp:
+                                            pf_l = steps // np
+                                            if i0 + 64 <= m:
+                                                pf_base = a_view.addr(i0 + 32, 0)
+                                            else:
+                                                pfa_on = False
+                                        var pf_need = ceildiv(32 * max(pf_l, 1), 4 * max(s_hi - s_lo, 1))
+                                        var pf_g0 = max(g_lo + 1, g_hi - pf_need)
+                                        var ng = g_hi - g_lo
+                                        var pf_v0 = pf_g0 - g_lo
+                                        for gv in range(ng):
+                                            # Serpentine: odd pieces sweep the j-tiles
+                                            # backwards, so the j-tile at the turn keeps
+                                            # its accumulators in the tiles.
+                                            var g = g_lo + gv
+                                            if serp_env and pc % 2 == 1:
+                                                g = g_hi - 1 - gv
                                             var j0 = (jg + g) * 32
                                             var rem = min(32, n - j0)
                                             var cols0 = min(16, rem)  # 1..16
@@ -2823,6 +2937,8 @@ def _amx_sweep_worker[
                                                 _tile_zero[1]()
                                                 _tile_zero[2]()
                                                 _tile_zero[3]()
+                                            elif serp_env and gv == 0:
+                                                pass
                                             else:
                                                 _tile_load[0](scg, 64)
                                                 _tile_load[1](scg + 256, 64)
@@ -2831,8 +2947,15 @@ def _amx_sweep_worker[
 
                                             # K sweep: 32 bf16 (16 pairs) per step; C tiles
                                             # stay in registers for the whole piece.
-                                            var fuse = g == g_lo
-                                            if not fuse:
+                                            var fuse = gv == 0
+                                            if not fuse and pfa_on and two_tall and gv >= pf_v0:
+                                                _amx_k_run_pf(
+                                                    apc, bpg, half, s_lo, s_hi, two_wide, nt,
+                                                    pf_base, pf_l, (gv - pf_v0) * (s_hi - s_lo) * 4,
+                                                    a_view.stride,
+                                                    32,
+                                                )
+                                            elif not fuse:
                                                 _amx_k_run(
                                                     apc, 512, 64, 1024, bpg, half,
                                                     s_lo, s_hi, two_tall, two_wide, nt,
@@ -2876,6 +2999,8 @@ def _amx_sweep_worker[
                                                         pc0 + 16 * ks_stride + 16, 4 * ks_stride
                                                     )
                                                     continue
+                                            if serp_env and gv == ng - 1 and not lastp:
+                                                continue
                                             # Full j-tile, last piece: narrow the upper
                                             # pair before the lower pair reuses its 2 KB
                                             # (as in the block end below).
