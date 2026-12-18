@@ -371,7 +371,19 @@ def _thin_n[
             ):
                 pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 return
-        if n < NELTS and NELTS == 16:
+        comptime F16W = dtype == DType.float16 and not FAST and NELTS == 16
+        if F16W and n <= NELTS:
+            # f16 (ACCURATE) up to one vector of N read A and B in place,
+            # where each f16 broadcast and B row costs ALU ops on the FMA
+            # ports for one FMA: the widened 12x1 tile (A, and a copy of B,
+            # widened to f32 per worker) runs 3-4x faster (Emerald Rapids, 4
+            # cores, warm: 500x16x100 99 -> 349 GFLOPS, 1024x16x64 4.1x,
+            # 3000x13x30 2.8x, 2000x8x200 3.2x, 1000x12x1000 2.9x,
+            # 20000x16x500 2.5x; f32 reads 400-480 there). The copies start
+            # 2 MB into the workspace: at its front, small calls right after
+            # ran 0.5-0.87x (128x128x128 after 1000x12x1000).
+            nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+        elif n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
             nopack_gemm[dtype, 12, 1, FAST=FAST](c, a, b)
@@ -478,6 +490,22 @@ def _thin_n[
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                     if 64 < n and n != 96:
+                        # Up to 512 rows over a K of at most 512, on 6
+                        # vectors (81-95 columns), the 8x3 tile (24
+                        # accumulators, like 6x4) splits N into two whole
+                        # 3-vector panels and short M into fewer row blocks:
+                        # Emerald Rapids, 4 cores, separate processes:
+                        # 377x87x72 1.03-1.06x, 100x90x300 1.015-1.035x,
+                        # 90x90x150 1.05x, 90x95x300 1.06x. N = 88 (the last
+                        # vector exactly half) lost in review (90x88x200
+                        # 0.89-0.90x) and read level here, so it keeps 6x4.
+                        # On 8 or 9 vectors it lost warm (56x126x176
+                        # 0.87-0.975x, 256x136x256 0.96x), on 7 vectors or a
+                        # deeper K too (150x110x120 0.88x, 64x100x1000 0.93x,
+                        # 256x100x2000 0.85x).
+                        if m <= 512 and k <= 512 and ceildiv(n, NELTS) == 6 and n != 88:
+                            nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+                            return
                         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
                         return
                 nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
@@ -1929,7 +1957,15 @@ def matmul_dispatch[
             # 1.45-1.8x over serial there (f32 13x255x127 1.64x, f64
             # 14x256x128 1.8x). Narrower N held level or lost (f64
             # 12x100x300 0.90x).
+            # 2-31 rows from 256 columns and K = 24 split the columns from
+            # 2^17 too (Emerald Rapids, 4 cores, warm: f32 24x400x40 2.0x,
+            # 8x1000x40 2.2x, 13x777x33 2.0x, 10x300x100 1.9x, 4x256x256
+            # 1.56x, 2x512x128 1.57x; after an f32 300^3 call 1.0-1.4x).
+            # Right after that call, K = 12 (12x1500x12 0.72x) and 200
+            # columns (20x200x60 0.83x) lost.
             if (
+                2 <= m <= 31 and n >= 256 and k >= 24 and mnk < (3 << (17 - SH))
+            ) or (
                 2 <= m <= 15
                 and n >= (4 * NELTS if m <= 8 else 128)
                 and mnk >= ((1 << (18 - SH)) if m <= 3 else (3 << (17 - SH)))
@@ -2029,6 +2065,17 @@ def matmul_dispatch[
         ):
             nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
             return
+        # 2-31 rows from 192 columns and K = 24 split C's columns on
+        # widened A, as f32 does above (warm: 13x777x33 1.8x, 24x400x40
+        # 1.8x, 8x1000x40 1.77x, 31x192x64 1.73x, 4x256x256 1.47x; after an
+        # f32 300^3 call 1.0-1.49x, but K = 12 0.88x).
+        if (
+            (1 << 17) <= mnk_h < (1 << 19)
+            and 2 <= m <= 31 and n >= 192 and k >= 24
+            and pool_is_warm()
+        ):
+            nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
+            return
 
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
     # the tiny band above): f32 1x512x512 50 -> 82 GFLOPS, 1x700x700 2.3x,
@@ -2045,11 +2092,18 @@ def matmul_dispatch[
         # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
         # most of all right after a bigger call left the caches cold
         # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
-        # and so it does at 16 columns or fewer (2x2x5000 0.80x,
-        # 2x16x5000 0.96x).
+        # and so did the 6x4 copy route at 16 columns or fewer (2x2x5000
+        # 0.80x, 2x16x5000 0.96x).
         comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-            if m * n * k < 32768 or n <= 16:
+            if m * n * k < 32768:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            elif n <= 16:
+                # One vector of N: the 12x1 tile on widened A, B read in f16
+                # (a B copy would be most of the call), 2-4x the in-place
+                # tile, few rows included (Emerald Rapids, warm: 100x16x64
+                # 34 -> 127 GFLOPS, 200x10x50 22 -> 66, 20x16x200 3.6x,
+                # 6x16x500 3.4x, 2x16x5000 1.5x).
+                serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
             elif m >= 32:
                 serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
             elif m >= 2:
