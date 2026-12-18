@@ -2004,11 +2004,18 @@ def matmul_dispatch[
         # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
         # most of all right after a bigger call left the caches cold
         # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
-        # and so it does at 16 columns or fewer (2x2x5000 0.80x,
-        # 2x16x5000 0.96x).
+        # and so did the 6x4 copy route at 16 columns or fewer (2x2x5000
+        # 0.80x, 2x16x5000 0.96x).
         comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-            if m * n * k < 32768 or n <= 16:
+            if m * n * k < 32768:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            elif n <= 16:
+                # One vector of N: the 12x1 tile on widened A, B read in f16
+                # (a B copy would be most of the call), 2-4x the in-place
+                # tile, few rows included (Emerald Rapids, warm: 100x16x64
+                # 34 -> 127 GFLOPS, 200x10x50 22 -> 66, 20x16x200 3.6x,
+                # 6x16x500 3.4x, 2x16x5000 1.5x).
+                serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
             elif m >= 32:
                 serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
             elif m >= 2:
