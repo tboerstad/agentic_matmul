@@ -1429,7 +1429,7 @@ def _amx_tall_tile[
 @always_inline
 def _amx_k_step[
     dtype: DType, a_org: Origin, b_org: Origin, d_org: MutOrigin, //,
-    NT: Bool = False, FUSE: Bool = False, ANT: Bool = False,
+    NT: Bool = False, FUSE: Bool = False, ANT: Bool = False, BFIRST: Bool = False,
 ](
     a0: Pointer[Scalar[dtype], a_org],
     a_half: Int,
@@ -1456,7 +1456,33 @@ def _amx_k_step[
     tiles just loaded to `d0` as contiguous tiles (rows 64 bytes apart, the
     lower tile 512 elements on): the first j-tile of a K piece reads A from
     its source and leaves the L1-resident copy that the other j-tiles of the
-    group load (`d0` is unused otherwise)."""
+    group load (`d0` is unused otherwise).
+
+    BFIRST (with NT) issues all four loads ahead of the products, the first
+    B panel before the A tiles: the hinted B load comes from the L2 and gets
+    the head start, and no load waits behind a product. Each accumulator
+    still takes the same products in the same order, so C is unchanged. For
+    the single K block swept without pieces (A read at its source stride or
+    from the worker's row copy), Emerald Rapids, bf16, in one binary under a
+    flag, separate processes: 1 core 512^3 1.05x, 300^3 1.03x; 4 cores
+    512^3 1.07-1.09x, 300^3 1.02-1.03x. In the pieces (A from the contiguous
+    L1 copy) it lost (2048^3 0.87-0.90x, 1024^3 0.92-1.0x), so they keep
+    the order above."""
+    comptime if BFIRST and NT and not FUSE and not ANT:
+        _tile_load_nt[6](b0, 64)
+        _tile_load[4](a0, a_stride)
+        if two_tall:
+            _tile_load[5](a0 + a_half, a_stride)
+        if two_wide:
+            _tile_load_nt[7](b0 + b_half, 64)
+        _tile_dp[dtype, 0, 4, 6]()
+        if two_tall:
+            _tile_dp[dtype, 2, 5, 6]()
+        if two_wide:
+            _tile_dp[dtype, 1, 4, 7]()
+            if two_tall:
+                _tile_dp[dtype, 3, 5, 7]()
+        return
     comptime if ANT:
         _tile_load_nt[4](a0, a_stride)
     else:
@@ -3371,26 +3397,26 @@ def _amx_sweep_worker[
                                       else:
                                           if pack_a:
                                               for s in range(steps):
-                                                  _amx_k_step[NT=True](
+                                                  _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       ablk + s * 32, 16 * kc, 2 * kc,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           elif padded_block:
                                               for s in range(steps):
-                                                  _amx_k_step[NT=True](
+                                                  _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
                                           else:
                                               for s in range(src_steps):
-                                                  _amx_k_step[NT=True](
+                                                  _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       a_view.addr(i0, k0 + s * 32),
                                                       16 * a_view.stride,
                                                       a_stride, bpg + s * 512, half,
                                                       two_tall, two_wide, ablk,
                                                   )
                                               if src_steps < steps:
-                                                  _amx_k_step[NT=True](
+                                                  _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       kt, 512, 64, bpg + src_steps * 512,
                                                       half, two_tall, two_wide, ablk,
                                                   )
