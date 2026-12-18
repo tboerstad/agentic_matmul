@@ -1182,6 +1182,35 @@ def _amx_store_c_pair[
 
 
 @always_inline
+def _amx_narrow_rows[
+    dtype: DType, c_org: MutOrigin, s_org: MutOrigin
+](
+    crow: Pointer[Scalar[dtype], c_org],
+    c_step: Int,
+    scratch: Pointer[Float32, s_org],
+    r0: Int,
+    r1: Int,
+):
+    """Narrow rows r0 .. r1 of a 32x32 C block whose four f32 tiles sit in
+    `scratch` (upper pair at 0 and 256 floats, lower pair at 512 and 768)
+    into the bf16 C rows at `crow` + r * `c_step`: the rows of
+    `_amx_store_c_pair`, a few at a time (see the deferred block end in
+    `_amx_sweep_worker`)."""
+    comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
+        for r in range(r0, r1):
+            var src = scratch + (r // 16) * 512 + (r % 16) * 16
+            var lo = src.unsafe_load[width=16]()
+            var hi = (src + 256).unsafe_load[width=16]()
+            (crow + r * c_step).unsafe_store(
+                offset=0,
+                val=llvm_intrinsic[
+                    "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
+                    SIMD[DType.bfloat16, 32],
+                ](hi, lo).cast[dtype](),
+            )
+
+
+@always_inline
 def _amx_pf_c[
     dtype: DType, c_org: MutOrigin
 ](c: Tile[dtype, c_org], i0: Int, j0: Int, rows: Int, cols: Int):
@@ -1511,6 +1540,53 @@ def _amx_k_step[
         _tile_dp[dtype, 1, 4, 7]()
         if two_tall:
             _tile_dp[dtype, 3, 5, 7]()
+
+
+@always_inline
+def _amx_k_step_weave[
+    dtype: DType, a_org: Origin, b_org: Origin, s_org: MutOrigin
+](
+    a0: Pointer[Scalar[dtype], a_org],
+    a_half: Int,
+    a_stride: Int,
+    b0: Pointer[Scalar[dtype], b_org],
+    b_half: Int,
+    two_tall: Bool,
+    two_wide: Bool,
+    scratch: Pointer[Float32, s_org],
+):
+    """The first K step of a C block (the BFIRST order of `_amx_k_step`)
+    when tmm0-3 still hold the finished block before it: each accumulator
+    is stored to `scratch` (tiles 0, 1, 2, 3 at 0, 256, 512 and 768 floats)
+    and zeroed right before its first product of the new block.
+
+    A tile store can read an accumulator only some 50 cycles after its
+    last product was issued (a product feeding the next product of the
+    same accumulator waits 16), so four stores at the block end hold the
+    next block's products back for about 20-25 ns. Here each store waits
+    behind the products of the other accumulators instead (1-core
+    microbenchmark, L1: block end 24 ns, woven 1-5 ns)."""
+    _tile_load_nt[6](b0, 64)
+    _tile_load[4](a0, a_stride)
+    if two_tall:
+        _tile_load[5](a0 + a_half, a_stride)
+    if two_wide:
+        _tile_load_nt[7](b0 + b_half, 64)
+    _tile_store[0](scratch, 64)
+    _tile_zero[0]()
+    _tile_dp[dtype, 0, 4, 6]()
+    _tile_store[2](scratch + 512, 64)
+    _tile_zero[2]()
+    if two_tall:
+        _tile_dp[dtype, 2, 5, 6]()
+    _tile_store[1](scratch + 256, 64)
+    _tile_zero[1]()
+    if two_wide:
+        _tile_dp[dtype, 1, 4, 7]()
+    _tile_store[3](scratch + 768, 64)
+    _tile_zero[3]()
+    if two_wide and two_tall:
+        _tile_dp[dtype, 3, 5, 7]()
 
 
 @no_inline
@@ -2797,6 +2873,7 @@ def _amx_sweep_worker[
     PRE: Bool = False,
     BAL: Bool = False,
     RAG: Bool = False,
+    DFR: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -2848,6 +2925,7 @@ def _amx_sweep_worker[
     share a part id). With KS the finished accumulator tiles are not
     narrowed into C: they are stored as f32 straight into the slice's
     partial at `ks_c`, rows `ks_stride` floats apart (see `_amx_ks_worker`)."""
+    comptime DEFER = DFR and NT and dtype == DType.bfloat16 and not CONVERT_A and not KS and _HAS_AVX512_BF16
     # Balanced column ranges: no worker more than one j-tile ahead
     # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
     var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -2962,6 +3040,18 @@ def _amx_sweep_worker[
         ring = False
         tall = False
         ntail = 0
+    # The deferred block end (see the block end below): the C block whose
+    # tiles wait in the scratch, the next of its rows to narrow and its row
+    # count.
+    var pn_row = c_view.addr(0, 0)
+    var pn_r = 0
+    var pn_n = 0
+    var pn_step = c_view.stride
+    var tl_row = pn_row
+    var tl_n = 0
+    var dfr = False
+    comptime if DEFER:
+        dfr = True
     var tacc = stack_allocation[2048, Float32]()
     # A second pass over the groups picks up what a slow worker has left
     # in the groups this one already finished.
@@ -3340,7 +3430,15 @@ def _amx_sweep_worker[
                                         )
                                     continue
 
-                                if kb == 0:
+                                # With the block before still in the tiles
+                                # (the deferred block end) the first K step
+                                # stores and zeroes them.
+                                var weave = False
+                                comptime if DEFER:
+                                    weave = tl_n > 0
+                                if weave:
+                                    pass
+                                elif kb == 0:
                                     _tile_zero[0]()
                                     _tile_zero[1]()
                                     _tile_zero[2]()
@@ -3395,31 +3493,84 @@ def _amx_sweep_worker[
                                                   bpg + s * 512, half, two_tall, two_wide, ablk,
                                               )
                                       else:
+                                          # With DEFER the first step stores the block
+                                          # before out of the tiles and each later step
+                                          # narrows a few of its rows (see the block end).
+                                          var rps = ceildiv(32, max(1, steps - 1))
+                                          var s0 = 0
+                                          comptime if DEFER:
+                                              if weave:
+                                                  if pn_r < pn_n:
+                                                      _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pn_n)
+                                                  if pack_a:
+                                                      _amx_k_step_weave(
+                                                          ablk, 16 * kc, 2 * kc, bpg, half,
+                                                          two_tall, two_wide, sc,
+                                                      )
+                                                  elif padded_block:
+                                                      _amx_k_step_weave(
+                                                          mtb + k0, 16 * kp, 2 * kp, bpg, half,
+                                                          two_tall, two_wide, sc,
+                                                      )
+                                                  elif src_steps > 0:
+                                                      _amx_k_step_weave(
+                                                          a_view.addr(i0, k0), 16 * a_view.stride,
+                                                          a_stride, bpg, half, two_tall, two_wide, sc,
+                                                      )
+                                                  else:
+                                                      _amx_k_step_weave(
+                                                          kt, 512, 64, bpg, half, two_tall, two_wide, sc,
+                                                      )
+                                                  pn_row = tl_row
+                                                  pn_n = tl_n
+                                                  pn_r = 0
+                                                  tl_n = 0
+                                                  s0 = 1
                                           if pack_a:
-                                              for s in range(steps):
+                                              for s in range(s0, steps):
                                                   _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       ablk + s * 32, 16 * kc, 2 * kc,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
+                                                  comptime if DEFER:
+                                                      if pn_r < pn_n:
+                                                          var pe = min(pn_n, pn_r + rps)
+                                                          _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pe)
+                                                          pn_r = pe
                                           elif padded_block:
-                                              for s in range(steps):
+                                              for s in range(s0, steps):
                                                   _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
+                                                  comptime if DEFER:
+                                                      if pn_r < pn_n:
+                                                          var pe = min(pn_n, pn_r + rps)
+                                                          _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pe)
+                                                          pn_r = pe
                                           else:
-                                              for s in range(src_steps):
+                                              for s in range(s0, src_steps):
                                                   _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       a_view.addr(i0, k0 + s * 32),
                                                       16 * a_view.stride,
                                                       a_stride, bpg + s * 512, half,
                                                       two_tall, two_wide, ablk,
                                                   )
-                                              if src_steps < steps:
+                                                  comptime if DEFER:
+                                                      if pn_r < pn_n:
+                                                          var pe = min(pn_n, pn_r + rps)
+                                                          _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pe)
+                                                          pn_r = pe
+                                              if src_steps < steps and s0 <= src_steps:
                                                   _amx_k_step[NT=True, BFIRST=dtype == DType.bfloat16](
                                                       kt, 512, 64, bpg + src_steps * 512,
                                                       half, two_tall, two_wide, ablk,
                                                   )
+                                                  comptime if DEFER:
+                                                      if pn_r < pn_n:
+                                                          var pe = min(pn_n, pn_r + rps)
+                                                          _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pe)
+                                                          pn_r = pe
 
                                   else:
                                       comptime if CONVERT_A:
@@ -3469,7 +3620,7 @@ def _amx_sweep_worker[
 
                                 # Ask for the C lines this block is about to
                                 # write while the last tile products finish.
-                                if pf_c and last:
+                                if pf_c and last and not (dfr and rem == 32):
                                     _amx_pf_c(c_view, i0, j0, min(32, m - i0), rem)
                                 # Park the f32 tiles in the scratch; after the
                                 # last K block narrow them to the bf16 C.
@@ -3497,6 +3648,38 @@ def _amx_sweep_worker[
                                     # tiles that hold no C (a j-tile of at most
                                     # 16 columns, a block of at most 16 rows).
                                     var stg = sc if num_kblocks == 1 else scg
+                                    # The deferred block end (DFR, bf16 single K
+                                    # block with hinted B loads): a full j-tile
+                                    # leaves its four accumulators in the tiles.
+                                    # The next block's first K step stores and
+                                    # zeroes each one right before its first
+                                    # product (`_amx_k_step_weave`), and its later
+                                    # steps narrow the rows into C a few at a
+                                    # time. Stored at the block end, the four
+                                    # tiles wait about 50 cycles each on their
+                                    # last product with the product unit idle,
+                                    # and the 32 row stores to C queue behind the
+                                    # 64 tile rows in the store buffer while
+                                    # their lines come from the L2. C gets the
+                                    # same values, only later. No write prefetch
+                                    # of C here: with it the gain was gone.
+                                    # Emerald Rapids, 1 core, random data, 5
+                                    # calm rounds: 512^3 1.06-1.07x, 384^3 1.05x,
+                                    # 300^3 1.05x, 512x512x500 1.08x,
+                                    # 1024x1024x512 1.05x, 640^3 1.01-1.04x.
+                                    # Not past K 704 (768^3 0.98x) nor on A rows
+                                    # that straddle lines (512x512x400 0.95x):
+                                    # those keep the block end below.
+                                    comptime if DEFER:
+                                        # Rows of the block before that its
+                                        # K steps did not reach.
+                                        if pn_r < pn_n:
+                                            _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pn_n)
+                                            pn_r = pn_n
+                                        if dfr and rem == 32:
+                                            tl_row = c_view.addr(i0, j0)
+                                            tl_n = min(32, m - i0)
+                                            continue
                                     if rem == 32:
                                         _tile_store[0](stg, 64)
                                         _tile_store[1](stg + 256, 64)
@@ -3570,6 +3753,17 @@ def _amx_sweep_worker[
                         j += 16
             jg += tiles
             gi += 1
+
+    comptime if DEFER:
+        if pn_r < pn_n:
+            _amx_narrow_rows(pn_row, pn_step, sc, pn_r, pn_n)
+        # The last block is still in the tiles.
+        if tl_n > 0:
+            _tile_store[0](sc, 64)
+            _tile_store[1](sc + 256, 64)
+            _tile_store[2](sc + 512, 64)
+            _tile_store[3](sc + 768, 64)
+            _amx_narrow_rows(tl_row, pn_step, sc, 0, tl_n)
 
     _amx_release()
 
@@ -3875,9 +4069,23 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             elif mode == 1:
-                _amx_sweep_worker[NT=True, PRE=PRE](
-                    c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
-                )
+                # The deferred block end runs in its own copy of the worker
+                # (see the block end in `_amx_sweep_worker`), so the other
+                # hinted-B shapes keep their code as it was.
+                var dfr = False
+                comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
+                    dfr = kc_len <= 704 and (
+                        pack_a
+                        or ((a_view.stride * 2) % 64 == 0 and Int(a_view.ptr) % 64 == 0)
+                    )
+                if dfr:
+                    _amx_sweep_worker[NT=True, PRE=PRE, DFR=True](
+                        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                    )
+                else:
+                    _amx_sweep_worker[NT=True, PRE=PRE](
+                        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                    )
             else:
                 # The balanced column split runs in its own copy of the
                 # worker, so the plain sweep's code stays as it was (inline,
