@@ -281,9 +281,39 @@ def serial_gemm[
         )
 
 
+# Below this M*N*K the row-band kernels run static bands (no stealing), and
+# the caller's band is longer by the work it does before the helpers start.
+comptime _STATIC_MNK = 1 << 21
+# The caller's head start over the pool's helpers in f32 flops: the helpers
+# start their items about 0.45 us after the caller starts its own (Emerald
+# Rapids, 4 cores, warm pool).
+comptime _HEAD_FLOPS = 80000
+
+
+@always_inline
+def _head_rows[dtype: DType, HEAD: Int](m: Int, n: Int, k: Int, nw: Int) -> Int:
+    """Rows the caller's band gets on top of an even share so that every
+    band ends together: the head start's worth of rows, less the share of
+    them an even split would have given the caller anyway."""
+    comptime H = HEAD // 2 if dtype == DType.float64 else HEAD
+    if nw <= 1:
+        return 0
+    return min((H * (nw - 1)) // (2 * n * k * nw), m // 4)
+
+
+@always_inline
+def _band_lo(w: Int, m: Int, nw: Int, extra: Int) -> Int:
+    """First row of band w of nw: band 0 holds `extra` rows more than the
+    others. With extra == 0 these are the even bands of ceildiv(m, nw)."""
+    if w <= 0:
+        return 0
+    return min(m, extra + w * ceildiv(m - extra, nw))
+
+
 def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
+    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS, SKIP: Int = 0,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -316,16 +346,29 @@ def nopack_gemm[
         # 64x80x100 1.19x, 100x100x1000 1.24x, 110x200x300 1.25x,
         # 56x126x176 1.12x; a 2.6 MB copy at 18 rows lost 0.41x).
         if num_workers == 1 and m >= 33 and a_view.cols * b_view.cols * 4 <= (1 << 20):
-            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True](c, a, b)
+            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True, SKIP=SKIP](c, a, b)
             return
     var rows_per = ceildiv(m, num_workers)
+    # f16 / bf16 read in place (no WIDEN) run several times slower per
+    # FMA, so their bands are long at the same M*N*K and stealing still
+    # paid there (f16 500x16x100 0.94x, 1024x16x64 0.96x static).
+    comptime SLOW = (dtype == DType.float16 or dtype == DType.bfloat16) and not WIDEN
+    var small = KC == 0 and not SLOW and m * a_view.cols * b_view.cols < STATIC_MNK
+    var extra = _head_rows[dtype, HEAD](m, b_view.cols, a_view.cols, num_workers) if small else 0
     # Every worker walks the MR-row blocks of its own band in order through a
     # cursor of its own, and a worker that finishes takes the blocks left in
     # the other bands from their cursors: this VM's vCPUs ran identical
     # bands up to 2x apart, and the call waited for the slowest. On evenly
     # fast cores the work and its order are the static split's.
     var bblocks = ceildiv(rows_per, MR)
-    var steal = KC == 0 and num_workers <= 64 and bblocks >= 2
+    # A small job keeps the static split: there the caller, ahead of the
+    # helpers by its head start, finished first and took the last blocks of
+    # every other band, whose C and A rows then moved between two cores'
+    # caches on every call (4 cores, warm: f32 133x71x30 1.26x without
+    # stealing, f16 1.24x; level from M*N*K = 2^21). The caller's head
+    # start goes into a longer band of its own instead (`_head_rows`:
+    # another 1.05-1.08x).
+    var steal = KC == 0 and num_workers <= 64 and bblocks >= 2 and not small
     var cur = stack_allocation[64 * 8, Int64, alignment=64]()
     for w in range(min(num_workers, 64)):
         cur[w * 8] = 0
@@ -343,11 +386,14 @@ def nopack_gemm[
         # floats they could sit half a line off, and every 64-byte B load of
         # the tile then straddled two lines.
         var a_len = (m * k + 15) // 16 * 16
-        var scratch = Scratch(max(1, a_len + num_workers * b_len) * 4)
-        var aw = scratch.ptr.unsafe_bitcast[Float32]()
+        # SKIP floats left unused at the front: the widened copies, written
+        # by every core, then sit past the region the next small call's
+        # workers use first (see the f16 thin-N route in dispatch).
+        var scratch = Scratch((max(1, a_len + num_workers * b_len) + SKIP) * 4)
+        var aw = scratch.ptr.unsafe_bitcast[Float32]() + SKIP
         var bw0 = aw + a_len
 
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
             if steal:
                 # A widened one block at a time, by whoever runs the block.
                 var at = Tile(aw.as_imm(), m, k, k)
@@ -375,23 +421,26 @@ def nopack_gemm[
                                 dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
                             ](c_view, at, b_view, i, r)
                 return
-            var i0 = worker_id * rows_per
-            var i1 = min(m, i0 + rows_per)
+            var i0 = _band_lo(worker_id, m, num_workers, extra)
+            var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
             if i1 <= i0:
                 return
-            _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
+            # A widened one block at a time here too, so the tile reads the
+            # block's rows back from L1.
             var at = Tile(aw.as_imm(), m, k, k)
             comptime if WIDEN_B:
                 var bp = bw0 + worker_id * b_len
                 _widen_a_into(b_view, 0, k, bp)
                 var bt = Tile(bp.as_imm(), k, n, n)
                 for i in range(i0, i1, MR):
+                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS,
                         ADT=DType.float32, BDT=DType.float32,
                     ](c_view, at, bt, i, min(MR, i1 - i))
             else:
                 for i in range(i0, i1, MR):
+                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
                     ](c_view, at, b_view, i, min(MR, i1 - i))
@@ -400,7 +449,7 @@ def nopack_gemm[
         scratch.release()
         return
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
         comptime if KC == 0:
             if steal:
                 for vv in range(num_workers):
@@ -416,8 +465,8 @@ def nopack_gemm[
                             c_view, a_view, b_view, i, min(MR, v1 - i)
                         )
                 return
-        var i0 = worker_id * rows_per
-        var i1 = min(m, i0 + rows_per)
+        var i0 = _band_lo(worker_id, m, num_workers, extra)
+        var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
         comptime if KC == 0:
             for i in range(i0, i1, MR):
                 _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
@@ -728,6 +777,7 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
 
 def nopack_jbe_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, L1B: Int = 24576, CHUNK: Int = 4,
+    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """`nopack_gemm` with even row blocks and L1-sized column panels. Each
     worker's row band is cut into blocks of at most MR rows of equal height
@@ -758,8 +808,29 @@ def nopack_jbe_gemm[
     for w in range(min(num_workers, 64)):
         cur[w * 8] = 0
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
+    # A small job runs static bands, the caller's longer by its head start
+    # (see `nopack_gemm`), each cut into even blocks of its own.
+    var small = m * n * k < STATIC_MNK
+    var extra = _head_rows[dtype, HEAD](m, n, k, num_workers) if small else 0
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm pw, imm crow, imm rb, imm nchunks, imm cur_a, imm num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm pw, imm crow, imm rb, imm nchunks, imm cur_a, imm num_workers, imm small, imm extra}:
+        if small:
+            var s0 = _band_lo(worker_id, m, num_workers, extra)
+            var s1 = _band_lo(worker_id + 1, m, num_workers, extra)
+            if s1 <= s0:
+                return
+            var sb = ceildiv(s1 - s0, ceildiv(s1 - s0, MR))
+            for c0 in range(s0, s1, CHUNK * sb):
+                var c1 = min(s1, c0 + CHUNK * sb)
+                for j in range(0, n, pw):
+                    var w = min(pw, n - j)
+                    var cw = Tile(c_view.ptr + j, m, w, c_view.stride)
+                    var bw = Tile(b_view.ptr + j, k, w, b_view.stride)
+                    for i in range(c0, c1, sb):
+                        _nopack_rows[dtype, dtype, MR, NR_VECS, NELTS](
+                            cw, a_view, bw, i, min(sb, c1 - i)
+                        )
+            return
         for vv in range(num_workers):
             var v = (worker_id + vv) % num_workers
             var v0 = v * rows_per

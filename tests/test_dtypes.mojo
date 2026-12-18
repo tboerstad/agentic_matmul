@@ -111,6 +111,12 @@ def main() raises:
     check[DType.float32](81, 371, 139, 1e-4)   # same, odd rows
     check[DType.float32](18, 3013, 26, 1e-4)   # few rows wide N: column-tile order, 9+9 blocks
     check[DType.float32](13, 777, 33, 1e-4)    # same, 7+6 rows, ragged N
+    check[DType.float32](24, 400, 40, 1e-4)    # 2^17-3*2^17 few rows: column split
+    check[DType.float32](4, 257, 255, 1e-4)    # same, ragged
+    check[DType.float32](133, 71, 30, 1e-4)    # under 2^21: static bands, caller's longer
+    check[DType.float32](1000, 8, 33, 1e-4)    # same, thin N
+    check[DType.float64](101, 41, 39, 1e-9)    # same, f64
+    check[DType.float64](300, 30, 100, 1e-9)   # same, f64 head rows
     # Routes the square band above never reaches, picked for the
     # 16-register (AVX2) cascade: the small wide box on the 2D grid, and
     # the small-M wide-N and tall-K picks on their narrow TILE_N rungs
@@ -389,6 +395,15 @@ def main() raises:
     check[DType.float16](131, 97, 203, f16_amx_tol(203))   # off AMX-FP16: M split widening A and B per worker, 3-row tail
     check[DType.float16](200, 300, 50, f16_amx_tol(50))    # same, shallow K
     check[DType.float16](133, 71, 30, f16_amx_tol(30))     # tiny band, serial tile on widened A and B, ragged tails
+    check[DType.float16](13, 777, 33, f16_amx_tol(33))     # tiny few rows: column split on widened A
+    check[DType.float16](25, 401, 41, f16_amx_tol(41))     # same, ragged
+    check[DType.float16](37, 13, 100, f16_amx_tol(100))    # tiny, N <= 16: serial 12x1 on widened A, ragged rows
+    check[DType.float16](3, 16, 4001, f16_amx_tol(4001))   # same, few rows deep K
+    check[DType.float16](500, 16, 100, f16_amx_tol(100))   # N <= 16: widened 12x1 tile
+    check[DType.float16](3001, 13, 30, f16_amx_tol(30))    # same, ragged N and rows
+    check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # same, half vector
+    check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
+    check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
     check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N 17-24: zy tile on widened A and B, ragged row band
     check[DType.float16](301, 37, 300, f16_amx_tol(300))   # thin N 33-40: zy tile NZ=2, masked half vector
