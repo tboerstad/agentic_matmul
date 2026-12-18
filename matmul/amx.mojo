@@ -1716,41 +1716,54 @@ def _amx_tile_dtype[dtype: DType]() -> DType:
     return DType.bfloat16
 
 
+@always_inline
+def _amx_2d_handover[dtype: DType](mblocks: Int, num_j_tiles: Int, k: Int) -> Bool:
+    """Whether a bf16 grid that passes the 2x2 test below runs the balanced
+    column split instead (see `_amx_sweep_worker`): 25-50 units (to 90
+    below 10 j-tiles), no K pieces (K <= 768 or at most 5 row blocks) and a
+    deficit of 2+ j-tiles per round of the column split."""
+    comptime if dtype == DType.bfloat16:
+        return (
+            25 <= mblocks * num_j_tiles <= (50 if num_j_tiles >= 10 else 90)
+            and (k <= 768 or mblocks <= 5)
+            and 2 * (ceildiv(num_j_tiles, 4) * 4 - num_j_tiles) >= 4
+        )
+    return False
+
+
+def _amx_split_2d_test(
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """The two by two test: the largest share must be at least a tenth
+    smaller than under the column split, on a product big enough to pay
+    for each worker packing half of B in place of a quarter."""
+    if split_m or num_workers != 4 or mblocks < 2 or num_j_tiles < 2:
+        return False
+    if num_j_tiles > 24:
+        return False
+    if mblocks * num_j_tiles * k < 48000:
+        return False
+    var one_d = ceildiv(num_j_tiles, 4) * mblocks
+    var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
+    return two_d * 10 <= one_d * 9
+
+
 def _amx_split_2d[dtype: DType](
     split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
 ) -> Bool:
     """Whether 4 workers split C two by two (row halves times column halves)
     in place of the column split, which leaves some workers a whole j-tile
     more than others when the j-tiles do not divide by 4 (sq320: 10 j-tiles
-    go 3/3/2/2). Two by two, the largest share must be at least a tenth
-    smaller than under the column split."""
-    if split_m or num_workers != 4 or mblocks < 2 or num_j_tiles < 2:
-        return False
-    if num_j_tiles > 24:
-        return False
-    # bf16 hands the smaller of these grids to the balanced column split
-    # (see `_amx_sweep_worker`) where that applies: no K pieces (K <= 768
-    # or at most 5 row blocks) and a deficit of 2+ j-tiles per round.
-    # Emerald Rapids, 4 cores, in one process, against two by two: 384x160x700
-    # 1.43x, 352x160x700 1.42x, 576x160x512 1.35x, 160x160x2000 1.31x,
-    # 128x160x700 1.31x, 100x160x2000 1.30x, 416x192x512 1.19x, 128x288x1500
-    # 1.20x, 288x288x512 1.16x, 160x320x2000 1.08x, 64x320x2000 1.08x. Two by
-    # two kept: 640x160x512 0.89x, 640x192x512 0.71x, 416x320x512 0.88x,
-    # 320x320x512 0.97x, 256x320x700 1.0x.
-    comptime if dtype == DType.bfloat16:
-        if (
-            mblocks * num_j_tiles <= (60 if num_j_tiles >= 10 else 90)
-            and (k <= 768 or mblocks <= 5)
-            and 2 * (ceildiv(num_j_tiles, 4) * 4 - num_j_tiles) >= 4
-        ):
-            return False
-    # Each worker packs half of B in place of a quarter, which smaller
-    # products do not pay back.
-    if mblocks * num_j_tiles * k < 48000:
-        return False
-    var one_d = ceildiv(num_j_tiles, 4) * mblocks
-    var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
-    return two_d * 10 <= one_d * 9
+    go 3/3/2/2): `_amx_split_2d_test`, except the bf16 grids that
+    `_amx_2d_handover` gives to the balanced column split. Against two by
+    two (Emerald Rapids, 4 cores, separate processes): 160x160x2000
+    1.19-1.33x, 128x288x1500 1.17x, 160x320x2000 1.0-1.05x. Two by two
+    kept: 192x320x512 0.96x, 640x160x512 0.89x, 640x192x512 0.71x,
+    416x320x512 0.88x, 320x320x512 0.97x (in one process), and under 25
+    units 128x160x700 0.95x (in review)."""
+    return _amx_split_2d_test(
+        split_m, num_workers, mblocks, num_j_tiles, k
+    ) and not _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
 
 
 def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
@@ -2667,16 +2680,14 @@ def _amx_sweep_worker[
     var passes = 2 if (dyn and ngroups > 1) else 1
     var tail_done = False
     var last_ib = -1
-    # Balanced column split: on a static N split whose j-tiles do not
-    # divide evenly (sq320: 10 j-tiles went 2/3/2/3, two workers ending ~5
-    # us after the others of 16), the (j-tile, A block) units are cut in
-    # column-major order into one equal run per worker. A worker packs every
-    # j-tile it touches and sweeps its A blocks, skipping those of its first
-    # j-tile before `bra` and of its last from `brb` on (a neighbour's).
-    # Emerald Rapids, 4 cores, bf16, in one process: sq320 1.10x, sq288
-    # 1.16x, 416^3 1.10x, 333x288x129 1.16x, 203x288x333 1.17x, 512x288x256
-    # 1.08x; level where the split is already even. Each C element sums the
-    # same products in the same order.
+    # Balanced column split, on the grids `_amx_2d_handover` takes from the
+    # two by two split: the (j-tile, A block) units are cut in column-major
+    # order into one equal run per worker. A worker packs every j-tile it
+    # touches and sweeps its A blocks, skipping those of its first j-tile
+    # before `bra` and of its last from `brb` on (a neighbour's). Each C
+    # element sums the same products in the same order. On plain ragged N
+    # splits (288^3, 416^3, 333x288x129) it won 1.10-1.17x on one host and
+    # lost 0.89-0.95x on another, so it stays off them.
     var bal = False
     var bja = -1
     var bjb = -1
@@ -2689,7 +2700,8 @@ def _amx_sweep_worker[
             and not ring and not tall and ntail == 0 and not pack_a
             and num_j_tiles % num_workers != 0 and num_j_tiles >= num_workers
             and 2 * (ceildiv(num_j_tiles, num_workers) * num_workers - num_j_tiles) >= num_workers
-            and not _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
+            and _amx_split_2d_test(split_m, num_workers, mblocks, num_j_tiles, k)
+            and _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
         ):
             var uu = num_j_tiles * mblocks
             var lo = (worker_id * uu) // num_workers
