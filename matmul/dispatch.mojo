@@ -1927,7 +1927,15 @@ def matmul_dispatch[
             # 1.45-1.8x over serial there (f32 13x255x127 1.64x, f64
             # 14x256x128 1.8x). Narrower N held level or lost (f64
             # 12x100x300 0.90x).
+            # 2-31 rows from 256 columns and K = 24 split the columns from
+            # 2^17 too (Emerald Rapids, 4 cores, warm: f32 24x400x40 2.0x,
+            # 8x1000x40 2.2x, 13x777x33 2.0x, 10x300x100 1.9x, 4x256x256
+            # 1.56x, 2x512x128 1.57x; after an f32 300^3 call 1.0-1.4x).
+            # Right after that call, K = 12 (12x1500x12 0.72x) and 200
+            # columns (20x200x60 0.83x) lost.
             if (
+                2 <= m <= 31 and n >= 256 and k >= 24 and mnk < (3 << (17 - SH))
+            ) or (
                 2 <= m <= 15
                 and n >= (4 * NELTS if m <= 8 else 128)
                 and mnk >= ((1 << (18 - SH)) if m <= 3 else (3 << (17 - SH)))
@@ -2003,6 +2011,17 @@ def matmul_dispatch[
             and pool_is_warm()
         ):
             nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+            return
+        # 2-31 rows from 192 columns and K = 24 split C's columns on
+        # widened A, as f32 does above (warm: 13x777x33 1.8x, 24x400x40
+        # 1.8x, 8x1000x40 1.77x, 31x192x64 1.73x, 4x256x256 1.47x; after an
+        # f32 300^3 call 1.0-1.49x, but K = 12 0.88x).
+        if (
+            (1 << 17) <= mnk_h < (1 << 19)
+            and 2 <= m <= 31 and n >= 192 and k >= 24
+            and pool_is_warm()
+        ):
+            nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
             return
 
     # One row runs the threaded GEMV from 2^18 while the pool is warm (see
