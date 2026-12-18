@@ -404,7 +404,9 @@ def main() raises:
     check[DType.float16](3, 16, 4001, f16_amx_tol(4001))   # same, few rows deep K
     check[DType.float16](500, 16, 100, f16_amx_tol(100))   # N <= 16: widened 12x1 tile
     check[DType.float16](3001, 13, 30, f16_amx_tol(30))    # same, ragged N and rows
-    check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # same, half vector
+    check[DType.float16](377, 87, 72, f16_amx_tol(72))     # 6x4 WIDEN, N <= 2 column tiles: A widened 32 K-steps per tile
+    check[DType.float16](1000, 12, 1000, f16_amx_tol(1000)) # 12x1 WIDEN, K pieces across 1000
+    check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # N <= 16 widened 12x1, half vector
     check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
