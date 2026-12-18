@@ -490,6 +490,22 @@ def _thin_n[
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                     if 64 < n and n != 96:
+                        # Up to 512 rows over a K of at most 512, on 6
+                        # vectors (81-95 columns), the 8x3 tile (24
+                        # accumulators, like 6x4) splits N into two whole
+                        # 3-vector panels and short M into fewer row blocks:
+                        # Emerald Rapids, 4 cores, separate processes:
+                        # 377x87x72 1.03-1.06x, 100x90x300 1.015-1.035x,
+                        # 90x90x150 1.05x, 90x95x300 1.06x. N = 88 (the last
+                        # vector exactly half) lost in review (90x88x200
+                        # 0.89-0.90x) and read level here, so it keeps 6x4.
+                        # On 8 or 9 vectors it lost warm (56x126x176
+                        # 0.87-0.975x, 256x136x256 0.96x), on 7 vectors or a
+                        # deeper K too (150x110x120 0.88x, 64x100x1000 0.93x,
+                        # 256x100x2000 0.85x).
+                        if m <= 512 and k <= 512 and ceildiv(n, NELTS) == 6 and n != 88:
+                            nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+                            return
                         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
                         return
                 nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
