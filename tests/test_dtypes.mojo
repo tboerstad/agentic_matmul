@@ -393,6 +393,8 @@ def main() raises:
     check[DType.float16](131, 97, 203, f16_amx_tol(203))   # off AMX-FP16: M split widening A and B per worker, 3-row tail
     check[DType.float16](200, 300, 50, f16_amx_tol(50))    # same, shallow K
     check[DType.float16](133, 71, 30, f16_amx_tol(30))     # tiny band, serial tile on widened A and B, ragged tails
+    check[DType.float16](37, 13, 100, f16_amx_tol(100))    # tiny, N <= 16: serial 12x1 on widened A, ragged rows
+    check[DType.float16](3, 16, 4001, f16_amx_tol(4001))   # same, few rows deep K
     check[DType.float16](500, 16, 100, f16_amx_tol(100))   # N <= 16: widened 12x1 tile
     check[DType.float16](3001, 13, 30, f16_amx_tol(30))    # same, ragged N and rows
     check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # same, half vector

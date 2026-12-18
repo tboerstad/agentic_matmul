@@ -490,6 +490,22 @@ def _thin_n[
                         pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                         return
                     if 64 < n and n != 96:
+                        # Up to 512 rows over a K of at most 512, on 6
+                        # vectors (81-95 columns), the 8x3 tile (24
+                        # accumulators, like 6x4) splits N into two whole
+                        # 3-vector panels and short M into fewer row blocks:
+                        # Emerald Rapids, 4 cores, separate processes:
+                        # 377x87x72 1.03-1.06x, 100x90x300 1.015-1.035x,
+                        # 90x90x150 1.05x, 90x95x300 1.06x. N = 88 (the last
+                        # vector exactly half) lost in review (90x88x200
+                        # 0.89-0.90x) and read level here, so it keeps 6x4.
+                        # On 8 or 9 vectors it lost warm (56x126x176
+                        # 0.87-0.975x, 256x136x256 0.96x), on 7 vectors or a
+                        # deeper K too (150x110x120 0.88x, 64x100x1000 0.93x,
+                        # 256x100x2000 0.85x).
+                        if m <= 512 and k <= 512 and ceildiv(n, NELTS) == 6 and n != 88:
+                            nopack_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
+                            return
                         nopack_gemm[dtype, 6, 4, FAST=FAST](c, a, b)
                         return
                 nopack_gemm[dtype, 10, 2, FAST=FAST](c, a, b)
@@ -2004,11 +2020,18 @@ def matmul_dispatch[
         # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
         # most of all right after a bigger call left the caches cold
         # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
-        # and so it does at 16 columns or fewer (2x2x5000 0.80x,
-        # 2x16x5000 0.96x).
+        # and so did the 6x4 copy route at 16 columns or fewer (2x2x5000
+        # 0.80x, 2x16x5000 0.96x).
         comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-            if m * n * k < 32768 or n <= 16:
+            if m * n * k < 32768:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            elif n <= 16:
+                # One vector of N: the 12x1 tile on widened A, B read in f16
+                # (a B copy would be most of the call), 2-4x the in-place
+                # tile, few rows included (Emerald Rapids, warm: 100x16x64
+                # 34 -> 127 GFLOPS, 200x10x50 22 -> 66, 20x16x200 3.6x,
+                # 6x16x500 3.4x, 2x16x5000 1.5x).
+                serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
             elif m >= 32:
                 serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
             elif m >= 2:
