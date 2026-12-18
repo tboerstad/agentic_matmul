@@ -204,6 +204,144 @@ def _widen_a_into[
 
 
 @always_inline
+def _widen_piece[
+    dtype: DType, a_org: ImmOrigin, //, R: Int, NV: Int,
+](
+    a: Tile[dtype, a_org],
+    i: Int,
+    base: Int,
+    dst: Pointer[Float32, MutUntrackedOrigin],
+):
+    """Columns [base, base + 16 * NV) of rows [i, i+R) of A widened to f32
+    into R runs of 16 * NV floats at dst. With K < 16 * NV (base == 0) the
+    row is read through a lane mask and the rest of its run is zero."""
+    comptime Z = 16
+    comptime CH = Z * NV
+    var k = a.cols
+    if k >= CH:
+        comptime for r in range(R):
+            comptime for u in range(NV):
+                (dst + r * CH + u * Z).unsafe_store(
+                    a.addr(i + r, base + u * Z).unsafe_load[width=Z]().cast[DType.float32]()
+                )
+    else:
+        var lane = SIMD[DType.int32, Z]()
+        comptime for e in range(Z):
+            lane[e] = Int32(e)
+        comptime for u in range(NV):
+            var mz = lane.lt(SIMD[DType.int32, Z](Int32(k - u * Z)))
+            comptime for r in range(R):
+                (dst + r * CH + u * Z).unsafe_store(
+                    masked_load[Z](
+                        a.addr(i + r, u * Z), mz, SIMD[dtype, Z](0)
+                    ).cast[DType.float32]()
+                )
+
+
+@no_inline
+def _nopack_block_w[
+    dtype: DType, R: Int, V: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
+    MASKED: Bool = False, NV: Int = 2,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[DType.float32, b_org],
+    i: Int,
+    j0: Int,
+):
+    """Rows [i, i+R) of an f16 C from column j0 on an R x V-vector f32
+    tile, reading A in place: every 16 * NV K-steps the tile widens that
+    piece of its R rows of A into R * NV lines on the stack (one convert and
+    one store per 16 elements) and broadcasts f32 from there, as
+    `_zy_block_w` does. The piece never leaves L1 and its converts are
+    1 / (8 V) of the tile's FMA-port uops. Widening the block's rows into
+    the scratch ahead of the tile cost more in the tile than in the widen
+    itself: the tile read lines stored a moment before (377x87x72: a
+    block buffer rewritten with its own values before each tile ran 0.88x
+    of one left alone, the same as widening into it).
+
+    MASKED = False: every whole V-vector tile from j0. MASKED = True: the
+    one ragged tile at j0, the last of whose V vectors goes through a lane
+    mask. B is the worker's f32 copy. Same K order per element as
+    `_nopack_block`."""
+    comptime CDT = DType.float32
+    comptime Z = 16
+    comptime CH = Z * NV
+    var n = c.cols
+    var k = a.cols
+    var lane = SIMD[DType.int32, Z]()
+    comptime for e in range(Z):
+        lane[e] = Int32(e)
+    var buf = stack_allocation[R * CH, Float32, alignment=64]()
+    var last = j0 if MASKED else n - V * Z
+    var j = j0
+    while j <= last:
+        var mask = lane.lt(SIMD[DType.int32, Z](Int32(n - j - (V - 1) * Z)))
+        var acc = Array[SIMD[CDT, Z], R * V](fill=0)
+        var p0 = 0
+        while p0 < k:
+            # The piece [base, base + CH) of the R rows; the last one is
+            # moved back to end at K and resumes at q0 (K < CH: one masked
+            # piece).
+            var base = p0
+            var q0 = 0
+            if k >= CH and p0 + CH > k:
+                base = k - CH
+                q0 = p0 - base
+            _widen_piece[R, NV](a, i, base, buf)
+            for q in range(q0, min(CH, k - base)):
+                var bp = b.addr(base + q, j)
+                var bv = Array[SIMD[CDT, Z], V](fill=0)
+                comptime for v in range(V):
+                    comptime if MASKED and v == V - 1:
+                        bv[v] = masked_load[Z](bp + v * Z, mask, SIMD[CDT, Z](0))
+                    else:
+                        bv[v] = bp.unsafe_load[width=Z](v * Z)
+                comptime for r in range(R):
+                    var av = SIMD[CDT, Z](buf[r * CH + q])
+                    comptime for v in range(V):
+                        acc[r * V + v] = av.fma(bv[v], acc[r * V + v])
+            p0 = base + CH
+        comptime for r in range(R):
+            var cp = c.addr(i + r, j)
+            comptime for v in range(V):
+                comptime if MASKED and v == V - 1:
+                    masked_store[Z](acc[r * V + v].cast[dtype](), cp + v * Z, mask)
+                else:
+                    cp.unsafe_store(offset=v * Z, val=acc[r * V + v].cast[dtype]())
+        j += V * Z
+
+
+@always_inline
+def _nopack_rows_w[
+    dtype: DType, MR: Int, NR_VECS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[dtype, a_org],
+    b: Tile[DType.float32, b_org],
+    i: Int,
+    r: Int,
+):
+    """`_nopack_rows` for f16 with A widened inside the tile
+    (`_nopack_block_w`): the whole NR-wide column tiles on an r x NR_VECS
+    tile, then the last n % NR columns on a masked tile of just the vectors
+    they need."""
+    comptime NR = NR_VECS * 16
+    var n = c.cols
+    var jt = n - n % NR
+    var tv = (n - jt + 15) // 16
+    comptime for t in range(1, MR + 1):
+        if r == t:
+            if jt > 0:
+                _nopack_block_w[dtype, t, NR_VECS](c, a, b, i, 0)
+            comptime for v in range(1, NR_VECS + 1):
+                if tv == v:
+                    _nopack_block_w[dtype, t, v, MASKED=True](c, a, b, i, jt)
+
+
+@always_inline
 def _serial_widened[
     dtype: DType, CDT: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     WIDEN_B: Bool, c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
@@ -310,6 +448,58 @@ def _band_lo(w: Int, m: Int, nw: Int, extra: Int) -> Int:
     return min(m, extra + w * ceildiv(m - extra, nw))
 
 
+@always_inline
+def _widen_band[
+    dtype: DType, MR: Int, NR_VECS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, cur_org: MutOrigin,
+](
+    worker_id: Int,
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[dtype, a_org],
+    b_view: Tile[dtype, b_org],
+    m: Int,
+    rows_per: Int,
+    bp: Pointer[Float32, MutUntrackedOrigin],
+    steal: Bool,
+    bblocks: Int,
+    cur_a: Pointer[Atomic[Int64], cur_org],
+    num_workers: Int,
+    extra: Int,
+):
+    """One worker of `nopack_gemm`'s WIDEN path with A widened inside the
+    tile: all of B widened into the worker's private f32 copy at bp, then
+    its band's MR-row blocks on `_nopack_block_w` (and the blocks left in
+    the other bands after them, or just the static band of a small job:
+    the same split as the other paths of `nopack_gemm`)."""
+    var k = a_view.cols
+    var n = b_view.cols
+    var bt = Tile(bp.as_imm(), k, n, n)
+    if steal:
+        _widen_a_into(b_view, 0, k, bp)
+        for vv in range(num_workers):
+            var v = (worker_id + vv) % num_workers
+            var v0 = v * rows_per
+            var v1 = min(m, v0 + rows_per)
+            while True:
+                var blk = Int((cur_a + v * 8)[].fetch_add(1))
+                var i = v0 + blk * MR
+                if blk >= bblocks or i >= v1:
+                    break
+                _nopack_rows_w[dtype, MR, NR_VECS](
+                    c_view, a_view, bt, i, min(MR, v1 - i)
+                )
+        return
+    var i0 = _band_lo(worker_id, m, num_workers, extra)
+    var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
+    if i1 <= i0:
+        return
+    _widen_a_into(b_view, 0, k, bp)
+    for i in range(i0, i1, MR):
+        _nopack_rows_w[dtype, MR, NR_VECS](
+            c_view, a_view, bt, i, min(MR, i1 - i)
+        )
+
+
 def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
@@ -375,6 +565,42 @@ def nopack_gemm[
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
     comptime if WIDEN:
         comptime assert KC == 0, "WIDEN runs the single-panel sweep"
+        # With WIDEN_B and up to two column tiles the tile reads A in place
+        # and widens it piece by piece on its stack (`_nopack_block_w`)
+        # instead of each block's rows going through the scratch below;
+        # each worker still widens its private f32 copy of all of B first.
+        # In one process, warm, 4 cores (Emerald Rapids), against the
+        # scratch: 12x1 1000x12x1000 1.33-1.37x, 20000x16x500 1.44-1.5x,
+        # 2000x8x200 1.21-1.29x, 3000x13x30 1.11-1.17x, 500x16x100 and
+        # 1024x16x64 1.03-1.12x; 6x4 500x48x1000 1.12-1.2x, 3000x40x100
+        # 1.09-1.25x, 377x87x72 1.06-1.12x, 2000x80x500 1.05x, 200x50x60
+        # and 150x110x120 1.02-1.05x; 128x128x128, 300x128x200, 250x96x1000
+        # and 1000x64x300 level (0.98-1.05x). From three column tiles the
+        # piece is widened again per tile and the scratch won (300x300x300
+        # 0.93-0.95x in the tile, 256x256x100 0.96-0.97x, 16384x256x64
+        # 0.93-0.96x, 3000x300x800 0.95x). With B read in f16 (WIDEN_B =
+        # False) it read mixed on one column tile (64x64x64 0.94x,
+        # 100x64x40 0.97x, 80x50x40 1.07x, 50x50x60 1.13-1.27x, 101x41x39
+        # 0.9-1.2x) and level or below on two (133x71x30 0.98-1.0x,
+        # 64x80x100 0.94-0.98x); those keep the scratch.
+        comptime if WIDEN_B and CDT == DType.float32:
+            if b_view.cols <= 2 * NR_VECS * NELTS:
+                # The B copies start on a cache line, SKIP floats into the
+                # scratch (see below).
+                var bw_len = (a_view.cols * b_view.cols + 15) // 16 * 16
+                var wscratch = Scratch((max(1, num_workers * bw_len) + SKIP) * 4)
+                var bws = wscratch.ptr.unsafe_bitcast[Float32]() + SKIP
+
+                def tworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm bws, imm bw_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
+                    _widen_band[dtype, MR, NR_VECS](
+                        worker_id, c_view, a_view, b_view, m, rows_per,
+                        bws + worker_id * bw_len, steal, bblocks, cur_a,
+                        num_workers, extra,
+                    )
+
+                fork_join(tworker, num_workers)
+                wscratch.release()
+                return
         # Each worker widens its own band of A to f32 first, so the tile's
         # A broadcasts read f32 straight from memory (see `_widen_a_into`),
         # and with WIDEN_B a private f32 copy of all of B, whose convert
