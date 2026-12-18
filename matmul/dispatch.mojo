@@ -1103,8 +1103,10 @@ def _f32_fewrow_wide_jbe(m: Int, n: Int, k: Int) -> Bool:
     2.0x, 20x500x32 1.9x, 28x500x16 1.64x, 28x986x32 1.44x, 28x986x54
     1.25x, 28x1500x54 1.22x, 24x700x96 1.12x. Wider or deeper lost
     (24x3000x54 0.92x, 31x1500x96 0.95x, 24x700x128 0.97x), and so did
-    12-16 rows (12x1500x54 0.94x, 16x1500x96 0.93x)."""
-    return 20 <= m < 32 and n >= 300 and (
+    12-16 rows (12x1500x54 0.94x, 16x1500x96 0.93x). Not at K 16 or less:
+    warm back-to-back 20x986x16 was bimodal per process on another
+    Emerald Rapids host, most processes 0.77-0.82x of the column split."""
+    return 20 <= m < 32 and n >= 300 and k > 16 and (
         (n <= 1500 and k <= 54) or (n <= 700 and k <= 96)
     )
 
