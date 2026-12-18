@@ -3,7 +3,7 @@
 from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
-from matmul.microkernel import compute_dtype
+from matmul.microkernel import RegisterTile, compute_dtype, load_a_col, load_b_row
 from matmul.nopack import _nopack_rows, _widen_a_into
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -12,11 +12,108 @@ from std.memory import stack_allocation
 from std.sys import num_physical_cores, simd_width_of, size_of
 
 
+# Rows of C from which `_ksplit_piece` copies a B slice with unaligned rows.
+comptime _ALIGN_ROWS = 192
+# Most tail columns `_widen_fused_block` takes (N = 4 vectors + 2).
+comptime _FUSE_TMAX = 2
+
+
+@no_inline
+def _widen_fused_block[
+    dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, ACC: Bool,
+    a_org: ImmOrigin, b_org: ImmOrigin,
+](
+    c: Tile[DType.float32, MutUntrackedOrigin],
+    a: Tile[dtype, a_org],
+    b: Tile[DType.float32, b_org],
+    bt: Pointer[Float32, MutUntrackedOrigin],
+    tail: Int,
+    i: Int,
+    ws: Pointer[Float32, MutUntrackedOrigin],
+):
+    """Rows [i, i+R) of the f32 partial C from A stored narrower (f16,
+    bf16): its first NR columns on the register tile and its last `tail`
+    columns (K-contiguous in bt, tail x K) as dot products, in one pass
+    over K with A widened on the way.
+
+    K is walked in chunks of two vectors. Each chunk of the R rows of A is
+    widened into a buffer of R x 2 vectors that stays in L1 (at ws, behind
+    the tail sums); the tile broadcasts from it, and the same vectors are
+    then multiplied into each row's tail sums, which live in memory (tail x
+    R x 2 vectors at ws: one load, FMA and store per vector and chunk).
+    Widening the whole R x K block first wrote and read back 49 KB per row
+    block at K = 2043, past the L1. The tail sums are the same two chains
+    per row, final reduction and scalar remainder as the separate dot
+    products of `_widen_ksplit_piece`, and the tile sees the same operands
+    in the same K order, so C is bit for bit what that path gives."""
+    comptime CDT = DType.float32
+    comptime CH = 2 * NELTS
+    comptime KU = 4 if R <= 6 else 1
+    var k = a.cols
+    var nm = c.cols - tail
+    var tile = RegisterTile[CDT, R, NR_VECS, NELTS]()
+    comptime if ACC:
+        tile.load(c.sub(i, 0))
+    for e in range(tail * R * 2):
+        (ws + e * NELTS).unsafe_store(SIMD[CDT, NELTS](0))
+    var wa = ws + _FUSE_TMAX * R * CH
+    var kc = k - k % CH
+    var p0 = 0
+    while p0 < kc:
+        comptime for r in range(R):
+            comptime for u in range(2):
+                (wa + r * CH + u * NELTS).unsafe_store(
+                    a.addr(i + r, p0 + u * NELTS).unsafe_load[width=NELTS]().cast[CDT]()
+                )
+        var u0 = 0
+        while u0 < CH:
+            comptime for z in range(KU):
+                tile.rank1_update(
+                    load_a_col[R, CDT]((wa + u0 + z).as_imm(), CH),
+                    load_b_row[NR_VECS, NELTS, CDT](b.addr(p0 + u0 + z, 0)),
+                )
+            u0 += KU
+        for t in range(tail):
+            var tb = bt + t * k + p0
+            comptime for u in range(2):
+                var tv = (tb + u * NELTS).unsafe_load[width=NELTS]()
+                comptime for r in range(R):
+                    var sp = ws + ((t * R + r) * 2 + u) * NELTS
+                    sp.unsafe_store(
+                        (wa + r * CH + u * NELTS).unsafe_load[width=NELTS]().fma(
+                            tv, sp.unsafe_load[width=NELTS]()
+                        )
+                    )
+        p0 += CH
+    for p in range(kc, k):
+        tile.rank1_update(
+            load_a_col[R, CDT](a.addr(i, p), a.stride),
+            load_b_row[NR_VECS, NELTS, CDT](b.addr(p, 0)),
+        )
+    tile.store(c.sub(i, 0))
+    for t in range(tail):
+        var tb = bt + t * k
+        for r in range(R):
+            var sp = ws + (t * R + r) * 2 * NELTS
+            var acc = (
+                sp.unsafe_load[width=NELTS]() + (sp + NELTS).unsafe_load[width=NELTS]()
+            ).reduce_add()
+            var ar = a.addr(i + r, 0)
+            for p in range(kc, k):
+                acc += ar[p].cast[CDT]() * tb[p]
+            comptime if ACC:
+                acc += c.addr(i + r, nm + t)[]
+            c.addr(i + r, nm + t)[] = acc
+
+
 @always_inline
 def _ksplit_slice[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
-](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
+](
+    c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org],
+    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin],
+):
     """One worker's K slice, in K pieces when the slice outgrows half the L2.
 
     With many row blocks and a slice past the L2, every block would stream
@@ -28,7 +125,12 @@ def _ksplit_slice[
     all of the L2 already thrashed it once A's rows and C joined it: f32
     1000x176x10000 (1.76 MB per core) ran at 200 GFLOPS, 1.64-1.71x in
     pieces, 1000x96x20000 1.78-1.86x, 577x98x19836 1.72-1.77x, 1000x120x12000
-    (1.44 MB) 1.33x, 1000x128x10000 (1.28 MB) 1.2x."""
+    (1.44 MB) 1.33x, 1000x128x10000 (1.28 MB) 1.2x. A slice of one tile width
+    (N <= 64 in f32) has no column chunks to take, and used to sweep its
+    half to whole L2 of B once per row block: in pieces 1000x64x20000 (1.28
+    MB per core) 1.13x, 1000x64x26000 1.28x, 1000x64x32000 1.5-1.6x,
+    400x48x36000 1.56x; on one core 3106x64x8172 1.57x, 1000x64x6500 1.33x,
+    1000x64x5000 level."""
     comptime elem = size_of[Scalar[dtype]]()
     comptime VW = NR_VECS * NELTS
     var l2 = l2_cache_size()
@@ -38,21 +140,71 @@ def _ksplit_slice[
         var nc = ceildiv(b.cols, cw)
         var kp = max(64, (l2 // (2 * b.cols * elem)) // 64 * 64)
         var np = ceildiv(b.rows, kp)
-        if (np - 1) * 2 * b.cols < (nc - 1) * b.rows:
+        # Not with one to three tail columns past a vector: their dot
+        # products would be summed per piece (other bits), and f32
+        # 300x49x20000 read 0.88x in pieces.
+        var tail = b.cols % NELTS
+        var dots = b.cols > NELTS and 1 <= tail <= 3
+        if (nc == 1 and not dots) or (np - 1) * 2 * b.cols < (nc - 1) * b.rows:
             for p0 in range(0, b.rows, kp):
                 var kw = min(kp, b.rows - p0)
                 var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
                 var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
                 if p0 == 0:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq)
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk)
                 else:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq)
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk)
             return
-    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b)
+    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, bpk)
 
 
 @always_inline
 def _ksplit_piece[
+    dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
+](
+    c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org],
+    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin],
+):
+    """`_ksplit_run` over B as it is, or over a copy of the slice whose rows
+    start on a cache line.
+
+    B rows that do not start on a cache line (N = 65: a row every 260
+    bytes) make most of the tile's four B loads per K step straddle two
+    lines. From _ALIGN_ROWS rows of C a slice of at most half the L2 is
+    first copied to bpk with every row on a line (the row stride rounded up
+    to whole vectors). The copy costs about two tile passes over the slice
+    (f32 6x65x8172 0.44x, 64x65x4096 0.94x with it), and from there it pays:
+    128x65x4096 1.02x, 300x65x8000 1.05-1.07x, 3106x65x8172 1.10-1.16x
+    (1.08-1.10x on one core), 1000x65x12000 1.08-1.12x."""
+    comptime elem = size_of[Scalar[dtype]]()
+    comptime if dtype == cdtype:
+        var l2 = l2_cache_size()
+        if (
+            a.rows >= _ALIGN_ROWS and b.cols >= NELTS
+            and (b.stride * elem % 64 != 0 or Int(b.ptr) % 64 != 0)
+            and (l2 <= 0 or 2 * b.rows * b.cols * elem <= l2)
+        ):
+            var ns = (b.cols + NELTS - 1) // NELTS * NELTS
+            var last = b.cols - NELTS
+            for p in range(b.rows):
+                var src = b.addr(p, 0)
+                var dst = bpk + p * ns
+                var j = 0
+                while j + NELTS <= b.cols:
+                    (dst + j).unsafe_store((src + j).unsafe_load[width=NELTS]())
+                    j += NELTS
+                # The row's last columns, as one vector that ends with it.
+                (dst + last).unsafe_store((src + last).unsafe_load[width=NELTS]())
+            _ksplit_run[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](
+                c, a, Tile(bpk.as_imm(), b.rows, b.cols, ns)
+            )
+            return
+    _ksplit_run[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](c, a, b)
+
+
+@always_inline
+def _ksplit_run[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
 ](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
@@ -157,37 +309,66 @@ def ksplit_gemm[
     # all, which writes C itself) owns a nonempty slice.
     var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
     var mn = m * n
-    var scratch = Scratch(max(1, (nw - 1) * mn) * size_of[Scalar[dtype]]())
+    # The partials, then per worker room for its B slice with aligned rows
+    # (`_ksplit_piece`), each a whole number of cache lines.
+    var steps = ceildiv(k, 64)
+    var p_len = (max(1, (nw - 1) * mn) + NELTS - 1) // NELTS * NELTS
+    var b_len = 0
+    if m >= _ALIGN_ROWS:
+        # Only a slice or K piece of at most half the L2 is copied.
+        var b_rows = ceildiv(steps, nw) * 64
+        var l2 = l2_cache_size()
+        if l2 > 0:
+            b_rows = min(b_rows, l2 // (2 * n * size_of[Scalar[dtype]]()))
+        b_len = b_rows * ((n + NELTS - 1) // NELTS * NELTS)
+    var scratch = Scratch((p_len + nw * b_len) * size_of[Scalar[dtype]]())
     var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+    var bpks = parts + p_len
 
-    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm parts, imm m, imm n, imm k, imm nw, imm mn}:
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm parts, imm m, imm n, imm k, imm nw, imm mn, imm bpks, imm b_len, imm steps}:
         # K slices on 64-element boundaries so each A row slice starts on a
         # cache line when A's rows do.
-        var steps = ceildiv(k, 64)
         var k0 = min(k, ((wid * steps) // nw) * 64)
         var k1 = min(k, (((wid + 1) * steps) // nw) * 64)
         var aw = Tile(a_view.ptr + k0, m, k1 - k0, a_view.stride)
         var bw = Tile(b_view.addr(k0, 0), k1 - k0, n, b_view.stride)
         if wid == 0:
-            _ksplit_slice[dtype, CDT, MR, NR_VECS, NELTS](c_view, aw, bw)
+            _ksplit_slice[dtype, CDT, MR, NR_VECS, NELTS](
+                c_view, aw, bw, bpks + wid * b_len
+            )
         else:
             _ksplit_slice[dtype, CDT, MR, NR_VECS, NELTS](
-                Tile(parts + (wid - 1) * mn, m, n, n), aw, bw
+                Tile(parts + (wid - 1) * mn, m, n, n), aw, bw, bpks + wid * b_len
             )
 
     fork_join(worker, nw)
 
-    # Sum the partials into C row by row (C is m x n with stride n).
-    for w in range(1, nw):
-        var src = parts + (w - 1) * mn
-        var e = 0
-        while e + NELTS <= mn:
+    # C += the partials, in worker order for each element; from 64K
+    # elements of C the cores share the sum in whole cache lines (one core
+    # reading every partial took 2.5% of f32 3106x65x8172).
+    var lines = ceildiv(mn, NELTS)
+    var rw = nw if mn >= (1 << 16) else 1
+
+    def reduce(rid: Int) {imm c_view, imm parts, imm mn, imm nw, imm lines, imm rw}:
+        var e = ((rid * lines) // rw) * NELTS
+        var hi = min(mn, (((rid + 1) * lines) // rw) * NELTS)
+        while e + NELTS <= hi:
             var v = (c_view.ptr + e).unsafe_load[width=NELTS]()
-            (c_view.ptr + e).unsafe_store(v + (src + e).unsafe_load[width=NELTS]())
+            for w in range(1, nw):
+                v += (parts + (w - 1) * mn + e).unsafe_load[width=NELTS]()
+            (c_view.ptr + e).unsafe_store(v)
             e += NELTS
-        while e < mn:
-            c_view.ptr[e] = c_view.ptr[e] + src[e]
+        while e < hi:
+            var sv = c_view.ptr[e]
+            for w in range(1, nw):
+                sv += parts[(w - 1) * mn + e]
+            c_view.ptr[e] = sv
             e += 1
+
+    if rw == 1:
+        reduce(0)
+    else:
+        fork_join(reduce, rw)
     scratch.release()
 
 
@@ -223,6 +404,40 @@ def _widen_ksplit_piece[
     at cp (m x n) gets A's columns times B's rows there, added in when ACC."""
     comptime CDT = DType.float32
     comptime NELTS = simd_width_of[CDT]()
+    comptime NR = NR_VECS * NELTS
+    comptime TAIL_ELEMS = 8192
+    var tc = stack_allocation[TAIL_ELEMS, Float32, alignment=64]()
+    if NR <= n <= NR + _FUSE_TMAX and (n - NR) * kw <= TAIL_ELEMS:
+        # N of one tile width plus at most two columns (f16
+        # 3106x65x8172 1.22-1.27x, 1.3x on one core; 3106x64x8172 1.10x,
+        # 300x66x8000 1.14x, 18x65x8172 1.11x, 64x66x4096 1.09x): B's
+        # first NR columns are widened to rows of NR, each on a cache
+        # line (N = 65 as dense rows of 65 put most B loads across two
+        # lines), the tail columns to K-contiguous runs, and A is
+        # widened inside the tile loop (`_widen_fused_block`).
+        var ft = n - NR
+        var ws = stack_allocation[
+            (_FUSE_TMAX + 1) * MR * 2 * NELTS, Float32, alignment=64
+        ]()
+        for p in range(kw):
+            var src = b_view.addr(k0 + p, 0)
+            comptime for v in range(NR_VECS):
+                (bp + p * NR + v * NELTS).unsafe_store(
+                    (src + v * NELTS).unsafe_load[width=NELTS]().cast[CDT]()
+                )
+            for t in range(ft):
+                tc[t * kw + p] = src[NR + t].cast[CDT]()
+        var af = Tile(a_view.ptr + k0, m, kw, a_view.stride)
+        var cf = Tile(cp, m, n, n)
+        var bf = Tile(bp.as_imm(), kw, NR, NR)
+        for i in range(0, m, MR):
+            var r = min(MR, m - i)
+            comptime for t in range(1, MR + 1):
+                if r == t:
+                    _widen_fused_block[dtype, t, NR_VECS, NELTS, ACC](
+                        cf, af, bf, tc, ft, i, ws
+                    )
+        return
     # The B slice, widened (kw x n, dense).
     var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
     _widen_rows(bsrc, 0, kw, bp)
@@ -234,11 +449,9 @@ def _widen_ksplit_piece[
     # products of each widened A row against a K-contiguous copy of the
     # tail column instead (f16 3106x65x8172 ran at the speed of N = 80).
     var tail = n % NELTS
-    comptime TAIL_ELEMS = 8192
     if not (n > NELTS and 1 <= tail <= 2 and tail * kw <= TAIL_ELEMS):
         tail = 0
     var nm = n - tail
-    var tc = stack_allocation[TAIL_ELEMS, Float32, alignment=64]()
     for t in range(tail):
         for p in range(kw):
             tc[t * kw + p] = bp[p * n + nm + t]

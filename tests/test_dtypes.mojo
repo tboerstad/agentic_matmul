@@ -289,6 +289,8 @@ def main() raises:
     check[DType.float32](64, 65, 8000, 1e-3)    # f32 K split, one column past a vector: tail as dot products
     check[DType.float64](500, 33, 8000, 1e-9)   # f64 K split, one tail column
     check[DType.float32](40, 130, 6000, 1e-3)   # f32 K split, two tail columns
+    check[DType.float32](256, 65, 6000, 1e-3)   # f32 K split, 192+ rows, misaligned B rows: aligned B copy
+    check[DType.float32](256, 64, 20000, 2e-3)  # f32 K split, N one tile, slice past half the L2: K pieces
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](80, 31, 3001, 0.02)   # AMX: 3 row blocks split M, ragged panel masked pack
     check[DType.bfloat16](70, 47, 1000, 0.02)   # AMX: ragged second panel, odd K
@@ -410,6 +412,7 @@ def main() raises:
     check[DType.float16](1000, 12, 1000, f16_amx_tol(1000)) # 12x1 WIDEN, K pieces across 1000
     check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # N <= 16 widened 12x1, half vector
     check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
+    check[DType.float16](200, 65, 6000, f16_amx_tol(6000)) # widen K split, N 64-66: fused block (A widened per 32 K steps, tail dots fused)
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
     check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N 17-24: zy tile on widened A and B, ragged row band
