@@ -399,12 +399,16 @@ def main() raises:
     check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N: zy tile, A widened 32 K-steps at a time
     check[DType.float16](301, 37, 1001, f16_amx_tol(1001)) # same, 9-row two-and-a-half tile, ragged K pieces
     check[DType.float16](13, 777, 33, f16_amx_tol(33))     # tiny few rows: column split on widened A
+    check[DType.float16](18, 3012, 26, f16_amx_tol(26))    # few rows wide N, warm: column tiles, B widened once per tile
+    check[DType.float16](16, 2000, 64, f16_amx_tol(64))    # same, rows MR divides (blocks of MR - 1)
     check[DType.float16](25, 401, 41, f16_amx_tol(41))     # same, ragged
     check[DType.float16](37, 13, 100, f16_amx_tol(100))    # tiny, N <= 16: serial 12x1 on widened A, ragged rows
     check[DType.float16](3, 16, 4001, f16_amx_tol(4001))   # same, few rows deep K
     check[DType.float16](500, 16, 100, f16_amx_tol(100))   # N <= 16: widened 12x1 tile
     check[DType.float16](3001, 13, 30, f16_amx_tol(30))    # same, ragged N and rows
-    check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # same, half vector
+    check[DType.float16](377, 87, 72, f16_amx_tol(72))     # 6x4 WIDEN, N <= 2 column tiles: A widened 32 K-steps per tile
+    check[DType.float16](1000, 12, 1000, f16_amx_tol(1000)) # 12x1 WIDEN, K pieces across 1000
+    check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # N <= 16 widened 12x1, half vector
     check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
