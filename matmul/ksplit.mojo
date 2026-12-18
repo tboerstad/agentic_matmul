@@ -4,7 +4,7 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.microkernel import RegisterTile, compute_dtype, load_a_col, load_b_row
-from matmul.nopack import _nopack_rows, _widen_a_into
+from matmul.nopack import _nopack_rows, _widen_a_into, _widen_rows_lined
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
@@ -389,6 +389,7 @@ def _widen_rows[
 @always_inline
 def _widen_ksplit_piece[
     MR: Int, NR_VECS: Int, ACC: Bool, dtype: DType, a_org: ImmOrigin, b_org: ImmOrigin,
+    ALW: Bool = True,
 ](
     a_view: Tile[dtype, a_org],
     b_view: Tile[dtype, b_org],
@@ -440,10 +441,21 @@ def _widen_ksplit_piece[
         return
     # The B slice, widened (kw x n, dense).
     var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
-    _widen_rows(bsrc, 0, kw, bp)
+    # Each row of the copy on a cache line (a row stride of whole vectors;
+    # dense rows of N floats put most of the tile's B loads across two
+    # lines). f16, Emerald Rapids, 4 cores, warm, in one binary against the
+    # dense copy: 200x190x3000 1.11-1.15x, 300x85x8000 1.07-1.13x,
+    # 400x100x8000 1.03-1.10x, 3106x85x8172 1.06-1.09x; 300x96x8000 (whole
+    # vectors: the dense copy as before) level. Same values in the same
+    # order: C is bit for bit the same.
+    var bs = ((n + NELTS - 1) // NELTS * NELTS) if ALW else n
+    if bs == n:
+        _widen_rows(bsrc, 0, kw, bp)
+    else:
+        _widen_rows_lined(bsrc, kw, bp, bs)
     var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
     var ct = Tile(cp, m, n, n)
-    var bt = Tile(bp.as_imm(), kw, n, n)
+    var bt = Tile(bp.as_imm(), kw, n, bs)
     # One or two columns past a whole vector (N = 65) would cost the
     # tile a full masked vector per row and K step: they go through dot
     # products of each widened A row against a K-contiguous copy of the
@@ -454,9 +466,9 @@ def _widen_ksplit_piece[
     var nm = n - tail
     for t in range(tail):
         for p in range(kw):
-            tc[t * kw + p] = bp[p * n + nm + t]
+            tc[t * kw + p] = bp[p * bs + nm + t]
     var cm = Tile(cp, m, nm, n)
-    var bm = Tile(bp.as_imm(), kw, nm, n)
+    var bm = Tile(bp.as_imm(), kw, nm, bs)
     for i in range(0, m, MR):
         var r = min(MR, m - i)
         _widen_rows(asrc, i, r, ap)
@@ -490,7 +502,7 @@ def _widen_ksplit_piece[
 
 
 def widen_ksplit_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int
+    dtype: DType, MR: Int, NR_VECS: Int, ALW: Bool = True
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """`ksplit_gemm` for a storage dtype narrower than f32 (f16, bf16): each
     worker widens its K slice of B to f32 once, then widens A one MR-row
@@ -524,7 +536,7 @@ def widen_ksplit_gemm[
     # Per worker: an f32 partial C (m x n), the f32 B slice (kmax x n), and
     # one f32 A block (MR x kmax), each rounded to a whole cache line.
     var c_len = (mn + 15) // 16 * 16
-    var b_len = (kp * n + 15) // 16 * 16
+    var b_len = kp * ((n + 15) // 16 * 16)
     var a_len = (MR * kp + 15) // 16 * 16
     var per = c_len + b_len + a_len
     var scratch = Scratch(nw * per * 4)
@@ -540,9 +552,9 @@ def widen_ksplit_gemm[
         while p0 < k1:
             var kw = min(kp, k1 - p0)
             if p0 == k0:
-                _widen_ksplit_piece[MR, NR_VECS, False](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+                _widen_ksplit_piece[MR, NR_VECS, False, ALW=ALW](a_view, b_view, cp, bp, ap, m, n, p0, kw)
             else:
-                _widen_ksplit_piece[MR, NR_VECS, True](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+                _widen_ksplit_piece[MR, NR_VECS, True, ALW=ALW](a_view, b_view, cp, bp, ap, m, n, p0, kw)
             p0 += kw
 
     fork_join(worker, nw)

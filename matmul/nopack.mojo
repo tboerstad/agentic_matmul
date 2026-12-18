@@ -8,6 +8,7 @@ per-block routine, `_nopack_rows`; only the driver differs (a plain loop vs
 paths.
 """
 
+from matmul.cpu_cache import l2_cache_size
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from matmul.microkernel import (
@@ -200,6 +201,39 @@ def _widen_a_into[
                 masked_load[W](s + j, mask, SIMD[dtype, W](0)).cast[DType.float32](),
                 d + j,
                 mask,
+            )
+
+
+@always_inline
+def _widen_rows_lined[
+    dtype: DType, a_org: ImmOrigin
+](
+    a: Tile[dtype, a_org],
+    rows: Int,
+    dst: Pointer[Float32, MutUntrackedOrigin],
+    ds: Int,
+):
+    """Rows [0, rows) of `a` widened to f32 with row r at dst + r * ds, ds
+    a whole number of 16-float vectors of at least a.cols: every row of the
+    copy starts on a cache line when dst does. The lanes past a row's last
+    column are stored as zero."""
+    comptime W = 16
+    var cols = a.cols
+    var full = cols - cols % W
+    var lane = SIMD[DType.int32, W]()
+    comptime for e in range(W):
+        lane[e] = Int32(e)
+    var mask = lane.lt(SIMD[DType.int32, W](Int32(cols - full)))
+    for r in range(rows):
+        var s = a.row(r)
+        var d = dst + r * ds
+        var j = 0
+        while j < full:
+            (d + j).unsafe_store((s + j).unsafe_load[width=W]().cast[DType.float32]())
+            j += W
+        if full < cols:
+            (d + full).unsafe_store(
+                masked_load[W](s + full, mask, SIMD[dtype, W](0)).cast[DType.float32]()
             )
 
 
@@ -436,6 +470,8 @@ comptime _HEAD_FLOPS = 80000
 # 1040, 1.05-1.08x at 2064, the same at 4112 and 8208 (one line: 1.006x);
 # 229x24x167 1.05x, 200x50x60 1.06-1.07x, 56x126x176 1.01x.
 comptime _WORKER_GAP = 2064
+# Rows per worker from which `nopack_gemm` copies a B with unaligned rows.
+comptime _ALIGN_BAND_ROWS = 160
 
 
 @always_inline
@@ -475,6 +511,7 @@ def _widen_band[
     cur_a: Pointer[Atomic[Int64], cur_org],
     num_workers: Int,
     extra: Int,
+    bs: Int,
 ):
     """One worker of `nopack_gemm`'s WIDEN path with A widened inside the
     tile: all of B widened into the worker's private f32 copy at bp, then
@@ -483,9 +520,12 @@ def _widen_band[
     the same split as the other paths of `nopack_gemm`)."""
     var k = a_view.cols
     var n = b_view.cols
-    var bt = Tile(bp.as_imm(), k, n, n)
+    var bt = Tile(bp.as_imm(), k, n, bs)
     if steal:
-        _widen_a_into(b_view, 0, k, bp)
+        if bs == n:
+            _widen_a_into(b_view, 0, k, bp)
+        else:
+            _widen_rows_lined(b_view, k, bp, bs)
         for vv in range(num_workers):
             var v = (worker_id + vv) % num_workers
             var v0 = v * rows_per
@@ -503,7 +543,10 @@ def _widen_band[
     var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
     if i1 <= i0:
         return
-    _widen_a_into(b_view, 0, k, bp)
+    if bs == n:
+        _widen_a_into(b_view, 0, k, bp)
+    else:
+        _widen_rows_lined(b_view, k, bp, bs)
     for i in range(i0, i1, MR):
         _nopack_rows_w[dtype, MR, NR_VECS](
             c_view, a_view, bt, i, min(MR, i1 - i)
@@ -514,9 +557,14 @@ def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
     STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS, SKIP: Int = 0,
-    GAP: Int = _WORKER_GAP,
+    GAP: Int = _WORKER_GAP, ALW: Bool = True, ALB: Int = _ALIGN_BAND_ROWS,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
+
+    ALB: rows per worker from which a native-dtype B with unaligned rows is
+    copied per worker to rows on cache lines (0: never). ALW: the widened
+    f32 copy of B (WIDEN) gets a row stride of whole vectors, so its rows
+    start on cache lines too.
 
     Built for two regimes the N-parallel packed kernel handles badly:
 
@@ -547,7 +595,7 @@ def nopack_gemm[
         # 64x80x100 1.19x, 100x100x1000 1.24x, 110x200x300 1.25x,
         # 56x126x176 1.12x; a 2.6 MB copy at 18 rows lost 0.41x).
         if num_workers == 1 and m >= 33 and a_view.cols * b_view.cols * 4 <= (1 << 20):
-            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True, SKIP=SKIP](c, a, b)
+            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True, SKIP=SKIP, ALW=ALW](c, a, b)
             return
     var rows_per = ceildiv(m, num_workers)
     # f16 / bf16 read in place (no WIDEN) run several times slower per
@@ -600,15 +648,16 @@ def nopack_gemm[
                 # scratch (see below).
                 # GAP floats between one worker's copy and the next (see
                 # `_WORKER_GAP`).
-                var bw_len = (a_view.cols * b_view.cols + 15) // 16 * 16 + GAP
+                var bsl = ((b_view.cols + 15) // 16 * 16) if ALW else b_view.cols
+                var bw_len = (a_view.cols * bsl + 15) // 16 * 16 + GAP
                 var wscratch = Scratch((max(1, num_workers * bw_len) + SKIP) * 4)
                 var bws = wscratch.ptr.unsafe_bitcast[Float32]() + SKIP
 
-                def tworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm bws, imm bw_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
+                def tworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm bws, imm bw_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra, imm bsl}:
                     _widen_band[dtype, MR, NR_VECS](
                         worker_id, c_view, a_view, b_view, m, rows_per,
                         bws + worker_id * bw_len, steal, bblocks, cur_a,
-                        num_workers, extra,
+                        num_workers, extra, bsl,
                     )
 
                 fork_join(tworker, num_workers)
@@ -620,7 +669,15 @@ def nopack_gemm[
         # then runs once per element instead of once per row block.
         var k = a_view.cols
         var n = b_view.cols
-        var b_len = (k * n + 15) // 16 * 16 + GAP if WIDEN_B else 0
+        # The f32 copy of B with every row on a cache line (a row stride
+        # of whole vectors): as dense rows of N floats most of the tile's B
+        # loads straddled two lines. The copy is made either way, so this
+        # is free. f16, Emerald Rapids, 4 cores, warm, in one binary against
+        # the dense copy: 653x238x84 1.08-1.12x, 1000x100x300 1.11-1.12x,
+        # 427x148x965 1.07-1.10x, 377x87x72 1.01-1.04x; N of whole vectors
+        # keeps the dense copy (400x96x300, 1000x64x200 level).
+        var bs = ((n + 15) // 16 * 16) if ALW else n
+        var b_len = (k * bs + 15) // 16 * 16 + GAP if WIDEN_B else 0
         # The B copies start on a cache line: right behind an A of m*k
         # floats they could sit half a line off, and every 64-byte B load of
         # the tile then straddled two lines.
@@ -636,13 +693,16 @@ def nopack_gemm[
         var aw = scratch.ptr.unsafe_bitcast[Float32]() + SKIP
         var bw0 = aw + a_len + num_workers * gap
 
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra, imm gap}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra, imm gap, imm bs}:
             if steal:
                 # A widened one block at a time, by whoever runs the block.
                 var at = Tile(aw.as_imm(), m, k, k)
                 var bp = bw0 + worker_id * b_len
                 comptime if WIDEN_B:
-                    _widen_a_into(b_view, 0, k, bp)
+                    if bs == n:
+                        _widen_a_into(b_view, 0, k, bp)
+                    else:
+                        _widen_rows_lined(b_view, k, bp, bs)
                 for vv in range(num_workers):
                     var v = (worker_id + vv) % num_workers
                     var v0 = v * rows_per
@@ -658,7 +718,7 @@ def nopack_gemm[
                             _nopack_rows[
                                 dtype, CDT, MR, NR_VECS, NELTS,
                                 ADT=DType.float32, BDT=DType.float32,
-                            ](c_view, at, Tile(bp.as_imm(), k, n, n), i, r)
+                            ](c_view, at, Tile(bp.as_imm(), k, n, bs), i, r)
                         else:
                             _nopack_rows[
                                 dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
@@ -674,8 +734,11 @@ def nopack_gemm[
             comptime if WIDEN_B:
                 var at = Tile(awg.as_imm(), m, k, k)
                 var bp = bw0 + worker_id * b_len
-                _widen_a_into(b_view, 0, k, bp)
-                var bt = Tile(bp.as_imm(), k, n, n)
+                if bs == n:
+                    _widen_a_into(b_view, 0, k, bp)
+                else:
+                    _widen_rows_lined(b_view, k, bp, bs)
+                var bt = Tile(bp.as_imm(), k, n, bs)
                 for i in range(i0, i1, MR):
                     _widen_a_into(a_view, i, min(MR, i1 - i), awg + i * k)
                     _nopack_rows[
@@ -701,6 +764,77 @@ def nopack_gemm[
         fork_join(wworker, num_workers)
         scratch.release()
         return
+
+    # B rows that do not start on a cache line (N * elem % 64 != 0) make
+    # most of the tile's B loads straddle two lines: with every load split
+    # and none crossing a page the 6x4 f32 tile ran 0.85-0.89x (400x87x72,
+    # 700x148x200), and with B's rows padded to a line 1.05-1.17x. From ALB
+    # rows per worker each worker first copies B to rows that start on a
+    # line and runs its band over the copy, as `_ksplit_piece` does for a K
+    # slice. Emerald Rapids, 4 cores, warm, in one binary against ALB = 0
+    # (f32): 800x90x200 1.07-1.11x, 700x250x250 1.10-1.11x, 2000x70x500
+    # 1.09-1.11x, 1000x100x300 1.07-1.10x, 1000x250x500 1.07-1.10x,
+    # 653x238x84 1.06-1.07x, 800x65x1000 1.06-1.07x, 3000x65x100 1.04-1.07x;
+    # f64 2000x70x500 1.15x, 2000x50x500 1.10x, 653x238x84 1.07-1.10x. The
+    # copy is a pass over B per worker, so under 160 rows per worker it only
+    # broke even (427x148x965 0.99-1.01x, 377x87x72 1.0x with it), a copy
+    # past a quarter of the L2 lost (1000x300x800, 973 KB, 0.94x), and so
+    # did K under 64 or an N under one full tile, where the tile has little
+    # to gain (640x100x30 0.94x, 640x20x100 0.97x, 640x33x200 0.98x,
+    # 640x47x65 level). Same operands in the same order: C is bit for bit
+    # the same.
+    comptime if ALB > 0 and KC == 0 and CDT == dtype:
+        comptime elem = size_of[Scalar[dtype]]()
+        var kk = a_view.cols
+        var nn = c_view.cols
+        var nsb = (nn + NELTS - 1) // NELTS * NELTS
+        if (
+            rows_per >= ALB and nn >= NR_VECS * NELTS and kk >= 64
+            and (b_view.stride * elem % 64 != 0 or Int(b_view.ptr) % 64 != 0)
+            and 4 * kk * nsb * elem <= (l2_cache_size() if l2_cache_size() > 0 else (2 << 20))
+        ):
+            var cb_len = kk * nsb + (GAP + NELTS - 1) // NELTS * NELTS
+            var cscratch = Scratch(num_workers * cb_len * elem)
+            var cbs = cscratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+
+            def aworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra, imm cbs, imm cb_len, imm kk, imm nn, imm nsb}:
+                var bq = cbs + worker_id * cb_len
+                # Whole vectors, then the row's last columns as one vector
+                # that ends with it.
+                var last = nn - NELTS
+                for p in range(kk):
+                    var src = b_view.addr(p, 0)
+                    var dst = bq + p * nsb
+                    var j = 0
+                    while j + NELTS <= nn:
+                        (dst + j).unsafe_store((src + j).unsafe_load[width=NELTS]())
+                        j += NELTS
+                    (dst + last).unsafe_store((src + last).unsafe_load[width=NELTS]())
+                var bt = Tile(bq.as_imm(), kk, nn, nsb)
+                if steal:
+                    for vv in range(num_workers):
+                        var v = (worker_id + vv) % num_workers
+                        var v0 = v * rows_per
+                        var v1 = min(m, v0 + rows_per)
+                        while True:
+                            var blk = Int((cur_a + v * 8)[].fetch_add(1))
+                            var i = v0 + blk * MR
+                            if blk >= bblocks or i >= v1:
+                                break
+                            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                                c_view, a_view, bt, i, min(MR, v1 - i)
+                            )
+                    return
+                var i0 = _band_lo(worker_id, m, num_workers, extra)
+                var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
+                for i in range(i0, i1, MR):
+                    _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
+                        c_view, a_view, bt, i, min(MR, i1 - i)
+                    )
+
+            fork_join(aworker, num_workers)
+            cscratch.release()
+            return
 
     def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
         comptime if KC == 0:
