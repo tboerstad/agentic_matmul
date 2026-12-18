@@ -767,10 +767,70 @@ def _ncols_colsweep[
             _nopack_block_tail[dtype, cdtype, RT, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb * R, j)
 
 
+comptime _NCOLS_WB_K = 160
+
+
+@no_inline
+def _ncols_colsweep_w[
+    dtype: DType, cdtype: DType, R: Int, RT: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ADT: DType = dtype, BDT: DType = dtype,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
+    nb: Int,
+):
+    """`_ncols_colsweep` for f16 B read in place on a widened A: one row
+    block of a column tile (the short last block when there is one) converts
+    the tile's K x NR piece of B as it uses it and stores the f32 rows on
+    the stack, and the other blocks, run after it, read that copy from L1. The convert (two FMA-port uops per vector, 6 of a K
+    step's 24-30 on the 8x3 tile) then runs once per tile instead of once
+    per row block, and B comes from L2 once. Emerald Rapids, 4 cores, warm,
+    against the row sweep: 18x3012x26 1.11-1.13x, 28x986x54 1.10-1.16x,
+    12x5233x19 1.01-1.10x, 20x2000x60 1.11-1.12x, 24x2000x40 1.08-1.10x,
+    16x3000x64 1.09x, 24x4000x16 1.06-1.14x. Widening the piece in a pass
+    of its own ahead of the blocks read mixed (0.81-1.10x). Same K order
+    per element, so the result is unchanged. K <= _NCOLS_WB_K (the copy is
+    K * NR floats: 30 KB at 160)."""
+    comptime NR = NR_VECS * NELTS
+    var n = c.cols
+    var k = a.cols
+    var m = a.rows
+    var buf = stack_allocation[_NCOLS_WB_K * NR, Scalar[cdtype], alignment=64]()
+    # The converting block is the short one when there is one: an 8-row
+    # tile that also stores the widened rows spilled registers.
+    comptime R0 = RT if RT > 0 else R
+    comptime I0 = 0 if RT > 0 else 1
+    var j = 0
+    while j + NR <= n:
+        var first = RegisterTile[cdtype, R0, NR_VECS, NELTS]()
+        for p in range(k):
+            var bv = load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j))
+            first.rank1_update(load_a_col[R0, cdtype](a.addr(m - R0, p), a.stride), bv)
+            comptime for v in range(NR_VECS):
+                (buf + p * NR + v * NELTS).unsafe_store(bv[v])
+        first.store(c.sub(m - R0, j))
+        for ib in range(nb - I0):
+            var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            for p in range(k):
+                tile.rank1_update(
+                    load_a_col[R, cdtype](a.addr(ib * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype]((buf + p * NR).as_imm()),
+                )
+            tile.store(c.sub(ib * R, j))
+        j += NR
+    if j < n:
+        for ib in range(nb):
+            _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, ib * R, j)
+        comptime if RT > 0:
+            _nopack_block_tail[dtype, cdtype, RT, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb * R, j)
+
+
 @always_inline
 def _ncols_band[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, COLS: Bool = True, ADT: DType = dtype, BDT: DType = dtype,
+    WB: Bool = False,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -782,6 +842,29 @@ def _ncols_band[
     left) and go column tile by column tile (`_ncols_colsweep`) while a
     tile's piece of B fits L1."""
     var m = a.rows
+    comptime if WB:
+        # f16 B under a widened A. Rows that MR divides go in blocks of at
+        # most MR - 1 here (16 rows as 4 + 6 + 6), so that the converting
+        # block is never an MR-row tile. Under K = 36 only when the band's
+        # B is past 32 KB (10x1500x30, 23 KB, 0.91x): with B resident in L1 the row sweep re-converts
+        # it at no cache cost and read level or ahead (12x1000x24 0.90x,
+        # 22x1000x30 0.95x on the column order).
+        var k = a.cols
+        if (
+            m > MR
+            and k <= _NCOLS_WB_K
+            and (k >= 36 or k * c.cols * size_of[Scalar[BDT]]() >= 32768)
+        ):
+            var cap = MR if m % MR != 0 else MR - 1
+            var rb = ceildiv(m, ceildiv(m, cap))
+            var nb = m // rb
+            var rt = m - nb * rb
+            comptime for t in range(2, MR + 1):
+                if rb == t:
+                    comptime for u in range(t):
+                        if rt == u:
+                            _ncols_colsweep_w[dtype, cdtype, t, u, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb)
+            return
     comptime if COLS:
         # Only while a tile's K x NR piece of B fits L1 (32 KB): past that
         # every block reads it from L2 in either order (12x2000x400 0.97x).
@@ -805,7 +888,7 @@ def _ncols_band[
 
 def nopack_ncols_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
-    WIDEN: Bool = False, COLS: Bool = True,
+    WIDEN: Bool = False, COLS: Bool = True, WB: Bool = True,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
     band of C's columns, in whole vectors, and runs the M-row register tile
@@ -831,6 +914,27 @@ def nopack_ncols_gemm[
         var scratch = Scratch(max(1, nw * per) * 4)
         var aw0 = scratch.ptr.unsafe_bitcast[Float32]()
 
+        # Warm pool only, as for f32's column-tile order below: one call per
+        # 20 ms read 0.90-0.93x at 2000 columns (24x2000x40, 22x2000x30).
+        # Asked only where `_ncols_band` would take that order.
+        var wb_ok = WB and m > MR and k <= _NCOLS_WB_K and (
+            k >= 36 or k * ((vecs // nw) * NELTS) * size_of[Scalar[dtype]]() >= 32768
+        ) and pool_warm_peek()
+
+        def wworker_wb(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm per, imm aw0}:
+            var j0 = min(n, ((wid * vecs) // nw) * NELTS)
+            var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
+            if j1 <= j0:
+                return
+            var ap = aw0 + wid * per
+            _widen_a_into(a_view, 0, m, ap)
+            var at = Tile(ap.as_imm(), m, k, k)
+            var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
+            var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
+            # Column tile by column tile with B widened once per tile
+            # (`_ncols_colsweep_w`).
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False, ADT=DType.float32, WB=True](cw, at, bw)
+
         def wworker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm vecs, imm nw, imm per, imm aw0}:
             var j0 = min(n, ((wid * vecs) // nw) * NELTS)
             var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
@@ -841,11 +945,17 @@ def nopack_ncols_gemm[
             var at = Tile(ap.as_imm(), m, k, k)
             var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
             var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
-            # f16 read level on the column-tile order (24x4000x16 0.97x):
-            # the widened path keeps the row-block sweep.
-            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False, ADT=DType.float32](cw, at, bw)
+            # f16 read level on the plain column-tile order (24x4000x16
+            # 0.97x): the widened path keeps the row-block sweep unless
+            # `wb_ok` (`wworker_wb`, a closure of its own so that this one
+            # keeps its size: one worker with both read 0.91-0.95x on
+            # untouched few-row calls).
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False, ADT=DType.float32, WB=False](cw, at, bw)
 
-        fork_join(wworker, nw)
+        if wb_ok:
+            fork_join(wworker_wb, nw)
+        else:
+            fork_join(wworker, nw)
         scratch.release()
         return
 

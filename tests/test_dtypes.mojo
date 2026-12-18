@@ -399,6 +399,8 @@ def main() raises:
     check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N: zy tile, A widened 32 K-steps at a time
     check[DType.float16](301, 37, 1001, f16_amx_tol(1001)) # same, 9-row two-and-a-half tile, ragged K pieces
     check[DType.float16](13, 777, 33, f16_amx_tol(33))     # tiny few rows: column split on widened A
+    check[DType.float16](18, 3012, 26, f16_amx_tol(26))    # few rows wide N, warm: column tiles, B widened once per tile
+    check[DType.float16](16, 2000, 64, f16_amx_tol(64))    # same, rows MR divides (blocks of MR - 1)
     check[DType.float16](25, 401, 41, f16_amx_tol(41))     # same, ragged
     check[DType.float16](37, 13, 100, f16_amx_tol(100))    # tiny, N <= 16: serial 12x1 on widened A, ragged rows
     check[DType.float16](3, 16, 4001, f16_amx_tol(4001))   # same, few rows deep K
