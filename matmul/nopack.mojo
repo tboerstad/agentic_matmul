@@ -8,7 +8,7 @@ per-block routine, `_nopack_rows`; only the driver differs (a plain loop vs
 paths.
 """
 
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from matmul.microkernel import (
     RegisterTile,
@@ -281,9 +281,39 @@ def serial_gemm[
         )
 
 
+# Below this M*N*K the row-band kernels run static bands (no stealing), and
+# the caller's band is longer by the work it does before the helpers start.
+comptime _STATIC_MNK = 1 << 21
+# The caller's head start over the pool's helpers in f32 flops: the helpers
+# start their items about 0.45 us after the caller starts its own (Emerald
+# Rapids, 4 cores, warm pool).
+comptime _HEAD_FLOPS = 80000
+
+
+@always_inline
+def _head_rows[dtype: DType, HEAD: Int](m: Int, n: Int, k: Int, nw: Int) -> Int:
+    """Rows the caller's band gets on top of an even share so that every
+    band ends together: the head start's worth of rows, less the share of
+    them an even split would have given the caller anyway."""
+    comptime H = HEAD // 2 if dtype == DType.float64 else HEAD
+    if nw <= 1:
+        return 0
+    return min((H * (nw - 1)) // (2 * n * k * nw), m // 4)
+
+
+@always_inline
+def _band_lo(w: Int, m: Int, nw: Int, extra: Int) -> Int:
+    """First row of band w of nw: band 0 holds `extra` rows more than the
+    others. With extra == 0 these are the even bands of ceildiv(m, nw)."""
+    if w <= 0:
+        return 0
+    return min(m, extra + w * ceildiv(m - extra, nw))
+
+
 def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
+    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -319,13 +349,26 @@ def nopack_gemm[
             nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True](c, a, b)
             return
     var rows_per = ceildiv(m, num_workers)
+    # f16 / bf16 read in place (no WIDEN) run several times slower per
+    # FMA, so their bands are long at the same M*N*K and stealing still
+    # paid there (f16 500x16x100 0.94x, 1024x16x64 0.96x static).
+    comptime SLOW = (dtype == DType.float16 or dtype == DType.bfloat16) and not WIDEN
+    var small = KC == 0 and not SLOW and m * a_view.cols * b_view.cols < STATIC_MNK
+    var extra = _head_rows[dtype, HEAD](m, b_view.cols, a_view.cols, num_workers) if small else 0
     # Every worker walks the MR-row blocks of its own band in order through a
     # cursor of its own, and a worker that finishes takes the blocks left in
     # the other bands from their cursors: this VM's vCPUs ran identical
     # bands up to 2x apart, and the call waited for the slowest. On evenly
     # fast cores the work and its order are the static split's.
     var bblocks = ceildiv(rows_per, MR)
-    var steal = KC == 0 and num_workers <= 64 and bblocks >= 2
+    # A small job keeps the static split: there the caller, ahead of the
+    # helpers by its head start, finished first and took the last blocks of
+    # every other band, whose C and A rows then moved between two cores'
+    # caches on every call (4 cores, warm: f32 133x71x30 1.26x without
+    # stealing, f16 1.24x; level from M*N*K = 2^21). The caller's head
+    # start goes into a longer band of its own instead (`_head_rows`:
+    # another 1.05-1.08x).
+    var steal = KC == 0 and num_workers <= 64 and bblocks >= 2 and not small
     var cur = stack_allocation[64 * 8, Int64, alignment=64]()
     for w in range(min(num_workers, 64)):
         cur[w * 8] = 0
@@ -347,7 +390,7 @@ def nopack_gemm[
         var aw = scratch.ptr.unsafe_bitcast[Float32]()
         var bw0 = aw + a_len
 
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
             if steal:
                 # A widened one block at a time, by whoever runs the block.
                 var at = Tile(aw.as_imm(), m, k, k)
@@ -375,23 +418,26 @@ def nopack_gemm[
                                 dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
                             ](c_view, at, b_view, i, r)
                 return
-            var i0 = worker_id * rows_per
-            var i1 = min(m, i0 + rows_per)
+            var i0 = _band_lo(worker_id, m, num_workers, extra)
+            var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
             if i1 <= i0:
                 return
-            _widen_a_into(a_view, i0, i1 - i0, aw + i0 * k)
+            # A widened one block at a time here too, so the tile reads the
+            # block's rows back from L1.
             var at = Tile(aw.as_imm(), m, k, k)
             comptime if WIDEN_B:
                 var bp = bw0 + worker_id * b_len
                 _widen_a_into(b_view, 0, k, bp)
                 var bt = Tile(bp.as_imm(), k, n, n)
                 for i in range(i0, i1, MR):
+                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS,
                         ADT=DType.float32, BDT=DType.float32,
                     ](c_view, at, bt, i, min(MR, i1 - i))
             else:
                 for i in range(i0, i1, MR):
+                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
                     ](c_view, at, b_view, i, min(MR, i1 - i))
@@ -400,7 +446,7 @@ def nopack_gemm[
         scratch.release()
         return
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm rows_per, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
         comptime if KC == 0:
             if steal:
                 for vv in range(num_workers):
@@ -416,8 +462,8 @@ def nopack_gemm[
                             c_view, a_view, b_view, i, min(MR, v1 - i)
                         )
                 return
-        var i0 = worker_id * rows_per
-        var i1 = min(m, i0 + rows_per)
+        var i0 = _band_lo(worker_id, m, num_workers, extra)
+        var i1 = _band_lo(worker_id + 1, m, num_workers, extra)
         comptime if KC == 0:
             for i in range(i0, i1, MR):
                 _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
@@ -445,9 +491,92 @@ def nopack_gemm[
     fork_join(worker, num_workers)
 
 
+@no_inline
+def _ncols_colsweep[
+    dtype: DType, cdtype: DType, R: Int, RT: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ADT: DType = dtype, BDT: DType = dtype,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
+    nb: Int,
+):
+    """All rows of C, one NR-wide column tile at a time: `nb` blocks of R
+    rows and then (RT > 0) one of RT rows run on a tile's K x NR piece of B
+    before the next tile, so every block after the first reads that piece
+    from L1. Sweeping the whole band once per row block (`_nopack_block`
+    per block) read all of the band's B from L2 once per block: f32 at 4
+    cores 12x5233x19 1.10x, 18x3012x26 1.15-1.2x, 28x986x54 1.07x. Same K
+    order per element, so the result is unchanged. The last n % NR columns
+    go through `_nopack_block_tail` per block."""
+    comptime NR = NR_VECS * NELTS
+    var n = c.cols
+    var k = a.cols
+    var j = 0
+    while j + NR <= n:
+        for ib in range(nb):
+            var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            for p in range(k):
+                tile.rank1_update(
+                    load_a_col[R, cdtype](a.addr(ib * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
+                )
+            tile.store(c.sub(ib * R, j))
+        comptime if RT > 0:
+            var tail = RegisterTile[cdtype, RT, NR_VECS, NELTS]()
+            for p in range(k):
+                tail.rank1_update(
+                    load_a_col[RT, cdtype](a.addr(nb * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
+                )
+            tail.store(c.sub(nb * R, j))
+        j += NR
+    if j < n:
+        for ib in range(nb):
+            _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, ib * R, j)
+        comptime if RT > 0:
+            _nopack_block_tail[dtype, cdtype, RT, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb * R, j)
+
+
+@always_inline
+def _ncols_band[
+    dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, COLS: Bool = True, ADT: DType = dtype, BDT: DType = dtype,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
+):
+    """One worker's band of columns of `nopack_ncols_gemm`, all rows. Up to
+    MR rows are one register tile swept along the band. More rows are cut
+    into blocks of equal height (at most MR; the last one takes what is
+    left) and go column tile by column tile (`_ncols_colsweep`) while a
+    tile's piece of B fits L1."""
+    var m = a.rows
+    comptime if COLS:
+        # Only while a tile's K x NR piece of B fits L1 (32 KB): past that
+        # every block reads it from L2 in either order (12x2000x400 0.97x).
+        # Rows that MR already divides keep the sweep: there the order alone
+        # changes and read 0.97x (24x4000x16, 16x2000x32).
+        if m > MR and m % MR != 0 and a.cols * (NR_VECS * NELTS) * size_of[Scalar[BDT]]() <= 32768:
+            var rb = ceildiv(m, ceildiv(m, MR))
+            var nb = m // rb
+            var rt = m - nb * rb
+            comptime for t in range(2, MR + 1):
+                if rb == t:
+                    comptime for u in range(t):
+                        if rt == u:
+                            _ncols_colsweep[dtype, cdtype, t, u, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb)
+            return
+    for i in range(0, m, MR):
+        _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ADT=ADT, BDT=BDT](
+            c, a, b, i, min(MR, m - i)
+        )
+
+
 def nopack_ncols_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
-    WIDEN: Bool = False,
+    WIDEN: Bool = False, COLS: Bool = True,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
     band of C's columns, in whole vectors, and runs the M-row register tile
@@ -483,26 +612,30 @@ def nopack_ncols_gemm[
             var at = Tile(ap.as_imm(), m, k, k)
             var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
             var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
-            for i in range(0, m, MR):
-                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
-                    cw, at, bw, i, min(MR, m - i)
-                )
+            # f16 read level on the column-tile order (24x4000x16 0.97x):
+            # the widened path keeps the row-block sweep.
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False, ADT=DType.float32](cw, at, bw)
 
         fork_join(wworker, nw)
         scratch.release()
         return
 
-    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm vecs, imm nw}:
+    # The column-tile order only on a warm pool: with B coming from DRAM
+    # (one call per 20 ms) its K x NR pieces read B in short strided runs and
+    # lost to the row sweep's streamed rows (28x986x54 0.86x cold).
+    var cols_ok = COLS and pool_warm_peek()
+
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm vecs, imm nw, imm cols_ok}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
             return
         var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
         var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
-        for i in range(0, m, MR):
-            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
-                cw, a_view, bw, i, min(MR, m - i)
-            )
+        if cols_ok:
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=True](cw, a_view, bw)
+        else:
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False](cw, a_view, bw)
 
     fork_join(worker, nw)
 
@@ -641,6 +774,7 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
 
 def nopack_jbe_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, L1B: Int = 24576, CHUNK: Int = 4,
+    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """`nopack_gemm` with even row blocks and L1-sized column panels. Each
     worker's row band is cut into blocks of at most MR rows of equal height
@@ -671,8 +805,29 @@ def nopack_jbe_gemm[
     for w in range(min(num_workers, 64)):
         cur[w * 8] = 0
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
+    # A small job runs static bands, the caller's longer by its head start
+    # (see `nopack_gemm`), each cut into even blocks of its own.
+    var small = m * n * k < STATIC_MNK
+    var extra = _head_rows[dtype, HEAD](m, n, k, num_workers) if small else 0
 
-    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm pw, imm crow, imm rb, imm nchunks, imm cur_a, imm num_workers}:
+    def worker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm pw, imm crow, imm rb, imm nchunks, imm cur_a, imm num_workers, imm small, imm extra}:
+        if small:
+            var s0 = _band_lo(worker_id, m, num_workers, extra)
+            var s1 = _band_lo(worker_id + 1, m, num_workers, extra)
+            if s1 <= s0:
+                return
+            var sb = ceildiv(s1 - s0, ceildiv(s1 - s0, MR))
+            for c0 in range(s0, s1, CHUNK * sb):
+                var c1 = min(s1, c0 + CHUNK * sb)
+                for j in range(0, n, pw):
+                    var w = min(pw, n - j)
+                    var cw = Tile(c_view.ptr + j, m, w, c_view.stride)
+                    var bw = Tile(b_view.ptr + j, k, w, b_view.stride)
+                    for i in range(c0, c1, sb):
+                        _nopack_rows[dtype, dtype, MR, NR_VECS, NELTS](
+                            cw, a_view, bw, i, min(sb, c1 - i)
+                        )
+            return
         for vv in range(num_workers):
             var v = (worker_id + vv) % num_workers
             var v0 = v * rows_per
