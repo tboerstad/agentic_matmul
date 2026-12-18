@@ -313,7 +313,7 @@ def _band_lo(w: Int, m: Int, nw: Int, extra: Int) -> Int:
 def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
-    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS,
+    STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS, SKIP: Int = 0,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -346,7 +346,7 @@ def nopack_gemm[
         # 64x80x100 1.19x, 100x100x1000 1.24x, 110x200x300 1.25x,
         # 56x126x176 1.12x; a 2.6 MB copy at 18 rows lost 0.41x).
         if num_workers == 1 and m >= 33 and a_view.cols * b_view.cols * 4 <= (1 << 20):
-            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True](c, a, b)
+            nopack_gemm[dtype, MR, NR_VECS, FAST, KC, WIDEN=True, WIDEN_B=True, SKIP=SKIP](c, a, b)
             return
     var rows_per = ceildiv(m, num_workers)
     # f16 / bf16 read in place (no WIDEN) run several times slower per
@@ -386,8 +386,11 @@ def nopack_gemm[
         # floats they could sit half a line off, and every 64-byte B load of
         # the tile then straddled two lines.
         var a_len = (m * k + 15) // 16 * 16
-        var scratch = Scratch(max(1, a_len + num_workers * b_len) * 4)
-        var aw = scratch.ptr.unsafe_bitcast[Float32]()
+        # SKIP floats left unused at the front: the widened copies, written
+        # by every core, then sit past the region the next small call's
+        # workers use first (see the f16 thin-N route in dispatch).
+        var scratch = Scratch((max(1, a_len + num_workers * b_len) + SKIP) * 4)
+        var aw = scratch.ptr.unsafe_bitcast[Float32]() + SKIP
         var bw0 = aw + a_len
 
         def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
