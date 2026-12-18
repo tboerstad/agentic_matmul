@@ -2876,6 +2876,20 @@ def _amx_sweep_worker[
                                                         pc0 + 16 * ks_stride + 16, 4 * ks_stride
                                                     )
                                                     continue
+                                            # Full j-tile, last piece: narrow the upper
+                                            # pair before the lower pair reuses its 2 KB
+                                            # (as in the block end below).
+                                            if lastp and rem == 32:
+                                                _tile_store[0](scg, 64)
+                                                _tile_store[1](scg + 256, 64)
+                                                _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                                if two_tall:
+                                                    _tile_store[2](scg, 64)
+                                                    _tile_store[3](scg + 256, 64)
+                                                    _amx_store_c_pair(
+                                                        c_view, scg, i0 + 16, j0, rows1
+                                                    )
+                                                continue
                                             _tile_store[0](scg, 64)
                                             _tile_store[1](scg + 256, 64)
                                             _tile_store[2](scg + 512, 64)
