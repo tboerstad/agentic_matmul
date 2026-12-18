@@ -724,7 +724,11 @@ def nopack_jbe_gemm[
     var wmax = max(NR, (L1B // (size_of[Scalar[dtype]]() * k)) // NR * NR)
     var npan = ceildiv(n, wmax)
     var pw = ceildiv(ceildiv(n, npan), NR) * NR
-    if m * n * k <= _JBE_STATIC_MNK and num_workers > 1:
+    # Not for f32 bands of many rows over at most 48 columns (200x40x40,
+    # 300x40x40, 200x40x64): there, in separate processes, the static split
+    # read 0.87-0.97x of the stealing one.
+    var narrow_tall = dtype == DType.float32 and m >= 192 and n <= 48
+    if m * n * k <= _JBE_STATIC_MNK and num_workers > 1 and not narrow_tall:
         _jbe_static[dtype, MR, NR_VECS, CHUNK](c_view, a_view, b_view, pw, num_workers)
         return
     # even row blocks: no short remainder block per band
