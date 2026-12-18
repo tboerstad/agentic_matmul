@@ -395,6 +395,7 @@ def main() raises:
     check[DType.float16](131, 97, 203, f16_amx_tol(203))   # off AMX-FP16: M split widening A and B per worker, 3-row tail
     check[DType.float16](200, 300, 50, f16_amx_tol(50))    # same, shallow K
     check[DType.float16](133, 71, 30, f16_amx_tol(30))     # tiny band, serial tile on widened A and B, ragged tails
+    check[DType.float16](33, 39, 801, f16_amx_tol(801))    # thin N from 32 rows on a warm pool: zy tile
     check[DType.float16](229, 24, 167, f16_amx_tol(167))   # thin N: zy tile, A widened 32 K-steps at a time
     check[DType.float16](301, 37, 1001, f16_amx_tol(1001)) # same, 9-row two-and-a-half tile, ragged K pieces
     check[DType.float16](13, 777, 33, f16_amx_tol(33))     # tiny few rows: column split on widened A

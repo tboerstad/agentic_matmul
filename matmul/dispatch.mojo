@@ -1467,6 +1467,17 @@ def matmul_dispatch[
                         )
                     )
                     or (32 < n <= 40 and m >= 16 * cores)
+                    # Since the tile widens A in K pieces on the stack, it
+                    # wins from 32 rows on a warm pool (Emerald Rapids, 4
+                    # cores: 96x22x300 1.65x, 96x24x342 1.66x, 80x24x342
+                    # 1.66x, 64x17x500 1.57x, 32x40x800 1.72x, 40x40x500
+                    # 1.45x; after an f32 300^3 call 1.3-1.6x; cold level).
+                    # Under 2^19 the tiny band below keeps these.
+                    or (
+                        (16 < n <= 24 or 32 < n <= 40)
+                        and m >= 32 and m * n * k >= (1 << 19)
+                        and pool_is_warm()
+                    )
                 )
             ):
                 if n <= 24:
