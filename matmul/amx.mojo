@@ -1831,25 +1831,54 @@ def _amx_tile_dtype[dtype: DType]() -> DType:
     return DType.bfloat16
 
 
-def _amx_split_2d(
+@always_inline
+def _amx_2d_handover[dtype: DType](mblocks: Int, num_j_tiles: Int, k: Int) -> Bool:
+    """Whether a bf16 grid that passes the 2x2 test below runs the balanced
+    column split instead (see `_amx_sweep_worker`): 25-50 units (to 90
+    below 10 j-tiles), no K pieces (K <= 768 or at most 5 row blocks) and a
+    deficit of 2+ j-tiles per round of the column split."""
+    comptime if dtype == DType.bfloat16:
+        return (
+            25 <= mblocks * num_j_tiles <= (50 if num_j_tiles >= 10 else 90)
+            and (k <= 768 or mblocks <= 5)
+            and 2 * (ceildiv(num_j_tiles, 4) * 4 - num_j_tiles) >= 4
+        )
+    return False
+
+
+def _amx_split_2d_test(
     split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
 ) -> Bool:
-    """Whether 4 workers split C two by two (row halves times column halves)
-    in place of the column split, which leaves some workers a whole j-tile
-    more than others when the j-tiles do not divide by 4 (sq320: 10 j-tiles
-    go 3/3/2/2). Two by two, the largest share must be at least a tenth
-    smaller than under the column split."""
+    """The two by two test: the largest share must be at least a tenth
+    smaller than under the column split, on a product big enough to pay
+    for each worker packing half of B in place of a quarter."""
     if split_m or num_workers != 4 or mblocks < 2 or num_j_tiles < 2:
         return False
     if num_j_tiles > 24:
         return False
-    # Each worker packs half of B in place of a quarter, which smaller
-    # products do not pay back.
     if mblocks * num_j_tiles * k < 48000:
         return False
     var one_d = ceildiv(num_j_tiles, 4) * mblocks
     var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
     return two_d * 10 <= one_d * 9
+
+
+def _amx_split_2d[dtype: DType](
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """Whether 4 workers split C two by two (row halves times column halves)
+    in place of the column split, which leaves some workers a whole j-tile
+    more than others when the j-tiles do not divide by 4 (sq320: 10 j-tiles
+    go 3/3/2/2): `_amx_split_2d_test`, except the bf16 grids that
+    `_amx_2d_handover` gives to the balanced column split. Against two by
+    two (Emerald Rapids, 4 cores, separate processes): 160x160x2000
+    1.19-1.33x, 128x288x1500 1.17x, 160x320x2000 1.0-1.05x. Two by two
+    kept: 192x320x512 0.96x, 640x160x512 0.89x, 640x192x512 0.71x,
+    416x320x512 0.88x, 320x320x512 0.97x (in one process), and under 25
+    units 128x160x700 0.95x (in review)."""
+    return _amx_split_2d_test(
+        split_m, num_workers, mblocks, num_j_tiles, k
+    ) and not _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
 
 
 def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
@@ -2263,7 +2292,7 @@ def _amx_bf16_gemm_geo_impl[
     # into a zero-padded block that every worker reads.
     var mblocks = ceildiv(m, 32)
     var m_rem = 0 if CONVERT_A else m % 32
-    if ks == 0 and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if ks == 0 and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
         per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
@@ -2663,6 +2692,69 @@ def _amx_sweep_worker_rag[
     )
 
 
+@no_inline
+def _amx_sweep_worker_bal[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    CONVERT_A: Bool = False,
+    NT: Bool = False,
+    PIECES: Bool = False,
+    KS: Bool = False,
+    PRE: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    few_big: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+    slot: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+):
+    """`_amx_sweep_worker` with the balanced column split, out of line."""
+    _amx_sweep_worker[CONVERT_A=CONVERT_A, NT=NT, PIECES=PIECES, KS=KS, PRE=PRE, BAL=True](
+        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, slot, ks_c, ks_stride,
+    )
+
+
 @always_inline
 def _amx_sweep_worker[
     dtype: DType,
@@ -2677,6 +2769,7 @@ def _amx_sweep_worker[
     PIECES: Bool = False,
     KS: Bool = False,
     PRE: Bool = False,
+    BAL: Bool = False,
     RAG: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
@@ -2749,7 +2842,7 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
-    if not KS and _amx_split_2d(split_m, num_workers, mblocks, num_j_tiles, k):
+    if not KS and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
         var wr = worker_id // 2
         var wc = worker_id % 2
         jt0 = (wc * num_j_tiles) // 2
@@ -2849,6 +2942,39 @@ def _amx_sweep_worker[
     var passes = 2 if (dyn and ngroups > 1) else 1
     var tail_done = False
     var last_ib = -1
+    # Balanced column split, on the grids `_amx_2d_handover` takes from the
+    # two by two split: the (j-tile, A block) units are cut in column-major
+    # order into one equal run per worker. A worker packs every j-tile it
+    # touches and sweeps its A blocks, skipping those of its first j-tile
+    # before `bra` and of its last from `brb` on (a neighbour's). Each C
+    # element sums the same products in the same order. On plain ragged N
+    # splits (288^3, 416^3, 333x288x129) it won 1.10-1.17x on one host and
+    # lost 0.89-0.95x on another, so it stays off them.
+    var bal = False
+    var bja = -1
+    var bjb = -1
+    var bra = 0
+    var brb = 0
+    comptime if BAL and dtype == DType.bfloat16 and not KS and not PRE and not CONVERT_A and not PIECES:
+        if (
+            not split_m and not dyn
+            and num_workers > 1 and num_kblocks == 1 and mblocks >= 2
+            and not ring and not tall and ntail == 0 and not pack_a
+            and num_j_tiles % num_workers != 0 and num_j_tiles >= num_workers
+            and 2 * (ceildiv(num_j_tiles, num_workers) * num_workers - num_j_tiles) >= num_workers
+            and _amx_split_2d_test(split_m, num_workers, mblocks, num_j_tiles, k)
+            and _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
+        ):
+            var uu = num_j_tiles * mblocks
+            var lo = (worker_id * uu) // num_workers
+            var hi = ((worker_id + 1) * uu) // num_workers
+            bja = lo // mblocks
+            bjb = (hi - 1) // mblocks
+            bra = lo - bja * mblocks
+            brb = hi - bjb * mblocks
+            jt0 = bja
+            jt1 = bjb + 1
+            bal = True
     for _ in range(passes):
         var jg = jt0
         var gi = 0
@@ -3159,6 +3285,11 @@ def _amx_sweep_worker[
                                                 )
                                     continue
                             for g in range(g_lo, g_hi):
+                                comptime if BAL:
+                                    if bal and (
+                                        (jg + g == bja and ib < bra) or (jg + g == bjb and ib >= brb)
+                                    ):
+                                        continue
                                 var j0 = (jg + g) * 32
                                 var rem = min(32, n - j0)
                                 var cols0 = min(16, rem)  # 1..16
@@ -3722,6 +3853,17 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
+                # The balanced column split runs in its own copy of the
+                # worker, so the plain sweep's code stays as it was (inline,
+                # its checks cost plain bf16 calls 5-12% on another host).
+                comptime if dtype == DType.bfloat16 and not PRE:
+                    if not split_m and num_kblocks == 1 and _amx_split_2d_test(
+                        split_m, num_workers, mblocks, num_j_tiles, k
+                    ) and _amx_2d_handover[dtype](mblocks, num_j_tiles, k):
+                        _amx_sweep_worker_bal[PRE=PRE](
+                            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                        )
+                        return
                 # A ragged N over at most two row blocks runs its own copy
                 # of the worker (see `_amx_sweep_worker_rag`).
                 comptime if dtype == DType.bfloat16 and not PRE:
