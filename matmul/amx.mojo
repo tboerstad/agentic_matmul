@@ -3001,6 +3001,20 @@ def _amx_sweep_worker[
                                                     continue
                                             if serp_env and gv == ng - 1 and not lastp:
                                                 continue
+                                            # Full j-tile, last piece: narrow the upper
+                                            # pair before the lower pair reuses its 2 KB
+                                            # (as in the block end below).
+                                            if lastp and rem == 32:
+                                                _tile_store[0](scg, 64)
+                                                _tile_store[1](scg + 256, 64)
+                                                _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                                if two_tall:
+                                                    _tile_store[2](scg, 64)
+                                                    _tile_store[3](scg + 256, 64)
+                                                    _amx_store_c_pair(
+                                                        c_view, scg, i0 + 16, j0, rows1
+                                                    )
+                                                continue
                                             _tile_store[0](scg, 64)
                                             _tile_store[1](scg + 256, 64)
                                             _tile_store[2](scg + 512, 64)
@@ -3193,6 +3207,53 @@ def _amx_sweep_worker[
                                             pc0 + 16 * ks_stride + 16, 4 * ks_stride
                                         )
                                         continue
+                                if last:
+                                    # The last K block narrows straight out of
+                                    # a 2 KB staging block: the upper tile pair
+                                    # is stored and narrowed, then the lower
+                                    # pair over the same 2 KB, and a single K
+                                    # block uses one staging block for every
+                                    # j-tile, so the block end dirties 2 KB of
+                                    # the L1 instead of two 4 KB blocks taken
+                                    # in turn. A partial j-tile keeps the
+                                    # store-all-then-narrow order (interleaved
+                                    # it lost 2-4% at 4096x48x64) but skips the
+                                    # tiles that hold no C (a j-tile of at most
+                                    # 16 columns, a block of at most 16 rows).
+                                    var stg = sc if num_kblocks == 1 else scg
+                                    if rem == 32:
+                                        _tile_store[0](stg, 64)
+                                        _tile_store[1](stg + 256, 64)
+                                        _amx_store_c_pair(c_view, stg, i0, j0, rows0)
+                                        if two_tall:
+                                            _tile_store[2](stg, 64)
+                                            _tile_store[3](stg + 256, 64)
+                                            _amx_store_c_pair(
+                                                c_view, stg, i0 + 16, j0, rows1
+                                            )
+                                        continue
+                                    _tile_store[0](stg, 64)
+                                    if two_wide:
+                                        _tile_store[1](stg + 256, 64)
+                                    if two_tall:
+                                        _tile_store[2](stg + 512, 64)
+                                        if two_wide:
+                                            _tile_store[3](stg + 768, 64)
+                                    _amx_store_c_tile(c_view, stg, i0, j0, rows0, cols0)
+                                    if two_wide:
+                                        _amx_store_c_tile(
+                                            c_view, stg + 256, i0, j0 + 16, rows0, cols1
+                                        )
+                                    if two_tall:
+                                        _amx_store_c_tile(
+                                            c_view, stg + 512, i0 + 16, j0, rows1, cols0
+                                        )
+                                        if two_wide:
+                                            _amx_store_c_tile(
+                                                c_view, stg + 768, i0 + 16, j0 + 16,
+                                                rows1, cols1,
+                                            )
+                                    continue
                                 _tile_store[0](scg, 64)
                                 _tile_store[1](scg + 256, 64)
                                 _tile_store[2](scg + 512, 64)
