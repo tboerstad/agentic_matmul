@@ -1448,7 +1448,7 @@ def _amx_k_step[
             _tile_dp[dtype, 3, 5, 7]()
 
 
-@always_inline
+@no_inline
 def _amx_k_run_pf[
     dtype: DType, a_org: Origin, b_org: Origin, p_org: Origin
 ](
@@ -2660,8 +2660,10 @@ def _amx_sweep_worker[
     var a_stride = a_view.stride * 2  # bytes per A row
     # The pieces sweep (bf16) prefetches the next piece of A into the L2
     # and runs odd pieces' j-tiles backwards (see the pieces loop).
-    var pfa_env = dtype == DType.bfloat16
-    var serp_env = dtype == DType.bfloat16
+    # Only from 2048 rows or on a ragged K: 1024-row aligned-K shapes lost
+    # 2-5% in review (1024^3 0.95x).
+    var pfa_env = dtype == DType.bfloat16 and (m >= 2048 or k % 32 != 0)
+    var serp_env = pfa_env
     # A prepacked B (`PackedB`) comes as `b_view`: one K block of the whole
     # padded K per j-tile, `b_view.cols` elements apart, 16 elements per K
     # row (so a K offset of k0 rows is k0 * 16 elements on).
