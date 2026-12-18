@@ -426,6 +426,16 @@ comptime _STATIC_MNK = 1 << 21
 # start their items about 0.45 us after the caller starts its own (Emerald
 # Rapids, 4 cores, warm pool).
 comptime _HEAD_FLOPS = 80000
+# Floats left unused between the parts of the scratch that different workers
+# write (their bands of widened A, their private copies of B): two pages and
+# a line. Back to back, a worker's writes at the end of its part pulled the
+# first lines of the next worker's part out of that core's cache (the
+# prefetchers run ahead of a store stream), and the next worker reads those
+# lines back in its tile. In one process, warm, 4 cores (Emerald Rapids),
+# f16, against no gap: 133x71x30 1.04-1.06x at 272 floats, 1.04-1.07x at
+# 1040, 1.05-1.08x at 2064, the same at 4112 and 8208 (one line: 1.006x);
+# 229x24x167 1.05x, 200x50x60 1.06-1.07x, 56x126x176 1.01x.
+comptime _WORKER_GAP = 2064
 
 
 @always_inline
@@ -504,6 +514,7 @@ def nopack_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False, KC: Int = 0,
     WIDEN: Bool = False, WIDEN_B: Bool = True,
     STATIC_MNK: Int = _STATIC_MNK, HEAD: Int = _HEAD_FLOPS, SKIP: Int = 0,
+    GAP: Int = _WORKER_GAP,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """M-parallel register-tiled GEMM with NO packing.
 
@@ -587,7 +598,9 @@ def nopack_gemm[
             if b_view.cols <= 2 * NR_VECS * NELTS:
                 # The B copies start on a cache line, SKIP floats into the
                 # scratch (see below).
-                var bw_len = (a_view.cols * b_view.cols + 15) // 16 * 16
+                # GAP floats between one worker's copy and the next (see
+                # `_WORKER_GAP`).
+                var bw_len = (a_view.cols * b_view.cols + 15) // 16 * 16 + GAP
                 var wscratch = Scratch((max(1, num_workers * bw_len) + SKIP) * 4)
                 var bws = wscratch.ptr.unsafe_bitcast[Float32]() + SKIP
 
@@ -607,7 +620,7 @@ def nopack_gemm[
         # then runs once per element instead of once per row block.
         var k = a_view.cols
         var n = b_view.cols
-        var b_len = (k * n + 15) // 16 * 16 if WIDEN_B else 0
+        var b_len = (k * n + 15) // 16 * 16 + GAP if WIDEN_B else 0
         # The B copies start on a cache line: right behind an A of m*k
         # floats they could sit half a line off, and every 64-byte B load of
         # the tile then straddled two lines.
@@ -615,11 +628,15 @@ def nopack_gemm[
         # SKIP floats left unused at the front: the widened copies, written
         # by every core, then sit past the region the next small call's
         # workers use first (see the f16 thin-N route in dispatch).
-        var scratch = Scratch((max(1, a_len + num_workers * b_len) + SKIP) * 4)
+        # Static bands: each worker's widened rows start `gap` floats past
+        # where the band before ends (see `_WORKER_GAP`). With stealing a
+        # block is widened by whoever runs it, so the rows stay in place.
+        var gap = GAP if small else 0
+        var scratch = Scratch((max(1, a_len + num_workers * (b_len + gap)) + SKIP) * 4)
         var aw = scratch.ptr.unsafe_bitcast[Float32]() + SKIP
-        var bw0 = aw + a_len
+        var bw0 = aw + a_len + num_workers * gap
 
-        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra}:
+        def wworker(worker_id: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm k, imm rows_per, imm aw, imm bw0, imm b_len, imm steal, imm bblocks, imm cur_a, imm num_workers, imm extra, imm gap}:
             if steal:
                 # A widened one block at a time, by whoever runs the block.
                 var at = Tile(aw.as_imm(), m, k, k)
@@ -653,23 +670,33 @@ def nopack_gemm[
                 return
             # A widened one block at a time here too, so the tile reads the
             # block's rows back from L1.
-            var at = Tile(aw.as_imm(), m, k, k)
+            var awg = aw + worker_id * gap
             comptime if WIDEN_B:
+                var at = Tile(awg.as_imm(), m, k, k)
                 var bp = bw0 + worker_id * b_len
                 _widen_a_into(b_view, 0, k, bp)
                 var bt = Tile(bp.as_imm(), k, n, n)
                 for i in range(i0, i1, MR):
-                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
+                    _widen_a_into(a_view, i, min(MR, i1 - i), awg + i * k)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS,
                         ADT=DType.float32, BDT=DType.float32,
                     ](c_view, at, bt, i, min(MR, i1 - i))
             else:
+                # The loop works from copies of the captures: read from the
+                # closure in the caller's frame once per block, the caller's
+                # own second block stalled while the helpers fetched those
+                # lines (133x71x30 1.01-1.03x with the copies).
+                var cv = c_view.copy()
+                var av = a_view.copy()
+                var bv = b_view.copy()
+                var kk = k
+                var at = Tile(awg.as_imm(), m, kk, kk)
                 for i in range(i0, i1, MR):
-                    _widen_a_into(a_view, i, min(MR, i1 - i), aw + i * k)
+                    _widen_a_into(av, i, min(MR, i1 - i), awg + i * kk)
                     _nopack_rows[
                         dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32
-                    ](c_view, at, b_view, i, min(MR, i1 - i))
+                    ](cv, at, bv, i, min(MR, i1 - i))
 
         fork_join(wworker, num_workers)
         scratch.release()
@@ -1119,7 +1146,10 @@ def _zy_block_w[
         masked_store[Y](y[r].cast[dtype](), cp + ZW, mask)
 
 
-def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
+def nopack_zy_gemm[
+    dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False,
+    GAP: Int = _WORKER_GAP,
+](
     mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]
 ):
     """M-parallel no-pack GEMM on the mixed full + half vector tile of
@@ -1147,8 +1177,9 @@ def nopack_zy_gemm[dtype: DType, R: Int, NZ: Int = 1, WIDEN: Bool = False](
         # fetch back), one call per 20 ms 1.0-1.15x.
         var k = a_view.cols
         var n = b_view.cols
-        # The B copies start on a cache line.
-        var b_len = (k * n + 15) // 16 * 16
+        # The B copies start on a cache line, GAP floats apart (see
+        # `_WORKER_GAP`).
+        var b_len = (k * n + 15) // 16 * 16 + GAP
         var scratch = Scratch(max(1, num_workers * b_len) * 4)
         var bw0 = scratch.ptr.unsafe_bitcast[Float32]()
 
