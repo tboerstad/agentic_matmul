@@ -725,9 +725,13 @@ def nopack_jbe_gemm[
     var npan = ceildiv(n, wmax)
     var pw = ceildiv(ceildiv(n, npan), NR) * NR
     # Not for f32 bands of many rows over at most 48 columns (200x40x40,
-    # 300x40x40, 200x40x64): there, in separate processes, the static split
-    # read 0.87-0.97x of the stealing one.
-    var narrow_tall = dtype == DType.float32 and m >= 192 and n <= 48
+    # 300x40x40, 200x40x64), nor f32 at 64+ rows and K 32 or less
+    # (133x71x30): there,
+    # warm back to back in separate processes, the static split read
+    # 0.83-0.97x of the stealing one on one of two hosts.
+    var narrow_tall = dtype == DType.float32 and (
+        (m >= 192 and n <= 48) or (m >= 64 and k <= 32)
+    )
     if m * n * k <= _JBE_STATIC_MNK and num_workers > 1 and not narrow_tall:
         _jbe_static[dtype, MR, NR_VECS, CHUNK](c_view, a_view, b_view, pw, num_workers)
         return
