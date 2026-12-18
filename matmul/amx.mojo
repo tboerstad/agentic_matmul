@@ -2512,6 +2512,69 @@ def _amx_bf16_gemm_geo_impl[
         amx_stamp()
 
 
+@no_inline
+def _amx_sweep_worker_bal[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    CONVERT_A: Bool = False,
+    NT: Bool = False,
+    PIECES: Bool = False,
+    KS: Bool = False,
+    PRE: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    few_big: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+    slot: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+):
+    """`_amx_sweep_worker` with the balanced column split, out of line."""
+    _amx_sweep_worker[CONVERT_A=CONVERT_A, NT=NT, PIECES=PIECES, KS=KS, PRE=PRE, BAL=True](
+        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, slot, ks_c, ks_stride,
+    )
+
+
 @always_inline
 def _amx_sweep_worker[
     dtype: DType,
@@ -2526,6 +2589,7 @@ def _amx_sweep_worker[
     PIECES: Bool = False,
     KS: Bool = False,
     PRE: Bool = False,
+    BAL: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -2693,7 +2757,7 @@ def _amx_sweep_worker[
     var bjb = -1
     var bra = 0
     var brb = 0
-    comptime if dtype == DType.bfloat16 and not KS and not PRE and not CONVERT_A and not PIECES:
+    comptime if BAL and dtype == DType.bfloat16 and not KS and not PRE and not CONVERT_A and not PIECES:
         if (
             not split_m and not dyn
             and num_workers > 1 and num_kblocks == 1 and mblocks >= 2
@@ -2963,10 +3027,11 @@ def _amx_sweep_worker[
                                                 )
                                     continue
                             for g in range(g_lo, g_hi):
-                                if bal and (
-                                    (jg + g == bja and ib < bra) or (jg + g == bjb and ib >= brb)
-                                ):
-                                    continue
+                                comptime if BAL:
+                                    if bal and (
+                                        (jg + g == bja and ib < bra) or (jg + g == bjb and ib >= brb)
+                                    ):
+                                        continue
                                 var j0 = (jg + g) * 32
                                 var rem = min(32, n - j0)
                                 var cols0 = min(16, rem)  # 1..16
@@ -3483,6 +3548,17 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
+                # The balanced column split runs in its own copy of the
+                # worker, so the plain sweep's code stays as it was (inline,
+                # its checks cost plain bf16 calls 5-12% on another host).
+                comptime if dtype == DType.bfloat16 and not PRE:
+                    if not split_m and num_kblocks == 1 and _amx_split_2d_test(
+                        split_m, num_workers, mblocks, num_j_tiles, k
+                    ) and _amx_2d_handover[dtype](mblocks, num_j_tiles, k):
+                        _amx_sweep_worker_bal[PRE=PRE](
+                            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                        )
+                        return
                 _amx_sweep_worker[PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
