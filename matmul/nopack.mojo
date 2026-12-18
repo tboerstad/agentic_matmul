@@ -8,7 +8,7 @@ per-block routine, `_nopack_rows`; only the driver differs (a plain loop vs
 paths.
 """
 
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from matmul.microkernel import (
     RegisterTile,
@@ -445,9 +445,92 @@ def nopack_gemm[
     fork_join(worker, num_workers)
 
 
+@no_inline
+def _ncols_colsweep[
+    dtype: DType, cdtype: DType, R: Int, RT: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ADT: DType = dtype, BDT: DType = dtype,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
+    nb: Int,
+):
+    """All rows of C, one NR-wide column tile at a time: `nb` blocks of R
+    rows and then (RT > 0) one of RT rows run on a tile's K x NR piece of B
+    before the next tile, so every block after the first reads that piece
+    from L1. Sweeping the whole band once per row block (`_nopack_block`
+    per block) read all of the band's B from L2 once per block: f32 at 4
+    cores 12x5233x19 1.10x, 18x3012x26 1.15-1.2x, 28x986x54 1.07x. Same K
+    order per element, so the result is unchanged. The last n % NR columns
+    go through `_nopack_block_tail` per block."""
+    comptime NR = NR_VECS * NELTS
+    var n = c.cols
+    var k = a.cols
+    var j = 0
+    while j + NR <= n:
+        for ib in range(nb):
+            var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            for p in range(k):
+                tile.rank1_update(
+                    load_a_col[R, cdtype](a.addr(ib * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
+                )
+            tile.store(c.sub(ib * R, j))
+        comptime if RT > 0:
+            var tail = RegisterTile[cdtype, RT, NR_VECS, NELTS]()
+            for p in range(k):
+                tail.rank1_update(
+                    load_a_col[RT, cdtype](a.addr(nb * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
+                )
+            tail.store(c.sub(nb * R, j))
+        j += NR
+    if j < n:
+        for ib in range(nb):
+            _nopack_block_tail[dtype, cdtype, R, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, ib * R, j)
+        comptime if RT > 0:
+            _nopack_block_tail[dtype, cdtype, RT, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb * R, j)
+
+
+@always_inline
+def _ncols_band[
+    dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, COLS: Bool = True, ADT: DType = dtype, BDT: DType = dtype,
+](
+    c: Tile[dtype, c_org],
+    a: Tile[ADT, a_org],
+    b: Tile[BDT, b_org],
+):
+    """One worker's band of columns of `nopack_ncols_gemm`, all rows. Up to
+    MR rows are one register tile swept along the band. More rows are cut
+    into blocks of equal height (at most MR; the last one takes what is
+    left) and go column tile by column tile (`_ncols_colsweep`) while a
+    tile's piece of B fits L1."""
+    var m = a.rows
+    comptime if COLS:
+        # Only while a tile's K x NR piece of B fits L1 (32 KB): past that
+        # every block reads it from L2 in either order (12x2000x400 0.97x).
+        # Rows that MR already divides keep the sweep: there the order alone
+        # changes and read 0.97x (24x4000x16, 16x2000x32).
+        if m > MR and m % MR != 0 and a.cols * (NR_VECS * NELTS) * size_of[Scalar[BDT]]() <= 32768:
+            var rb = ceildiv(m, ceildiv(m, MR))
+            var nb = m // rb
+            var rt = m - nb * rb
+            comptime for t in range(2, MR + 1):
+                if rb == t:
+                    comptime for u in range(t):
+                        if rt == u:
+                            _ncols_colsweep[dtype, cdtype, t, u, NR_VECS, NELTS, ADT=ADT, BDT=BDT](c, a, b, nb)
+            return
+    for i in range(0, m, MR):
+        _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ADT=ADT, BDT=BDT](
+            c, a, b, i, min(MR, m - i)
+        )
+
+
 def nopack_ncols_gemm[
     dtype: DType, MR: Int, NR_VECS: Int, FAST: Bool = False,
-    WIDEN: Bool = False,
+    WIDEN: Bool = False, COLS: Bool = True,
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """N-parallel no-pack GEMM for a few rows (M <= MR): every core owns a
     band of C's columns, in whole vectors, and runs the M-row register tile
@@ -483,26 +566,30 @@ def nopack_ncols_gemm[
             var at = Tile(ap.as_imm(), m, k, k)
             var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
             var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
-            for i in range(0, m, MR):
-                _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS, ADT=DType.float32](
-                    cw, at, bw, i, min(MR, m - i)
-                )
+            # f16 read level on the column-tile order (24x4000x16 0.97x):
+            # the widened path keeps the row-block sweep.
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False, ADT=DType.float32](cw, at, bw)
 
         fork_join(wworker, nw)
         scratch.release()
         return
 
-    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm vecs, imm nw}:
+    # The column-tile order only on a warm pool: with B coming from DRAM
+    # (one call per 20 ms) its K x NR pieces read B in short strided runs and
+    # lost to the row sweep's streamed rows (28x986x54 0.86x cold).
+    var cols_ok = COLS and pool_warm_peek()
+
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm m, imm n, imm vecs, imm nw, imm cols_ok}:
         var j0 = min(n, ((wid * vecs) // nw) * NELTS)
         var j1 = min(n, (((wid + 1) * vecs) // nw) * NELTS)
         if j1 <= j0:
             return
         var cw = Tile(c_view.ptr + j0, m, j1 - j0, c_view.stride)
         var bw = Tile(b_view.ptr + j0, b_view.rows, j1 - j0, b_view.stride)
-        for i in range(0, m, MR):
-            _nopack_rows[dtype, CDT, MR, NR_VECS, NELTS](
-                cw, a_view, bw, i, min(MR, m - i)
-            )
+        if cols_ok:
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=True](cw, a_view, bw)
+        else:
+            _ncols_band[dtype, CDT, MR, NR_VECS, NELTS, COLS=False](cw, a_view, bw)
 
     fork_join(worker, nw)
 

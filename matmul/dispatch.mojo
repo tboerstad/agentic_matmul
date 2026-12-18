@@ -1505,6 +1505,22 @@ def matmul_dispatch[
             # 100x100x1000 1.45x, 69x368x1133 1.4x, 127x400x1000 1.16x. Deeper
             # K lost (75x150x2000 0.90x, 64x96x2000 0.86x, 70x700x1500
             # 0.87x), and so did 8 rows (8x100x1500 0.93x).
+            # 60-96 rows over 320-384 columns at K 1100-2048: the column
+            # split with each worker's band of B widened once per K panel
+            # (B past these bounds re-converts per row block on the tiles
+            # below). Emerald Rapids, 4 cores, warm: 65x373x1506 1.48x,
+            # 66x372x1790 1.42x, 65x355x1290 1.33x, 85x336x1892 1.25x,
+            # 86x340x1442 1.25x, 91x321x1446 1.23x, 95x348x1711 1.18x,
+            # 74x342x1891 1.16x, 69x368x1133 1.12x; after an f32 300^3 call
+            # 1.07-1.40x. Cold it lost (69x368x1133 0.78x: every worker widens
+            # all of A from DRAM), and so did 400+ columns (83x477x1816 0.88x)
+            # and fewer rows (50-58 rows level).
+            if (
+                60 <= m <= 96 and 320 <= n <= 384 and 1100 <= k <= 2048
+                and pool_is_warm()
+            ):
+                prefetch_ncols_gemm[dtype, 9, 2048, WIDEN_BP=True](c, a, b)
+                return
             if (
                 10 <= m <= 32 and 64 <= n < 128 and k * n * 2 <= (2 << 20)
             ) or (

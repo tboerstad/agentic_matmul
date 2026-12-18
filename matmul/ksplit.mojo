@@ -334,19 +334,31 @@ def widen_ksplit_gemm[
 
     fork_join(worker, nw)
 
-    # C = the sum of the partials, narrowed once.
-    var e = 0
+    # C = the sum of the partials, narrowed once; from 64K elements of C
+    # the cores share the sum in whole cache lines (one core reading every
+    # partial took ~5% of 3106x65x8172).
     comptime W = 16
-    while e + W <= mn:
-        var v = (base + e).unsafe_load[width=W]()
-        for w in range(1, nw):
-            v += (base + w * per + e).unsafe_load[width=W]()
-        (c_view.ptr + e).unsafe_store(v.cast[dtype]())
-        e += W
-    while e < mn:
-        var s = base[e]
-        for w in range(1, nw):
-            s += base[w * per + e]
-        c_view.ptr[e] = s.cast[dtype]()
-        e += 1
+    var lines = ceildiv(mn, W)
+    var rw = nw if mn >= (1 << 16) else 1
+
+    def reduce(rid: Int) {imm c_view, imm base, imm mn, imm nw, imm per, imm lines, imm rw}:
+        var e = ((rid * lines) // rw) * W
+        var hi = min(mn, (((rid + 1) * lines) // rw) * W)
+        while e + W <= hi:
+            var v = (base + e).unsafe_load[width=W]()
+            for w in range(1, nw):
+                v += (base + w * per + e).unsafe_load[width=W]()
+            (c_view.ptr + e).unsafe_store(v.cast[dtype]())
+            e += W
+        while e < hi:
+            var s = base[e]
+            for w in range(1, nw):
+                s += base[w * per + e]
+            c_view.ptr[e] = s.cast[dtype]()
+            e += 1
+
+    if rw == 1:
+        reduce(0)
+    else:
+        fork_join(reduce, rw)
     scratch.release()
