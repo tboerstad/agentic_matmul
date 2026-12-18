@@ -109,6 +109,8 @@ def main() raises:
     check[DType.float32](40, 1498, 16, 1e-4)   # 2^19-2^22 short-K band: even-block tile
     check[DType.float32](46, 543, 49, 1e-4)    # same, ragged
     check[DType.float32](81, 371, 139, 1e-4)   # same, odd rows
+    check[DType.float32](18, 3013, 26, 1e-4)   # few rows wide N: column-tile order, 9+9 blocks
+    check[DType.float32](13, 777, 33, 1e-4)    # same, 7+6 rows, ragged N
     # Routes the square band above never reaches, picked for the
     # 16-register (AVX2) cascade: the small wide box on the 2D grid, and
     # the small-M wide-N and tall-K picks on their narrow TILE_N rungs
