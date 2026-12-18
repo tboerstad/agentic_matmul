@@ -1230,6 +1230,50 @@ def _amx_rows_own_c(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     )
 
 
+@always_inline
+def _amx_pack_step_ragged[
+    dtype: DType, tdt: DType, b_org: ImmOrigin,
+](
+    b_view: Tile[dtype, b_org],
+    lb: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kr0: Int, k: Int, j0: Int, rem: Int,
+):
+    """Pair-interleave one 32-deep K step (B rows kr0 .. kr0 + 32) of the
+    j-tile at column j0 into the two 1 KB panels at `lb`, for a step that
+    runs past K or a j-tile of `rem` < 32 columns: masked loads, so nothing
+    past the end of a B row is read, and the rows past K and the columns
+    past N pack as zeros (as in `_pack_vnni_group`)."""
+    var live = min(32, k - kr0)
+    var rb = b_view.addr(kr0, j0)
+    var lane = SIMD[DType.int32, 16]()
+    comptime for e in range(16):
+        lane[e] = Int32(e)
+    var m0 = lane.lt(SIMD[DType.int32, 16](Int32(min(16, rem))))
+    var m1 = lane.lt(SIMD[DType.int32, 16](Int32(rem - 16)))
+    var z = SIMD[dtype, 16](0)
+    for k2 in range(16):
+        var v00 = z
+        var v01 = z
+        var v10 = z
+        var v11 = z
+        if 2 * k2 < live:
+            var r0 = rb + (2 * k2) * b_view.stride
+            v00 = masked_load[16](r0, m0, z)
+            if rem > 16:
+                v01 = masked_load[16](r0 + 16, m1, z)
+        if 2 * k2 + 1 < live:
+            var r1 = rb + (2 * k2 + 1) * b_view.stride
+            v10 = masked_load[16](r1, m0, z)
+            if rem > 16:
+                v11 = masked_load[16](r1 + 16, m1, z)
+        (lb + k2 * 32).unsafe_store(
+            offset=0, val=rebind[SIMD[tdt, 32]](v00.interleave(v10))
+        )
+        (lb + 512 + k2 * 32).unsafe_store(
+            offset=0, val=rebind[SIMD[tdt, 32]](v01.interleave(v11))
+        )
+
+
 @no_inline
 def _amx_ring_steps[
     dtype: DType, tdt: DType, adt: DType, b_org: ImmOrigin, a_org: Origin,
@@ -1242,6 +1286,7 @@ def _amx_ring_steps[
     kt: Pointer[Scalar[tdt], k_org],
     two_tall: Bool, two_wide: Bool,
     ablk: Pointer[Scalar[tdt], d_org],
+    rem: Int = 32,
 ):
     """The K sweep of one whole 32-column j-tile for a worker with a single
     32-row A block: each 32-deep step of B is pair-interleaved into one of
@@ -1249,14 +1294,15 @@ def _amx_ring_steps[
     its tile products, so the packed B lives in the L1 and is never written
     to the L2. Steps below `src_steps` read A from `a0`, the rest from the
     padded K tail `kt`. B rows past `k` pack as zeros, as in
-    `_pack_vnni_group`, so the sums are the same."""
+    `_pack_vnni_group`, so the sums are the same. A ragged last j-tile
+    (`rem` < 32 columns) packs through masked loads."""
     comptime if dtype == tdt:
         for s in range(steps):
             var lb = ring + (s % 2) * 1024
             var kr0 = k0 + 32 * s
             var live = min(32, k - kr0)
             var rb = b_view.addr(kr0, j0)
-            if live == 32:
+            if live == 32 and rem == 32:
                 comptime for k2 in range(16):
                     var v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
                     var v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
@@ -1268,20 +1314,7 @@ def _amx_ring_steps[
                         offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]())
                     )
             else:
-                for k2 in range(16):
-                    var v0 = SIMD[dtype, 32](0)
-                    var v1 = SIMD[dtype, 32](0)
-                    if 2 * k2 < live:
-                        v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
-                    if 2 * k2 + 1 < live:
-                        v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
-                    var iv = v0.interleave(v1)
-                    (lb + k2 * 32).unsafe_store(
-                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]())
-                    )
-                    (lb + 512 + k2 * 32).unsafe_store(
-                        offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]())
-                    )
+                _amx_pack_step_ragged(b_view, lb, kr0, k, j0, rem)
             if s < src_steps:
                 _amx_k_step(
                     (a0 + s * 32).unsafe_bitcast[Scalar[tdt]](), a_half, a_stride,
@@ -1329,7 +1362,7 @@ def _amx_tall_tile[
     kt: Pointer[Scalar[tdt], k_org],
     a2: Pointer[Scalar[tdt], m_org], a2_stride: Int,
     scg: Pointer[Float32, s_org],
-    i0: Int, rows2: Int,
+    i0: Int, rows2: Int, rem: Int = 32,
 ):
     """The K sweep of one whole 32-column j-tile for a worker whose rows are
     one 32-row block and a last block of at most 16 rows (`rows2`, read from
@@ -1351,7 +1384,7 @@ def _amx_tall_tile[
             var kr0 = k0 + 32 * s
             var live = min(32, k - kr0)
             var rb = b_view.addr(kr0, j0)
-            if live == 32:
+            if live == 32 and rem == 32:
                 comptime for k2 in range(16):
                     var v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
                     var v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
@@ -1359,16 +1392,7 @@ def _amx_tall_tile[
                     (lb + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]()))
                     (lb + 512 + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]()))
             else:
-                for k2 in range(16):
-                    var v0 = SIMD[dtype, 32](0)
-                    var v1 = SIMD[dtype, 32](0)
-                    if 2 * k2 < live:
-                        v0 = (rb + (2 * k2) * b_view.stride).unsafe_load[width=32]()
-                    if 2 * k2 + 1 < live:
-                        v1 = (rb + (2 * k2 + 1) * b_view.stride).unsafe_load[width=32]()
-                    var iv = v0.interleave(v1)
-                    (lb + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=0]()))
-                    (lb + 512 + k2 * 32).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](iv.slice[32, offset=32]()))
+                _amx_pack_step_ragged(b_view, lb, kr0, k, j0, rem)
             if s < src_steps:
                 _amx_tall_step[dtype](
                     (a0 + s * 32).unsafe_bitcast[Scalar[tdt]](), a_half,
@@ -1380,11 +1404,26 @@ def _amx_tall_tile[
         _tile_store[1](scg + 256, 64)
         _tile_store[2](scg + 512, 64)
         _tile_store[3](scg + 768, 64)
-        _amx_store_c_pair(c_view, scg, i0, j0, 16)
-        _amx_store_c_pair(c_view, scg + 512, i0 + 16, j0, 16)
-        _tile_store[4](scg, 64)
-        _tile_store[5](scg + 256, 64)
-        _amx_store_c_pair(c_view, scg, i0 + 32, j0, rows2)
+        if rem == 32:
+            _amx_store_c_pair(c_view, scg, i0, j0, 16)
+            _amx_store_c_pair(c_view, scg + 512, i0 + 16, j0, 16)
+            _tile_store[4](scg, 64)
+            _tile_store[5](scg + 256, 64)
+            _amx_store_c_pair(c_view, scg, i0 + 32, j0, rows2)
+        else:
+            # A ragged j-tile: only its live columns go to C.
+            var cols0 = min(16, rem)
+            var cols1 = rem - cols0
+            _amx_store_c_tile(c_view, scg, i0, j0, 16, cols0)
+            _amx_store_c_tile(c_view, scg + 512, i0 + 16, j0, 16, cols0)
+            if cols1 > 0:
+                _amx_store_c_tile(c_view, scg + 256, i0, j0 + 16, 16, cols1)
+                _amx_store_c_tile(c_view, scg + 768, i0 + 16, j0 + 16, 16, cols1)
+            _tile_store[4](scg, 64)
+            _tile_store[5](scg + 256, 64)
+            _amx_store_c_tile(c_view, scg, i0 + 32, j0, rows2, cols0)
+            if cols1 > 0:
+                _amx_store_c_tile(c_view, scg + 256, i0 + 32, j0 + 16, rows2, cols1)
 
 
 @always_inline
@@ -1446,6 +1485,82 @@ def _amx_k_step[
         _tile_dp[dtype, 1, 4, 7]()
         if two_tall:
             _tile_dp[dtype, 3, 5, 7]()
+
+
+@no_inline
+def _amx_k_run_pf[
+    dtype: DType, a_org: Origin, b_org: Origin, p_org: Origin
+](
+    a0: Pointer[Scalar[dtype], a_org],
+    b0: Pointer[Scalar[dtype], b_org],
+    b_half: Int,
+    s_lo: Int,
+    s_hi: Int,
+    two_wide: Bool,
+    nt: Bool,
+    pf0: Pointer[Scalar[dtype], p_org],
+    pf_l: Int,
+    idx0: Int,
+    stride_el: Int,
+    r2_0: Int,
+):
+    """`_amx_k_run` for a full-height j-tile that reads the piece's A copy
+    (tiles 1024 elements apart at a0), with one prefetch into the L2 after
+    each tile product: line `idx0` on of the next piece of A, 32 rows of
+    `pf_l` lines at pf0, rows `stride_el` elements apart, row by row."""
+    var r = idx0 // pf_l
+    var col = idx0 % pf_l
+    var live = r < 32
+    var row = pf0 + (r if live else 0) * stride_el
+    if not live:
+        col = 0
+    # Second stream (r2_0 < 32): the rows the first leaves uncovered.
+    var r2 = r2_0
+    var col2 = 0
+    var row2 = pf0 + (r2 if r2 < 32 else 0) * stride_el
+    for s in range(s_lo, s_hi):
+        var pp = row + col * 32
+        if r2 < 32:
+            var p2 = row2 + col2 * 32
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 32)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 64)
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](p2 + 96)
+            col2 += 4
+            if col2 >= pf_l:
+                col2 = 0
+                r2 += 1
+                row2 = row2 + stride_el
+        var a = a0 + s * 1024
+        var b = b0 + s * 512
+        _tile_load[4](a, 64)
+        _tile_load[5](a + 512, 64)
+        if nt:
+            _tile_load_nt[6](b, 64)
+        else:
+            _tile_load[6](b, 64)
+        _tile_dp[dtype, 0, 4, 6]()
+        prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp)
+        _tile_dp[dtype, 2, 5, 6]()
+        prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 32)
+        if two_wide:
+            if nt:
+                _tile_load_nt[7](b + b_half, 64)
+            else:
+                _tile_load[7](b + b_half, 64)
+            _tile_dp[dtype, 1, 4, 7]()
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 64)
+            _tile_dp[dtype, 3, 5, 7]()
+            prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 96)
+        if live:
+            col += 4
+            if col >= pf_l:
+                col = 0
+                r += 1
+                if r >= 32:
+                    live = False
+                else:
+                    row = row + stride_el
 
 
 @always_inline
@@ -2483,6 +2598,71 @@ def _amx_bf16_gemm_geo_impl[
         amx_stamp()
 
 
+@no_inline
+def _amx_sweep_worker_rag[
+    dtype: DType,
+    tdt: DType,
+    c_org: MutOrigin,
+    a_org: ImmOrigin,
+    b_org: ImmOrigin,
+    s_org: ImmOrigin,
+    //,
+    CONVERT_A: Bool = False,
+    NT: Bool = False,
+    PIECES: Bool = False,
+    KS: Bool = False,
+    PRE: Bool = False,
+](
+    c_view: Tile[dtype, c_org],
+    a_view: Tile[tdt, a_org],
+    b_view: Tile[dtype, b_org],
+    a_src: Tile[dtype, s_org],
+    ac_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    bp_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    kt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    mt_buf: Pointer[Scalar[tdt], MutUntrackedOrigin],
+    sc_buf: Pointer[Float32, MutUntrackedOrigin],
+    pad_in_worker: Bool,
+    m: Int,
+    n: Int,
+    k: Int,
+    kp: Int,
+    k_rem: Int,
+    m_rem: Int,
+    num_j_tiles: Int,
+    per: Int,
+    split_m: Bool,
+    num_workers: Int,
+    group: Int,
+    mbb: Int,
+    mblocks: Int,
+    kc_len: Int,
+    num_kblocks: Int,
+    tile_elems: Int,
+    bp_per_worker: Int,
+    sc_per_worker: Int,
+    pf_c: Bool,
+    pack_sub: Int,
+    pack_a: Bool,
+    few_big: Bool,
+    ctr: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    ngroups: Int,
+    chunk: Int,
+    np: Int,
+    nt: Bool,
+    worker_id: Int,
+    slot: Int,
+    ks_c: Pointer[Float32, MutUntrackedOrigin],
+    ks_stride: Int,
+):
+    """`_amx_sweep_worker` for a bf16 ragged N over at most two row blocks
+    (the ring and tall routes with a ragged last j-tile), out of line so the
+    plain worker keeps its code."""
+    _amx_sweep_worker[CONVERT_A=CONVERT_A, NT=NT, PIECES=PIECES, KS=KS, PRE=PRE, RAG=True](
+        c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, slot, ks_c, ks_stride,
+    )
+
+
 @always_inline
 def _amx_sweep_worker[
     dtype: DType,
@@ -2497,6 +2677,7 @@ def _amx_sweep_worker[
     PIECES: Bool = False,
     KS: Bool = False,
     PRE: Bool = False,
+    RAG: Bool = False,
 ](
     c_view: Tile[dtype, c_org],
     a_view: Tile[tdt, a_org],
@@ -2554,6 +2735,17 @@ def _amx_sweep_worker[
     var jt1 = num_j_tiles if split_m else (
         (worker_id + 1) * num_j_tiles
     ) // num_workers
+    # With a ragged last j-tile (N not a multiple of 32) and at most two
+    # row blocks (the ring and tall routes below) the spare j-tiles of an
+    # uneven split go to the first workers, so the worker that holds
+    # the short j-tile is the one with a j-tile fewer (23 j-tiles on 4
+    # workers: 6/6/6/5 in place of 5/6/6/6).
+    var rag = False
+    comptime if RAG and dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not PRE:
+        rag = n % 32 != 0 and mblocks <= 2
+    if rag and not split_m:
+        jt0 = ceildiv(worker_id * num_j_tiles, num_workers)
+        jt1 = ceildiv((worker_id + 1) * num_j_tiles, num_workers)
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
@@ -2582,6 +2774,12 @@ def _amx_sweep_worker[
     var sc = sc_buf + slot * sc_per_worker
     var ablk = ac_buf + slot * 32 * kc_len
     var a_stride = a_view.stride * 2  # bytes per A row
+    # The pieces sweep (bf16) prefetches the next piece of A into the L2
+    # and runs odd pieces' j-tiles backwards (see the pieces loop).
+    # Only from 2048 rows or on a ragged K: 1024-row aligned-K shapes lost
+    # 2-5% in review (1024^3 0.95x).
+    var pfa_env = dtype == DType.bfloat16 and (m >= 2048 or k % 32 != 0)
+    var serp_env = pfa_env
     # A prepacked B (`PackedB`) comes as `b_view`: one K block of the whole
     # padded K per j-tile, `b_view.cols` elements apart, 16 elements per K
     # row (so a K offset of k0 rows is k0 * 16 elements on).
@@ -2732,7 +2930,10 @@ def _amx_sweep_worker[
                             # Every packed panel is its own store stream;
                             # `pack_sub` j-tiles at a time keeps the stream
                             # count within what the cache follows.
-                            if ring or tall:
+                            if (ring or tall) and rag:
+                                # The ring packs a ragged last j-tile too.
+                                pass
+                            elif ring or tall:
                                 var tl = tiles - 1
                                 if (jg + tiles) * 32 > n:
                                     _pack_vnni_group(
@@ -2809,7 +3010,39 @@ def _amx_sweep_worker[
                                         # Step s of the piece's copy sits at
                                         # ablk + 1024 (s - s_lo).
                                         var apc = ablk + (0 - s_lo * 1024)
-                                        for g in range(g_lo, g_hi):
+                                        # Next piece of A: this block's next
+                                        # columns, or the next block's first.
+                                        # The first j-tile of a piece reads its
+                                        # A from the source and was ~1.4 us a
+                                        # piece slower than the others with the
+                                        # source in the L3; the last j-tiles of
+                                        # the piece before prefetch it into the
+                                        # L2, one line after each tile product
+                                        # (four up front per step, or a cursor
+                                        # with a divide per line, cost more than
+                                        # they saved). With the serpentine order
+                                        # below, 1 core: 2048^3 1.04-1.05x,
+                                        # 1024^3 1.01x.
+                                        var pfa_on = pfa_env and not padded_block
+                                        var pf_base = a_view.addr(i0, 0) + s_hi * 32
+                                        var pf_l = ((pc + 2) * steps) // np - s_hi
+                                        if lastp:
+                                            pf_l = steps // np
+                                            if i0 + 64 <= m:
+                                                pf_base = a_view.addr(i0 + 32, 0)
+                                            else:
+                                                pfa_on = False
+                                        var pf_need = ceildiv(32 * max(pf_l, 1), 4 * max(s_hi - s_lo, 1))
+                                        var pf_g0 = max(g_lo + 1, g_hi - pf_need)
+                                        var ng = g_hi - g_lo
+                                        var pf_v0 = pf_g0 - g_lo
+                                        for gv in range(ng):
+                                            # Serpentine: odd pieces sweep the j-tiles
+                                            # backwards, so the j-tile at the turn keeps
+                                            # its accumulators in the tiles.
+                                            var g = g_lo + gv
+                                            if serp_env and pc % 2 == 1:
+                                                g = g_hi - 1 - gv
                                             var j0 = (jg + g) * 32
                                             var rem = min(32, n - j0)
                                             var cols0 = min(16, rem)  # 1..16
@@ -2823,6 +3056,8 @@ def _amx_sweep_worker[
                                                 _tile_zero[1]()
                                                 _tile_zero[2]()
                                                 _tile_zero[3]()
+                                            elif serp_env and gv == 0:
+                                                pass
                                             else:
                                                 _tile_load[0](scg, 64)
                                                 _tile_load[1](scg + 256, 64)
@@ -2831,8 +3066,15 @@ def _amx_sweep_worker[
 
                                             # K sweep: 32 bf16 (16 pairs) per step; C tiles
                                             # stay in registers for the whole piece.
-                                            var fuse = g == g_lo
-                                            if not fuse:
+                                            var fuse = gv == 0
+                                            if not fuse and pfa_on and two_tall and gv >= pf_v0:
+                                                _amx_k_run_pf(
+                                                    apc, bpg, half, s_lo, s_hi, two_wide, nt,
+                                                    pf_base, pf_l, (gv - pf_v0) * (s_hi - s_lo) * 4,
+                                                    a_view.stride,
+                                                    32,
+                                                )
+                                            elif not fuse:
                                                 _amx_k_run(
                                                     apc, 512, 64, 1024, bpg, half,
                                                     s_lo, s_hi, two_tall, two_wide, nt,
@@ -2876,6 +3118,22 @@ def _amx_sweep_worker[
                                                         pc0 + 16 * ks_stride + 16, 4 * ks_stride
                                                     )
                                                     continue
+                                            if serp_env and gv == ng - 1 and not lastp:
+                                                continue
+                                            # Full j-tile, last piece: narrow the upper
+                                            # pair before the lower pair reuses its 2 KB
+                                            # (as in the block end below).
+                                            if lastp and rem == 32:
+                                                _tile_store[0](scg, 64)
+                                                _tile_store[1](scg + 256, 64)
+                                                _amx_store_c_pair(c_view, scg, i0, j0, rows0)
+                                                if two_tall:
+                                                    _tile_store[2](scg, 64)
+                                                    _tile_store[3](scg + 256, 64)
+                                                    _amx_store_c_pair(
+                                                        c_view, scg, i0 + 16, j0, rows1
+                                                    )
+                                                continue
                                             _tile_store[0](scg, 64)
                                             _tile_store[1](scg + 256, 64)
                                             _tile_store[2](scg + 512, 64)
@@ -2916,12 +3174,12 @@ def _amx_sweep_worker[
                                 var scg = sc + (g % 2) * 1024 if num_kblocks == 1 else (
                                     sc + ((ib - ic) * group + g) * 1024
                                 )
-                                if tall and rem == 32:
+                                if tall and (rem == 32 or rag):
                                     if ib == mb0:
                                         _amx_tall_tile(
                                             b_view, c_view, ring_buf, k0, k, j0, steps, src_steps,
                                             a_view.addr(i0, k0), 16 * a_view.stride, a_stride,
-                                            kt, mtb + k0, 2 * kp, scg, i0, m - i0 - 32,
+                                            kt, mtb + k0, 2 * kp, scg, i0, m - i0 - 32, rem,
                                         )
                                     continue
 
@@ -3020,11 +3278,11 @@ def _amx_sweep_worker[
                                                       ablk + s * 32, 16 * kc, 2 * kc,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
-                                          elif ring and rem == 32 and padded_block:
+                                          elif ring and (rem == 32 or rag) and padded_block:
                                               _amx_ring_steps(
                                                   b_view, ring_buf, k0, k, j0, steps, steps,
                                                   mtb + k0, 16 * kp, 2 * kp,
-                                                  kt, two_tall, two_wide, ablk,
+                                                  kt, two_tall, two_wide, ablk, rem,
                                               )
                                           elif padded_block:
                                               for s in range(steps):
@@ -3032,11 +3290,11 @@ def _amx_sweep_worker[
                                                       mtb + k0 + s * 32, 16 * kp, 2 * kp,
                                                       bpg + s * 512, half, two_tall, two_wide, ablk,
                                                   )
-                                          elif ring and rem == 32:
+                                          elif ring and (rem == 32 or rag):
                                               _amx_ring_steps(
                                                   b_view, ring_buf, k0, k, j0, steps, src_steps,
                                                   a_view.addr(i0, k0), 16 * a_view.stride, a_stride,
-                                                  kt, two_tall, two_wide, ablk,
+                                                  kt, two_tall, two_wide, ablk, rem,
                                               )
                                           else:
                                               for s in range(src_steps):
@@ -3068,6 +3326,53 @@ def _amx_sweep_worker[
                                             pc0 + 16 * ks_stride + 16, 4 * ks_stride
                                         )
                                         continue
+                                if last:
+                                    # The last K block narrows straight out of
+                                    # a 2 KB staging block: the upper tile pair
+                                    # is stored and narrowed, then the lower
+                                    # pair over the same 2 KB, and a single K
+                                    # block uses one staging block for every
+                                    # j-tile, so the block end dirties 2 KB of
+                                    # the L1 instead of two 4 KB blocks taken
+                                    # in turn. A partial j-tile keeps the
+                                    # store-all-then-narrow order (interleaved
+                                    # it lost 2-4% at 4096x48x64) but skips the
+                                    # tiles that hold no C (a j-tile of at most
+                                    # 16 columns, a block of at most 16 rows).
+                                    var stg = sc if num_kblocks == 1 else scg
+                                    if rem == 32:
+                                        _tile_store[0](stg, 64)
+                                        _tile_store[1](stg + 256, 64)
+                                        _amx_store_c_pair(c_view, stg, i0, j0, rows0)
+                                        if two_tall:
+                                            _tile_store[2](stg, 64)
+                                            _tile_store[3](stg + 256, 64)
+                                            _amx_store_c_pair(
+                                                c_view, stg, i0 + 16, j0, rows1
+                                            )
+                                        continue
+                                    _tile_store[0](stg, 64)
+                                    if two_wide:
+                                        _tile_store[1](stg + 256, 64)
+                                    if two_tall:
+                                        _tile_store[2](stg + 512, 64)
+                                        if two_wide:
+                                            _tile_store[3](stg + 768, 64)
+                                    _amx_store_c_tile(c_view, stg, i0, j0, rows0, cols0)
+                                    if two_wide:
+                                        _amx_store_c_tile(
+                                            c_view, stg + 256, i0, j0 + 16, rows0, cols1
+                                        )
+                                    if two_tall:
+                                        _amx_store_c_tile(
+                                            c_view, stg + 512, i0 + 16, j0, rows1, cols0
+                                        )
+                                        if two_wide:
+                                            _amx_store_c_tile(
+                                                c_view, stg + 768, i0 + 16, j0 + 16,
+                                                rows1, cols1,
+                                            )
+                                    continue
                                 _tile_store[0](scg, 64)
                                 _tile_store[1](scg + 256, 64)
                                 _tile_store[2](scg + 512, 64)
@@ -3417,6 +3722,14 @@ def _amx_sweep[
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
             else:
+                # A ragged N over at most two row blocks runs its own copy
+                # of the worker (see `_amx_sweep_worker_rag`).
+                comptime if dtype == DType.bfloat16 and not PRE:
+                    if n % 32 != 0 and mblocks <= 2:
+                        _amx_sweep_worker_rag[PRE=PRE](
+                            c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
+                        )
+                        return
                 _amx_sweep_worker[PRE=PRE](
                     c_view, a_view, b_view, a_src, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf, pad_in_worker, m, n, k, kp, k_rem, m_rem, num_j_tiles, per, split_m, num_workers, group, mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker, sc_per_worker, pf_c, pack_sub, pack_a, few_big, ctr, ngroups, chunk, np, nt, worker_id, worker_id, ks_c, 0,
                 )
