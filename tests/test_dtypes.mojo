@@ -496,6 +496,10 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](1171, 634, 671, T(0.01))  # same, A widened per row group, partial last group and panel
     check[DType.float16, P](401, 403, 1201, T(f16_amx_tol(1201)))  # under the copies' size floor, K 1000-2560: 2D grid
     check[DType.float16, P](203, 751, 2169, T(f16_amx_tol(2169)))  # same, past K 2048
+    check[DType.float16, P](859, 73, 1849, T(f16_amx_tol(1849)))  # narrow N, deep K: no-pack tiles on widened A and B
+    check[DType.float16, P](1001, 13, 3001, T(f16_amx_tol(3001)))  # same, up to 16 columns: 12x1 tile
+    check[DType.float16, P](81, 3077, 1159, T(f16_amx_tol(1159)))  # 40-149 rows, wide N: one K panel on a shared widened A
+    check[DType.float16, P](1327, 29, 661, T(0.01))  # 25-31 columns: widened 10x2 tile, M tail
     check[DType.float16, P](6, 2048, 512, T(0.01))    # M = 6 wide-N small box
     check[DType.float16, P](6, 301, 2050, T(0.01))    # M = 6 tall-K, N and K tails
     # AMX-FP16 tile-kernel shapes (tdpfp16ps, same kernel and edge
