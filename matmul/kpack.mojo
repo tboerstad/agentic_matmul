@@ -14,6 +14,7 @@ from matmul.microkernel import RegisterTile, load_a_col, load_b_row
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.atomic import Atomic
+from std.collections import Array
 from std.math import ceildiv
 from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation
 from std.sys import num_physical_cores, simd_width_of, size_of
@@ -68,6 +69,68 @@ def _kpack_rows[
                     _kpack_tile[dtype, t, v, FIRST=FIRST](cp, cstride, ap, astride, bp, kc)
 
 
+@no_inline
+def _kpack_taildot[
+    dtype: DType, R: Int, T: Int, a_org: ImmOrigin, FIRST: Bool
+](
+    cp: Pointer[Scalar[dtype], MutUntrackedOrigin], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    tb: Pointer[Scalar[dtype], MutUntrackedOrigin], kw: Int,
+):
+    """C[R rows x T columns] (+)= A[R x kw] * the T tail columns of a B
+    piece, column t packed as kw contiguous values at tb + t * kw. Each
+    element is one dot product along K; one pass over the A rows serves
+    every column, two vectors per step for one column."""
+    comptime NE = simd_width_of[dtype]()
+    comptime U = 2 if T == 1 else 1
+    comptime STEP = U * NE
+    var tbi = tb.as_imm()
+    var kv = kw - kw % STEP
+    var acc = Array[SIMD[dtype, NE], R * T * U](fill=SIMD[dtype, NE](0))
+    for p in range(0, kv, STEP):
+        var bv = Array[SIMD[dtype, NE], T * U](uninitialized=True)
+        comptime for t in range(T):
+            comptime for u in range(U):
+                bv[t * U + u] = (tbi + t * kw + p + u * NE).unsafe_load[width=NE]()
+        comptime for r in range(R):
+            comptime for u in range(U):
+                var av = (ap + r * astride + p + u * NE).unsafe_load[width=NE]()
+                comptime for t in range(T):
+                    acc[(r * T + t) * U + u] = av.fma(bv[t * U + u], acc[(r * T + t) * U + u])
+    comptime for r in range(R):
+        var ar = ap + r * astride
+        comptime for t in range(T):
+            var sv = acc[(r * T + t) * U]
+            comptime if U == 2:
+                sv += acc[(r * T + t) * U + 1]
+            var s = sv.reduce_add()
+            var bt = tbi + t * kw
+            for p in range(kv, kw):
+                s += ar[p] * bt[p]
+            var dst = cp + r * cstride + t
+            comptime if FIRST:
+                dst[] = s
+            else:
+                dst[] = dst[] + s
+
+
+@always_inline
+def _kpack_taildot_rows[
+    dtype: DType, MR: Int, a_org: ImmOrigin, FIRST: Bool
+](
+    r: Int, tcols: Int,
+    cp: Pointer[Scalar[dtype], MutUntrackedOrigin], cstride: Int,
+    ap: Pointer[Scalar[dtype], a_org], astride: Int,
+    tb: Pointer[Scalar[dtype], MutUntrackedOrigin], kw: Int,
+):
+    comptime for t in range(1, MR + 1):
+        if r == t:
+            if tcols == 1:
+                _kpack_taildot[dtype, t, 1, FIRST=FIRST](cp, cstride, ap, astride, tb, kw)
+            else:
+                _kpack_taildot[dtype, t, 2, FIRST=FIRST](cp, cstride, ap, astride, tb, kw)
+
+
 def ksplit_packed_gemm[
     dtype: DType, MR: Int, MAXV: Int, GM: Int, KG: Int = 64, FUSE: Bool = False
 ](
@@ -100,7 +163,20 @@ def ksplit_packed_gemm[
     var gper = ceildiv(ng, nw)
     var nv = ceildiv(n, NE)
     var nvw = nv * NE
-    var npan = ceildiv(nv, MAXV)
+    # f64 with one or two columns past the last whole vector: those columns
+    # run as dot products along K next to the panels of whole vectors
+    # (`_kpack_taildot`), where a vector of their own made every row block
+    # pay a full vector of FMAs per K step for them (N = 65 is 9 vectors,
+    # three panels of 3, for 8 1/8 vectors of work). Emerald Rapids,
+    # separate processes, 4 cores: 3106x65x8172 1.15x, 3106x66x8172 1.11x,
+    # 200x130x8000 1.12x; 1 core 3106x65x8172 1.09x, 3106x66x8172 1.10x,
+    # 89x89x18833 1.06x; the rest level.
+    var tcols = 0
+    comptime if dtype == DType.float64:
+        if n > NE and 1 <= n % NE <= 2:
+            tcols = n % NE
+    var nvp = nv - (1 if tcols > 0 else 0)
+    var npan = ceildiv(nvp, MAXV)
     var gmax = ceildiv(steps, ng) * KG
     var npc = ceildiv(gmax, kc_req)
     var kc = ceildiv(ceildiv(gmax, npc), NE) * NE
@@ -122,7 +198,7 @@ def ksplit_packed_gemm[
     done_cell[0] = 0
     var done_a = done_cell.unsafe_bitcast[Atomic[Int64]]()
 
-    def worker(wid: Int) {imm phase, imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm ng, imm gper, imm nv, imm nvw, imm npan, imm kc, imm c_len, imm bp_len, imm ap_len, imm steps, imm cur_a, imm done_a}:
+    def worker(wid: Int) {imm phase, imm c_ptr, imm a_view, imm b_view, imm base, imm m, imm n, imm k, imm nw, imm ng, imm gper, imm nv, imm nvp, imm tcols, imm nvw, imm npan, imm kc, imm c_len, imm bp_len, imm ap_len, imm steps, imm cur_a, imm done_a}:
         @always_inline
         def add_rows() {imm c_ptr, imm base, imm m, imm n, imm nw, imm ng, imm nvw, imm c_len, imm wid}:
             # C = the partials added in group order.
@@ -165,7 +241,7 @@ def ksplit_packed_gemm[
                     var v0 = 0
                     var boff = 0
                     for pi in range(npan):
-                        var pv = nv // npan + (1 if pi < nv % npan else 0)
+                        var pv = nvp // npan + (1 if pi < nvp % npan else 0)
                         var j0 = v0 * NE
                         var w = min(pv * NE, n - j0)
                         var dst = bp + boff
@@ -186,6 +262,14 @@ def ksplit_packed_gemm[
                                 unsafe_memcpy(dest=dst + p * pv * NE, src=b_view.addr(p0 + p, j0).unsafe_bitcast[Scalar[CDT]](), count=w)
                         v0 += pv
                         boff += kw * pv * NE
+                    # The tail columns, each as kw contiguous values.
+                    var tb = bp + boff
+                    comptime if not WIDEN:
+                        if tcols > 0:
+                            for p in range(kw):
+                                var s = b_view.addr(p0 + p, nvp * NE).unsafe_bitcast[Scalar[CDT]]()
+                                for t in range(tcols):
+                                    tb[t * kw + p] = s[t]
                     comptime if WIDEN:
                         # The A columns of this piece, all rows, as f32 at
                         # stride kw.
@@ -204,7 +288,7 @@ def ksplit_packed_gemm[
                         v0 = 0
                         boff = 0
                         for pi in range(npan):
-                            var pv = nv // npan + (1 if pi < nv % npan else 0)
+                            var pv = nvp // npan + (1 if pi < nvp % npan else 0)
                             comptime if WIDEN:
                                 if p0 == k0:
                                     _kpack_rows[CDT, MR, MAXV, FIRST=True](
@@ -229,6 +313,18 @@ def ksplit_packed_gemm[
                                     )
                             v0 += pv
                             boff += kw * pv * NE
+                        comptime if not WIDEN:
+                            if tcols > 0:
+                                if p0 == k0:
+                                    _kpack_taildot_rows[CDT, MR, FIRST=True](
+                                        r, tcols, cp + i * nvw + nvp * NE, nvw,
+                                        a_view.addr(i, p0).unsafe_bitcast[Scalar[CDT]](), a_view.stride, tb, kw,
+                                    )
+                                else:
+                                    _kpack_taildot_rows[CDT, MR, FIRST=False](
+                                        r, tcols, cp + i * nvw + nvp * NE, nvw,
+                                        a_view.addr(i, p0).unsafe_bitcast[Scalar[CDT]](), a_view.stride, tb, kw,
+                                    )
                 comptime if FUSE:
                     _ = done_a[].fetch_add(1)
         comptime if FUSE:
