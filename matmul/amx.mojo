@@ -2071,9 +2071,38 @@ def _amx_split_2d[dtype: DType](
     kept: 192x320x512 0.96x, 640x160x512 0.89x, 640x192x512 0.71x,
     416x320x512 0.88x, 320x320x512 0.97x (in one process), and under 25
     units 128x160x700 0.95x (in review)."""
-    return _amx_split_2d_test(
-        split_m, num_workers, mblocks, num_j_tiles, k
-    ) and not _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
+    return (
+        _amx_split_2d_test(split_m, num_workers, mblocks, num_j_tiles, k)
+        and not _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
+    ) or _amx_exact_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
+
+
+def _amx_exact_2d[dtype: DType](
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """Whether a bf16 grid that the column split shares out evenly (4 or 8
+    j-tiles on 4 workers) still splits two by two: 15-20 row blocks, K
+    256-768. On the column split each worker sweeps every A block for one
+    or two j-tiles, so all four read the whole of A and use each A block
+    once or twice; two by two each reads half of A and uses each block
+    twice as often, for packing half of B in place of a quarter. Per-worker
+    timeline (4 cores): 512x256x256 workers 20-25 us on the column split
+    against 14.3 us for the same share alone on one core, 16.5 us two by
+    two. Emerald Rapids, 4 cores, warm, separate processes, 16-24 rounds:
+    640x256x256 1.40-1.54x, 512x256x256 1.29-1.49x, 640x128x400 1.27-1.39x,
+    640x128x768 1.35x, 576x256x400 1.29x, 512x128x512 1.11-1.23x,
+    512x256x512 1.13-1.15x, 640x128x512 1.12x. Not under 15 row blocks
+    (384x128x256 0.92-1.11x, 320x128x512 0.95-1.26x, 256 rows 0.89-1.0x),
+    from 704 rows (768x256x512 0.98x), past K 768 (512x128x1024 1.0x), at
+    12 j-tiles (448x384x512 0.90-1.0x, 384x384x768 0.95x)."""
+    comptime if dtype != DType.bfloat16:
+        return False
+    return (
+        not split_m and num_workers == 4
+        and (num_j_tiles == 4 or num_j_tiles == 8)
+        and 15 <= mblocks <= 20
+        and 256 <= k <= 768
+    )
 
 
 def _amx_low_2d[dtype: DType](
