@@ -371,6 +371,11 @@ def packed_gemm[
     scratch.release()
 
 
+# Floats between the workers' widened row-group buffers in `pack_b_only_2d`
+# (two pages and a line, as nopack's _WORKER_GAP).
+comptime _GROUP_GAP = 2064
+
+
 @always_inline
 def pack_b_only_2d[
     dtype: DType, MR: Int, NR: Int, KU: Int, FAST: Bool = False
@@ -464,7 +469,19 @@ def pack_b_only_2d[
     # that follows uses the workspace's first lines, which then sat
     # modified in other cores' caches (256^3 after 400x2600x400 0.87x).
     var aw_off = max(cur_off + num_workers * 64, 2 << 20) if WIDEN_A else cur_off + num_workers * 64
-    var aw_bytes = (m * k * 4 + 63) & ~63 if WIDEN_A else 0
+    # Row blocking widens A per row group instead: each worker widens the
+    # group it takes into a private buffer (GROWS rows, a gap apart) and
+    # runs its columns from there. Every worker then widens all of A once
+    # (f16 reads hit the source, clean in shared caches), where the shared
+    # copy was written by each core in a row band and read by all: the
+    # tiles reading lines another core had just written ran ~10% slower
+    # than f32 on its own A (845x459x1159, 1171x634x671, 400x400x1200).
+    comptime GROWS = MB_PANELS * MR
+    var gw = WIDEN_A and blocked
+    var gw_per = (GROWS * k + _GROUP_GAP + 15) // 16 * 16
+    var aw_bytes = 0
+    comptime if WIDEN_A:
+        aw_bytes = num_workers * gw_per * 4 if gw else (m * k * 4 + 63) & ~63
     var scratch = Scratch(aw_off + aw_bytes)
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
     var aw = (scratch.ptr + aw_off).unsafe_bitcast[Float32]()
@@ -525,7 +542,27 @@ def pack_b_only_2d[
                 rows, cols, True,
             )
 
-    def worker(worker_id: Int) {imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm ch, imm num_rg, imm cur_a}:
+    @always_inline
+    def run_tile_g(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin], ab: Pointer[Float32, MutUntrackedOrigin], g0: Int) {imm c_view, imm m, imm k}:
+        # run_tile with A from a row group's widened buffer (rows from g0).
+        var i0 = ip * MR
+        var rows = min(MR, m - i0)
+        var at = Tile(ab.as_imm(), GROWS, k, k)
+        var li = i0 - g0 * MR
+        if rows == MR and cols == NR:
+            full_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                c_view.sub(i0, jr), at.addr(li, 0), 1, k, bp_panel, k, True,
+            )
+        elif rows == MR:
+            partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                c_view.sub(i0, jr), at.addr(li, 0), 1, k, bp_panel, k, cols, True,
+            )
+        else:
+            masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
+                c_view.sub(i0, jr), at.sub(li, 0), bp_panel, k, rows, cols, True,
+            )
+
+    def worker(worker_id: Int) {imm a_view, imm aw, imm m, imm gw, imm gw_per, imm run_tile_g, imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm ch, imm num_rg, imm cur_a}:
         var bp_base = bp_buf + worker_id * buf_cols * k * NR
         # The columns packed in this worker's buffer: [have_s, have_e].
         var have_s = -1
@@ -554,6 +591,29 @@ def pack_b_only_2d[
                         have_s = col_s
                         have_e = col_e
                     var g0 = g * MB_PANELS
+                    comptime if WIDEN_A:
+                        if gw:
+                            var ab = aw + worker_id * gw_per
+                            var widened = False
+                            for col in range(col_s, col_e + 1):
+                                var lo = max(g0, start - col * num_i_panels)
+                                var hi = min(
+                                    min(g0 + MB_PANELS, num_i_panels),
+                                    end - col * num_i_panels,
+                                )
+                                if lo >= hi:
+                                    continue
+                                if not widened:
+                                    var r0 = g0 * MR
+                                    var r1 = min(m, (g0 + MB_PANELS) * MR)
+                                    _widen_a_into(a_view, r0, r1 - r0, ab)
+                                    widened = True
+                                var jr = col * NR
+                                var cols = min(NR, n - jr)
+                                var bp_panel = bp_base + (col - col_s) * k * NR
+                                for ip in range(lo, hi):
+                                    run_tile_g(ip, jr, cols, bp_panel, ab, g0)
+                            continue
                     for col in range(col_s, col_e + 1):
                         var lo = max(g0, start - col * num_i_panels)
                         var hi = min(
@@ -592,7 +652,8 @@ def pack_b_only_2d[
             if r1 > r0:
                 _widen_a_into(a_view, r0, r1 - r0, aw + r0 * k)
 
-        fork_join(widen, num_workers)
+        if not gw:
+            fork_join(widen, num_workers)
     fork_join(worker, num_workers)
     scratch.release()
 

@@ -1,10 +1,10 @@
 """K-split GEMM for small M x N with a deep K."""
 
 from matmul.cpu_cache import l2_cache_size
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from matmul.microkernel import RegisterTile, compute_dtype, load_a_col, load_b_row
-from matmul.nopack import _nopack_rows, _widen_a_into
+from matmul.nopack import _nopack_block, _nopack_rows, _widen_a_into, _widen_rows_lined
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
@@ -112,7 +112,7 @@ def _ksplit_slice[
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin,
 ](
     c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org],
-    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin],
+    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin], ev: Bool = True,
 ):
     """One worker's K slice, in K pieces when the slice outgrows half the L2.
 
@@ -151,11 +151,11 @@ def _ksplit_slice[
                 var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
                 var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
                 if p0 == 0:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk)
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk, ev)
                 else:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk)
+                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk, ev)
             return
-    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, bpk)
+    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, bpk, ev)
 
 
 @always_inline
@@ -164,7 +164,7 @@ def _ksplit_piece[
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
 ](
     c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org],
-    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin],
+    bpk: Pointer[Scalar[dtype], MutUntrackedOrigin], ev: Bool = True,
 ):
     """`_ksplit_run` over B as it is, or over a copy of the slice whose rows
     start on a cache line.
@@ -197,17 +197,67 @@ def _ksplit_piece[
                 # The row's last columns, as one vector that ends with it.
                 (dst + last).unsafe_store((src + last).unsafe_load[width=NELTS]())
             _ksplit_run[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](
-                c, a, Tile(bpk.as_imm(), b.rows, b.cols, ns)
+                c, a, Tile(bpk.as_imm(), b.rows, b.cols, ns), ev
             )
             return
-    _ksplit_run[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](c, a, b)
+    _ksplit_run[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](c, a, b, ev)
+
+
+@always_inline
+def _even_blocks[dtype: DType, MR: Int, NR_VECS: Int, NELTS: Int](m: Int, n: Int) -> Bool:
+    """Whether `_ksplit_run` cuts m rows over n whole-vector columns into
+    even blocks of 6-9 rows on a three-vector tile (`_ksplit_even`) instead
+    of blocks of MR = 6 rows on the four-vector one. f32 on 32 registers
+    only, under _ALIGN_ROWS rows (measured there; from it the slice is
+    copied and the 6x4 tile keeps its unrolled K loop).
+
+    The 6x4 tile loads four B vectors per 24 FMAs and leaves m % 6 rows to
+    a short block that streams the slice once more (7 rows: 6 + 1). A 9x3
+    tile loads three per 27, and when the columns are a multiple of three
+    vectors (or fewer than four) both run without a narrower last tile.
+    Emerald Rapids, 4 cores, K = 7562, in one binary against the 6x4
+    blocks: N = 85 (6 vectors) 7 rows 1.36x, 8 1.31x, 13 1.21x, 14 1.13x,
+    16 1.07x, 18 1.06x, 19 1.14x, 25 1.17x, 27 1.11x, 32 1.10x, 36 1.05x,
+    50 1.08x, 64-150 1.03-1.05x (10, 12, 24, 30 rows level: 10-12 keep the
+    6x4 blocks); N = 96 1.07-1.08x at 18 rows, 1.05x at 100; N = 144 (9 vectors)
+    14-27 rows 1.04-1.09x; N = 36-48 8-150 rows 1.10-1.30x. On five
+    vectors (N = 80) only where a 1-2 row block goes away (7 rows 1.28x, 8
+    1.18x, 13 1.13x, 14 1.07x, 19 1.10x, 20 1.07x, 25 1.08x; 16-150 rows
+    otherwise 0.98-1.03x). Other widths lost from 15 rows (N = 64 0.84x,
+    112 0.93-0.98x, 128 0.92x, 160 0.93x, 200 0.87x), but 7-9 rows as one
+    block won on all but whole 4-vector tiles (N = 70 1.25x, 100 1.15x,
+    112 1.09-1.16x, 160-200 1.07x; N = 64 0.92x, 128 level). Same K order
+    per element: C is bit for bit the same."""
+    comptime if not (
+        dtype == DType.float32 and NELTS == 16 and MR == 6 and NR_VECS == 4
+    ):
+        return False
+    if m < 7 or (10 <= m <= 12) or m >= _ALIGN_ROWS:
+        return False
+    var nv = ceildiv(n, NELTS)
+    return (
+        nv <= 3 or nv == 6 or nv == 9
+        or (m <= 9 and nv % 4 != 0)
+        or (nv == 5 and m <= 26 and 1 <= m % 6 <= 2)
+    )
+
+
+@always_inline
+def _ksplit_even[
+    dtype: DType, cdtype: DType, NELTS: Int,
+    c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
+](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org], i: Int, r: Int):
+    """Rows [i, i+r) of C, 6 <= r <= 9, on an r x 3-vector tile."""
+    comptime for t in range(6, 10):
+        if r == t:
+            _nopack_block[dtype, cdtype, t, 3, NELTS, ACC=ACC](c, a, b, i)
 
 
 @always_inline
 def _ksplit_run[
     dtype: DType, cdtype: DType, MR: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ACC: Bool = False,
-](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org]):
+](c: Tile[dtype, c_org], a: Tile[dtype, a_org], b: Tile[dtype, b_org], ev: Bool = True):
     """All of C over a K range of A and B (added into C when ACC).
 
     Every MR-row block streams the slice of B. With more than one row block
@@ -240,9 +290,17 @@ def _ksplit_run[
                 bt[t * kw + p] = b.addr(p, nm + t)[]
         var cm = Tile[dtype, c_org](c.ptr, c.rows, nm, c.stride)
         var bm = Tile[dtype, b_org](b.ptr, b.rows, nm, b.stride)
-        for i in range(0, a.rows, MR):
+        var even = ev and _even_blocks[dtype, MR, NR_VECS, NELTS](a.rows, nm)
+        var nb = ceildiv(a.rows, 9 if even else MR)
+        for bi in range(nb):
+            var i = bi * MR
             var r = min(MR, a.rows - i)
-            _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](cm, a, bm, i, r)
+            if even:
+                i = (bi * a.rows) // nb
+                r = ((bi + 1) * a.rows) // nb - i
+                _ksplit_even[dtype, cdtype, NELTS, ACC=ACC](cm, a, bm, i, r)
+            else:
+                _nopack_rows[dtype, cdtype, MR, NR_VECS, NELTS, ACC=ACC](cm, a, bm, i, r)
             for ri in range(r):
                 var ar = a.addr(i + ri, 0)
                 for t in range(tail):
@@ -265,6 +323,16 @@ def _ksplit_run[
                     comptime if ACC:
                         acc += c.addr(i + ri, nm + t)[].cast[cdtype]()
                     c.addr(i + ri, nm + t)[] = acc.cast[dtype]()
+        return
+    if ev and _even_blocks[dtype, MR, NR_VECS, NELTS](a.rows, b.cols) and (
+        l2_cache_size() <= 0 or b.rows * b.cols * elem <= l2_cache_size()
+    ):
+        var nb = ceildiv(a.rows, 9)
+        for bi in range(nb):
+            var i = (bi * a.rows) // nb
+            _ksplit_even[dtype, cdtype, NELTS, ACC=ACC](
+                c, a, b, i, ((bi + 1) * a.rows) // nb - i
+            )
         return
     var cw = b.cols
     if a.rows > MR:
@@ -325,7 +393,14 @@ def ksplit_gemm[
     var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
     var bpks = parts + p_len
 
-    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm parts, imm m, imm n, imm k, imm nw, imm mn, imm bpks, imm b_len, imm steps}:
+    # Even 9-row blocks on a warm pool only: one call per 20 ms read 0.95x
+    # on f32 18x85x7562 (B from DRAM). Asked only where they would run.
+    var ev = (
+        _even_blocks[dtype, MR, NR_VECS, NELTS](m, n)
+        or _even_blocks[dtype, MR, NR_VECS, NELTS](m, n - n % NELTS)
+    ) and pool_warm_peek()
+
+    def worker(wid: Int) {imm c_view, imm a_view, imm b_view, imm parts, imm m, imm n, imm k, imm nw, imm mn, imm bpks, imm b_len, imm steps, imm ev}:
         # K slices on 64-element boundaries so each A row slice starts on a
         # cache line when A's rows do.
         var k0 = min(k, ((wid * steps) // nw) * 64)
@@ -334,11 +409,11 @@ def ksplit_gemm[
         var bw = Tile(b_view.addr(k0, 0), k1 - k0, n, b_view.stride)
         if wid == 0:
             _ksplit_slice[dtype, CDT, MR, NR_VECS, NELTS](
-                c_view, aw, bw, bpks + wid * b_len
+                c_view, aw, bw, bpks + wid * b_len, ev
             )
         else:
             _ksplit_slice[dtype, CDT, MR, NR_VECS, NELTS](
-                Tile(parts + (wid - 1) * mn, m, n, n), aw, bw, bpks + wid * b_len
+                Tile(parts + (wid - 1) * mn, m, n, n), aw, bw, bpks + wid * b_len, ev
             )
 
     fork_join(worker, nw)
@@ -389,6 +464,7 @@ def _widen_rows[
 @always_inline
 def _widen_ksplit_piece[
     MR: Int, NR_VECS: Int, ACC: Bool, dtype: DType, a_org: ImmOrigin, b_org: ImmOrigin,
+    ALW: Bool = True,
 ](
     a_view: Tile[dtype, a_org],
     b_view: Tile[dtype, b_org],
@@ -440,10 +516,21 @@ def _widen_ksplit_piece[
         return
     # The B slice, widened (kw x n, dense).
     var bsrc = Tile(b_view.addr(k0, 0), kw, n, b_view.stride)
-    _widen_rows(bsrc, 0, kw, bp)
+    # Each row of the copy on a cache line (a row stride of whole vectors;
+    # dense rows of N floats put most of the tile's B loads across two
+    # lines). f16, Emerald Rapids, 4 cores, warm, in one binary against the
+    # dense copy: 200x190x3000 1.11-1.15x, 300x85x8000 1.07-1.13x,
+    # 400x100x8000 1.03-1.10x, 3106x85x8172 1.06-1.09x; 300x96x8000 (whole
+    # vectors: the dense copy as before) level. Same values in the same
+    # order: C is bit for bit the same.
+    var bs = ((n + NELTS - 1) // NELTS * NELTS) if ALW else n
+    if bs == n:
+        _widen_rows(bsrc, 0, kw, bp)
+    else:
+        _widen_rows_lined(bsrc, kw, bp, bs)
     var asrc = Tile(a_view.ptr + k0, m, kw, a_view.stride)
     var ct = Tile(cp, m, n, n)
-    var bt = Tile(bp.as_imm(), kw, n, n)
+    var bt = Tile(bp.as_imm(), kw, n, bs)
     # One or two columns past a whole vector (N = 65) would cost the
     # tile a full masked vector per row and K step: they go through dot
     # products of each widened A row against a K-contiguous copy of the
@@ -454,9 +541,9 @@ def _widen_ksplit_piece[
     var nm = n - tail
     for t in range(tail):
         for p in range(kw):
-            tc[t * kw + p] = bp[p * n + nm + t]
+            tc[t * kw + p] = bp[p * bs + nm + t]
     var cm = Tile(cp, m, nm, n)
-    var bm = Tile(bp.as_imm(), kw, nm, n)
+    var bm = Tile(bp.as_imm(), kw, nm, bs)
     for i in range(0, m, MR):
         var r = min(MR, m - i)
         _widen_rows(asrc, i, r, ap)
@@ -490,7 +577,7 @@ def _widen_ksplit_piece[
 
 
 def widen_ksplit_gemm[
-    dtype: DType, MR: Int, NR_VECS: Int
+    dtype: DType, MR: Int, NR_VECS: Int, ALW: Bool = True
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """`ksplit_gemm` for a storage dtype narrower than f32 (f16, bf16): each
     worker widens its K slice of B to f32 once, then widens A one MR-row
@@ -524,7 +611,7 @@ def widen_ksplit_gemm[
     # Per worker: an f32 partial C (m x n), the f32 B slice (kmax x n), and
     # one f32 A block (MR x kmax), each rounded to a whole cache line.
     var c_len = (mn + 15) // 16 * 16
-    var b_len = (kp * n + 15) // 16 * 16
+    var b_len = kp * ((n + 15) // 16 * 16)
     var a_len = (MR * kp + 15) // 16 * 16
     var per = c_len + b_len + a_len
     var scratch = Scratch(nw * per * 4)
@@ -540,9 +627,9 @@ def widen_ksplit_gemm[
         while p0 < k1:
             var kw = min(kp, k1 - p0)
             if p0 == k0:
-                _widen_ksplit_piece[MR, NR_VECS, False](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+                _widen_ksplit_piece[MR, NR_VECS, False, ALW=ALW](a_view, b_view, cp, bp, ap, m, n, p0, kw)
             else:
-                _widen_ksplit_piece[MR, NR_VECS, True](a_view, b_view, cp, bp, ap, m, n, p0, kw)
+                _widen_ksplit_piece[MR, NR_VECS, True, ALW=ALW](a_view, b_view, cp, bp, ap, m, n, p0, kw)
             p0 += kw
 
     fork_join(worker, nw)
