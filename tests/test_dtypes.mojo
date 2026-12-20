@@ -501,6 +501,8 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](277, 2269, 2749, T(f16_amx_tol(2749)))  # same, K 2561-3300 from 600 columns
     check[DType.float16, P](859, 73, 1849, T(f16_amx_tol(1849)))  # narrow N, deep K: no-pack tiles on widened A and B
     check[DType.float16, P](1001, 13, 3001, T(f16_amx_tol(3001)))  # same, up to 16 columns: 12x1 tile
+    check[DType.float16, P](263, 175, 1377, T(f16_amx_tol(1377)))  # same, 136-176 columns to K 1600
+    check[DType.float16, P](1281, 107, 2971, T(f16_amx_tol(2971)))  # same, B 1-1.25 MB
     check[DType.float16, P](81, 3077, 1159, T(f16_amx_tol(1159)))  # 40-149 rows, wide N: one K panel on a shared widened A
     check[DType.float16, P](1327, 29, 661, T(0.01))  # 25-31 columns: widened 10x2 tile, M tail
     check[DType.float16, P](55, 19, 7211, T(f16_amx_tol(7211)))  # 17-24 columns, deep K: widened zy tile
