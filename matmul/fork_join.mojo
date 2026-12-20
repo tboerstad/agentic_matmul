@@ -424,8 +424,19 @@ async def _helper(
         if cells[_EPOCH].load() != epoch:
             break
         polls += 1
-        if polls & 63 == 0 and perf_counter_ns() - idle_start > spin_ns:
-            break
+        if polls & 63 == 0:
+            # Count the spin window from the end of the last call: while a
+            # call still holds the lock (other items running), the idle time
+            # is restarted. A helper that timed out mid-call left a pool that
+            # `pool_is_warm` still read as warm, so the next small call took
+            # a warm route and paid the 30-40 us wake: f16 512x2048x11008 on
+            # a static K-panel split ran its shares more than 0.5 ms apart,
+            # and a 64^3 call right after it took 40 us against 10.
+            var now = perf_counter_ns()
+            if cells[_LOCK].load() != 0:
+                idle_start = now
+            elif now - idle_start > spin_ns:
+                break
         _pause()
     # Leaving is always safe: the caller claims every item no helper takes.
     _ = live[].fetch_sub(1)
