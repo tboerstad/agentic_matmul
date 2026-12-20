@@ -784,6 +784,18 @@ def packed_ksplit_gemm[
     comptime NR_VECS = NR // NELTS
     comptime ALIGN = 64 // size_of[Scalar[dtype]]()
 
+    # With one core there is no K split to run: the sweep would pack all of
+    # B for a few dozen rows. The column bands pack each B piece while the
+    # first row block runs over it, and that ran ahead on one core
+    # (Emerald Rapids, separate processes): f64 24x120x5000 1.32x,
+    # 16x256x4000 1.31x, 6x500x5000 1.29x, 32x64x8000 1.27x, 10x500x3000
+    # 1.17x, 64x384x5000 1.13x, 200x300x3000 1.13x, 33x722x1907 1.08x;
+    # f32 73x909x3793 1.10x, 150x600x1500 1.09x, 79x1323x3380 1.08x, the
+    # rest level.
+    if num_physical_cores() == 1:
+        colband_gemm[dtype, MR, 4, 2](c, a, b, 512)
+        return
+
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
