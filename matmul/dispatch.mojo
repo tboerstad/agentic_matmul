@@ -1492,11 +1492,14 @@ def matmul_dispatch[
         # level (300x400x3000, 200x2000x3000, 150x600x4000),
         # and so did 300 columns and fewer at process level (180x300x1100,
         # 250x260x1300); under 150 rows or K 1000 level or lost
-        # (128x400x1200 0.98x, 800x400x400 0.93x).
+        # (128x400x1200 0.98x, 800x400x400 0.93x). From 600 columns it
+        # held to K 3300 (373x4801x2657 1.16x, 275x2268x2748 1.24x,
+        # 574x963x2802 1.26x, 300x800x3000 1.25x, 800x900x2700 1.23x,
+        # 1000x2000x3000 1.20x, 250x1500x3300 1.10x; 400x5000x3500 level).
         if (
             n > 300
             and m >= 150
-            and 1000 <= k <= 2560
+            and (1000 <= k <= 2560 or (2560 < k <= 3300 and n >= 600))
             and m * k <= (8 << 20)
             and not _widen_f16_ok(m, n, k)
         ):
