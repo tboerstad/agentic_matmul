@@ -1448,7 +1448,23 @@ def matmul_dispatch[
         # 859x73x1849 1.30x; up to 16 columns the 12x1 tile (3000x16x6000
         # 1.7x, 1000x8x8000 2.0x, 500x12x2000 2.7x). Under 150 rows it
         # lost (32x64x4000 0.76x, 60x100x2400 0.82x, 128x32x8000 0.93x).
-        if m >= 150 and n <= 128 and k >= 1024 and k * n * 4 <= (1 << 20):
+        # Past those (up to 176 columns or a 1.25 MB B) it held from 300
+        # rows, or to K 1600 (process level, warm: 1279x107x2971 1.15x,
+        # 262x183x1377 1.17x, 1204x167x1818 1.26x, 2979x164x1773 1.20x,
+        # 833x168x1590 2.55x, 1462x175x1506 1.27x, 158x189x1313 1.13x);
+        # under 300 rows over a deeper K it lost (153x87x3754 0.91x,
+        # 246x163x2186 0.92x), and so did a larger B (2768x134x2845 0.97x);
+        # 180-192 columns read level after an f32 call (935x184x1369 0.98x),
+        # and a 1-7 column tail past 128 lost (591x130x2022 0.81x).
+        if m >= 150 and k >= 1024 and (
+            (n <= 128 and k * n * 4 <= (1 << 20))
+            or (
+                (n <= 128 or 136 <= n <= 176) and k * n * 4 <= (5 << 18)
+                and (m >= 300 or k <= 1600)
+                # A B past 1 MB, cold, lost (1348x175x1734 0.93x).
+                and (k * n * 4 <= (1 << 20) or pool_is_warm())
+            )
+        ):
             if n <= 16:
                 nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
             else:
