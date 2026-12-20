@@ -792,8 +792,34 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
 
 
 @always_inline
+def _hilo_part[MODE: Int, W: Int](v: SIMD[DType.float16, W]) -> SIMD[DType.bfloat16, W]:
+    """One term of the exact bf16 split of f16 values (see
+    `amx_f16_hilo_gemm`): MODE 0 the high part (x truncated to 8 significant
+    bits, exact in bf16), 1 the low part x - hi (at most 3 significant bits,
+    exact in bf16; 0 for inf/NaN), 2 the high part with inf/NaN as 0. Both
+    parts are exact in bf16, so each is the top half of its f32 bits."""
+    var x = v.cast[DType.float32]()
+    var bits = bitcast[DType.uint32, W](x)
+    comptime if MODE == 0:
+        return bitcast[DType.bfloat16, W]((bits >> 16).cast[DType.uint16]())
+    var fin = (bits & SIMD[DType.uint32, W](0x7F800000)).ne(SIMD[DType.uint32, W](0x7F800000))
+    comptime if MODE == 1:
+        var h = bitcast[DType.float32, W](bits & SIMD[DType.uint32, W](0xFFFF0000))
+        var lb = bitcast[DType.uint32, W](x - h)
+        return bitcast[DType.bfloat16, W](fin.select(lb >> 16, SIMD[DType.uint32, W](0)).cast[DType.uint16]())
+    return bitcast[DType.bfloat16, W](fin.select(bits >> 16, SIMD[DType.uint32, W](0)).cast[DType.uint16]())
+
+
+@always_inline
+def _cvt_t[dtype: DType, tdt: DType, MODE: Int, W: Int](v: SIMD[dtype, W]) -> SIMD[tdt, W]:
+    comptime if MODE < 0:
+        return v.cast[tdt]()
+    return rebind[SIMD[tdt, W]](_hilo_part[MODE, W](rebind[SIMD[DType.float16, W]](v)))
+
+
+@always_inline
 def _pack_vnni_pair[
-    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin, ROWS: Int
+    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin, ROWS: Int, MODE: Int = -1
 ](
     r0: Pointer[Scalar[dtype], b_org],
     r1: Pointer[Scalar[dtype], b_org],
@@ -819,7 +845,7 @@ def _pack_vnni_pair[
         comptime if ROWS == 2:
             v1 = (r1 + 16 * p).unsafe_load[width=16]()
         var dst = row + (p // 2) * tile_elems + (p % 2) * half
-        dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
+        dst.unsafe_store(offset=0, val=_cvt_t[dtype, tdt, MODE, 16](v0).interleave(_cvt_t[dtype, tdt, MODE, 16](v1)))
     if tail > 0:
         # The partial panel through masked loads: the scalar copy it used to
         # take ran once per row pair, and with N = 31 at K = 3000 packing B
@@ -836,7 +862,7 @@ def _pack_vnni_pair[
             v0 = masked_load[16](r0 + 16 * p, mask, SIMD[dtype, 16](0))
         comptime if ROWS == 2:
             v1 = masked_load[16](r1 + 16 * p, mask, SIMD[dtype, 16](0))
-        dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
+        dst.unsafe_store(offset=0, val=_cvt_t[dtype, tdt, MODE, 16](v0).interleave(_cvt_t[dtype, tdt, MODE, 16](v1)))
 
 
 @no_inline
@@ -898,6 +924,109 @@ def _pack_vnni_onepass[
 
 
 @always_inline
+def _pack_vnni_group_hilo[
+    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin
+](
+    b: Tile[dtype, b_org],
+    bp: Pointer[Scalar[tdt], bp_org],
+    j_base: Int,
+    n: Int,
+    k0: Int,
+    kc: Int,
+    tile_elems: Int,
+    tiles: Int,
+):
+    """`_pack_vnni_group` over the virtual B of `amx_f16_hilo_gemm`: three
+    copies of B stacked along K, each padded to whole 32-deep steps (kp0
+    rows), holding hi(B), hi(B) with inf/NaN as 0, and lo(B)."""
+    var cols = min(32 * tiles, n - j_base)
+    var kb = b.rows
+    var kp0 = 32 * ceildiv(kb, 32)
+    var pf = (b.stride * size_of[Scalar[dtype]]()) % 1024 != 0
+    comptime LINE = 64 // size_of[Scalar[dtype]]()
+    if k0 == 0 and kc == 3 * kp0:
+        # One K block holds all three copies: read each B row pair once and
+        # write its three packed rows.
+        var half = tile_elems // 2
+        var full = cols // 32
+        var o1 = (kp0 // 2) * 32
+        for k2 in range(kp0 // 2):
+            var q = 2 * k2
+            var row = bp + k2 * 32
+            if q >= kb:
+                _pack_vnni_pair[ROWS=0](b.addr(0, j_base), b.addr(0, j_base), row, tile_elems, cols)
+                _pack_vnni_pair[ROWS=0](b.addr(0, j_base), b.addr(0, j_base), row + o1, tile_elems, cols)
+                _pack_vnni_pair[ROWS=0](b.addr(0, j_base), b.addr(0, j_base), row + 2 * o1, tile_elems, cols)
+                continue
+            var r0 = b.addr(q, j_base)
+            var r1 = b.addr(min(q + 1, kb - 1), j_base)
+            if pf and q + 17 < kb:
+                for o in range(0, cols, LINE):
+                    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                        b.addr(q + 16, j_base + o)
+                    )
+                    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                        b.addr(q + 17, j_base + o)
+                    )
+            if q + 1 < kb:
+                for t in range(full):
+                    var v0 = rebind[SIMD[DType.float16, 32]]((r0 + 32 * t).unsafe_load[width=32]())
+                    var v1 = rebind[SIMD[DType.float16, 32]]((r1 + 32 * t).unsafe_load[width=32]())
+                    var dst = row + t * tile_elems
+                    var i0 = _hilo_part[0, 32](v0).interleave(_hilo_part[0, 32](v1))
+                    var i1 = _hilo_part[2, 32](v0).interleave(_hilo_part[2, 32](v1))
+                    var i2 = _hilo_part[1, 32](v0).interleave(_hilo_part[1, 32](v1))
+                    dst.unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i0.slice[32, offset=0]()))
+                    (dst + half).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i0.slice[32, offset=32]()))
+                    (dst + o1).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i1.slice[32, offset=0]()))
+                    (dst + o1 + half).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i1.slice[32, offset=32]()))
+                    (dst + 2 * o1).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i2.slice[32, offset=0]()))
+                    (dst + 2 * o1 + half).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](i2.slice[32, offset=32]()))
+                if cols > 32 * full:
+                    var rt = row + full * tile_elems
+                    _pack_vnni_pair[ROWS=2, MODE=0](r0 + 32 * full, r1 + 32 * full, rt, tile_elems, cols - 32 * full)
+                    _pack_vnni_pair[ROWS=2, MODE=2](r0 + 32 * full, r1 + 32 * full, rt + o1, tile_elems, cols - 32 * full)
+                    _pack_vnni_pair[ROWS=2, MODE=1](r0 + 32 * full, r1 + 32 * full, rt + 2 * o1, tile_elems, cols - 32 * full)
+            else:
+                _pack_vnni_pair[ROWS=1, MODE=0](r0, r0, row, tile_elems, cols)
+                _pack_vnni_pair[ROWS=1, MODE=2](r0, r0, row + o1, tile_elems, cols)
+                _pack_vnni_pair[ROWS=1, MODE=1](r0, r0, row + 2 * o1, tile_elems, cols)
+        return
+    for k2 in range(kc // 2):
+        var kv = k0 + 2 * k2
+        var seg = kv // kp0
+        var q = kv - seg * kp0
+        var row = bp + k2 * 32
+        var r0 = b.addr(min(q, kb - 1), j_base)
+        var r1 = b.addr(min(q + 1, kb - 1), j_base)
+        if seg >= 3 or q >= kb:
+            _pack_vnni_pair[ROWS=0](r0, r0, row, tile_elems, cols)
+            continue
+        if pf and q + 17 < kb:
+            for o in range(0, cols, LINE):
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(q + 16, j_base + o)
+                )
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(q + 17, j_base + o)
+                )
+        if q + 1 < kb:
+            if seg == 0:
+                _pack_vnni_pair[ROWS=2, MODE=0](r0, r1, row, tile_elems, cols)
+            elif seg == 1:
+                _pack_vnni_pair[ROWS=2, MODE=2](r0, r1, row, tile_elems, cols)
+            else:
+                _pack_vnni_pair[ROWS=2, MODE=1](r0, r1, row, tile_elems, cols)
+        else:
+            if seg == 0:
+                _pack_vnni_pair[ROWS=1, MODE=0](r0, r0, row, tile_elems, cols)
+            elif seg == 1:
+                _pack_vnni_pair[ROWS=1, MODE=2](r0, r0, row, tile_elems, cols)
+            else:
+                _pack_vnni_pair[ROWS=1, MODE=1](r0, r0, row, tile_elems, cols)
+
+
+@always_inline
 def _pack_vnni_group[
     dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin
 ](
@@ -931,6 +1060,9 @@ def _pack_vnni_group[
     reads its contiguous tiles*64-byte span in one pass and amortizes both
     over the group; that alone was +48% on prefill (M=96), where the pack is
     a large share of the runtime."""
+    comptime if dtype == DType.float16 and tdt == DType.bfloat16:
+        _pack_vnni_group_hilo(b, bp, j_base, n, k0, kc, tile_elems, tiles)
+        return
     var cols = min(32 * tiles, n - j_base)
     var real = min(kc, b.rows - k0)  # B rows that exist in this K block
     var k2_done = 0
@@ -1894,6 +2026,40 @@ def _amx_convert_block[
     var lane = SIMD[DType.int32, 16]()
     comptime for e in range(16):
         lane[e] = Int32(e)
+    comptime if dtype == DType.float16 and tdt == DType.bfloat16:
+        # The virtual A of `amx_f16_hilo_gemm`: hi(A), lo(A) and hi(A) with
+        # inf/NaN as 0, side by side along K, each padded to kp0 columns.
+        var kp0 = 32 * ceildiv(k, 32)
+        for r in range(32):
+            var d = dst + r * kc
+            if i0 + r >= m:
+                unsafe_memset_zero(d, kc)
+                continue
+            for j in range(0, kc, 32):
+                var kv = k0 + j
+                var seg = kv // kp0
+                var q = kv - seg * kp0
+                var left = k - q
+                var v = SIMD[dtype, 32](0)
+                if seg < 3 and left >= 32:
+                    v = a.addr(i0 + r, q).unsafe_load[width=32]()
+                elif seg < 3 and left > 0:
+                    var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(left)))
+                    var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(left - 16)))
+                    var src = a.addr(i0 + r, q)
+                    var lo = masked_load[16](src, m_lo, SIMD[dtype, 16](0))
+                    var hi = masked_load[16](src + 16, m_hi, SIMD[dtype, 16](0))
+                    v = lo.join(hi)
+                var w = rebind[SIMD[DType.float16, 32]](v)
+                var o: SIMD[DType.bfloat16, 32]
+                if seg == 0:
+                    o = _hilo_part[0, 32](w)
+                elif seg == 1:
+                    o = _hilo_part[1, 32](w)
+                else:
+                    o = _hilo_part[2, 32](w)
+                (d + j).unsafe_store(offset=0, val=rebind[SIMD[tdt, 32]](o))
+        return
     for r in range(32):
         var d = dst + r * kc
         if i0 + r >= m:
@@ -2021,7 +2187,7 @@ def _amx_ks_slices[dtype: DType](m: Int, n: Int, k: Int) -> Int:
 def _amx_tile_dtype[dtype: DType]() -> DType:
     """The dtype the tiles multiply in: bf16 for bf16 and for f32 (the FAST
     precision mode rounds f32 inputs to bf16), f16 for f16."""
-    comptime if dtype == DType.float16:
+    comptime if dtype == DType.float16 and _HAS_AMX_FP16_TARGET:
         return DType.float16
     return DType.bfloat16
 
@@ -2418,6 +2584,44 @@ def amx_bf16_gemm_geo[
     )
 
 
+def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The f16 shapes `amx_f16_hilo_gemm` takes on a host with AMX-BF16 but
+    no AMX-FP16 (the dispatch also needs a warm pool under 2^27). Emerald
+    Rapids, 4 cores, separate processes against the f16 routes before it:
+    1024^3 1.46-1.62x, 2048^3 1.79x, 1155x604x3263 2.3-2.5x, 483x2783x3962
+    2.2x, 182x1849x886 2.1-2.2x, 597x450x140 1.35-1.5x, 1151x211x109
+    1.4-1.7x, 512x2048x11008 1.43x; after an f32 call 1.09-1.72x. Out:
+    under 64 rows, columns or K (K = 16-58 level or lost, 288x1578x69
+    0.90x), under 400 rows below 2^27 (256^3 0.62x, 202x467x194 0.76x,
+    384^3 after an f32 call 0.80x), N under 240 past K 300 (112x69x5057
+    0.58x, 81x189x564 0.64x: the f16 thin-N routes are faster), and A past
+    2^24 elements (the split copy of A is 6 bytes per element). Cold calls
+    under 2^27 lost (597x450x140 0.73x, 1151x211x109 0.81x)."""
+    return (
+        m >= 64 and n >= 64 and k >= 64
+        and ((m >= 400 and m * n * k >= (1 << 22)) or m * n * k >= (1 << 27))
+        and m * k <= (1 << 24) and not (n < 240 and k > 300)
+    )
+
+
+def amx_f16_hilo_gemm(
+    mut c: Matrix[DType.float16], a: Matrix[DType.float16], b: Matrix[DType.float16],
+    workers: Int = 0,
+):
+    """f16 C = A * B on bf16 AMX tiles, for a target with AMX-BF16 but no
+    AMX-FP16. Every f16 x is hi + lo exactly, hi = x truncated to 8
+    significant bits and lo = x - hi (at most 3 significant bits): both are
+    exact in bf16. So A*B = Ah*Bh + Al*Bh + Ah*Bl + Al*Bl, and the sweep
+    runs one bf16 product over three copies of K, [Ah, Al, Ah] x [Bh; Bh;
+    Bl], accumulated in f32; the dropped Al*Bl is under 2^-16 of each
+    product, far below the f16 rounding of C. A and B are split as they are
+    converted and packed (`_amx_convert_block`, `_pack_vnni_group_hilo`),
+    with inf/NaN kept only in the hi*hi term so that inf times a value
+    whose low part is 0 stays inf."""
+    var g = _amx_geometry(3 * 32 * ceildiv(a.cols, 32))
+    amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], workers)
+
+
 @no_inline
 def _amx_bf16_gemm_geo_pre[
     dtype: DType
@@ -2443,6 +2647,54 @@ def _amx_bf16_gemm_geo_pre[
         c, a, b, kc_req, group_req, mbb_req, workers_req, piece_req, nt_req,
         ks_req, ks_rows, pre,
     )
+
+
+def _hilo_split_a[
+    dtype: DType, a_org: ImmOrigin, d_org: MutOrigin
+](
+    a: Tile[dtype, a_org],
+    a3: Pointer[BFloat16, d_org],
+    k3: Int,
+    mrows: Int,
+    num_workers: Int,
+):
+    """Write the virtual A of `amx_f16_hilo_gemm` once per call: rows of k3
+    = 3 * kp0 bf16 holding hi(A), lo(A) and hi(A) with inf/NaN as 0, each
+    padded with zeros to kp0 columns, and zero rows from A's last to
+    `mrows`. The rows are split over the workers."""
+    var m = a.rows
+    var k = a.cols
+    var kp0 = k3 // 3
+    var lane = SIMD[DType.int32, 16]()
+    comptime for e in range(16):
+        lane[e] = Int32(e)
+
+    def part(w: Int) {imm a, imm a3, imm k3, imm mrows, imm num_workers, imm m, imm k, imm kp0, imm lane}:
+        var r0 = (w * mrows) // num_workers
+        var r1 = ((w + 1) * mrows) // num_workers
+        for r in range(r0, r1):
+            var d = a3 + r * k3
+            if r >= m:
+                unsafe_memset_zero(d, k3)
+                continue
+            var src = a.addr(r, 0)
+            for q in range(0, kp0, 32):
+                var left = k - q
+                var v: SIMD[dtype, 32]
+                if left >= 32:
+                    v = (src + q).unsafe_load[width=32]()
+                else:
+                    var m_lo = lane.lt(SIMD[DType.int32, 16](Int32(left)))
+                    var m_hi = lane.lt(SIMD[DType.int32, 16](Int32(left - 16)))
+                    var lo = masked_load[16](src + q, m_lo, SIMD[dtype, 16](0))
+                    var hi = masked_load[16](src + q + 16, m_hi, SIMD[dtype, 16](0))
+                    v = lo.join(hi)
+                var w = rebind[SIMD[DType.float16, 32]](v)
+                (d + q).unsafe_store(offset=0, val=_hilo_part[0, 32](w))
+                (d + kp0 + q).unsafe_store(offset=0, val=_hilo_part[1, 32](w))
+                (d + 2 * kp0 + q).unsafe_store(offset=0, val=_hilo_part[2, 32](w))
+
+    fork_join(part, num_workers)
 
 
 @always_inline
@@ -2474,8 +2726,6 @@ def _amx_bf16_gemm_geo_impl[
     # nothing.
     comptime if not CompilationTarget.has_intel_amx():
         return
-    comptime if dtype == DType.float16 and not _HAS_AMX_FP16_TARGET:
-        return
 
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
@@ -2483,6 +2733,10 @@ def _amx_bf16_gemm_geo_impl[
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
+    # f16 on bf16 tiles runs the exact hi/lo split (`amx_f16_hilo_gemm`):
+    # three padded copies of K.
+    comptime if dtype == DType.float16 and TDT == DType.bfloat16:
+        k = 3 * 32 * ceildiv(k, 32)
     comptime if PRE:
         # The prepacked B: per j-tile one VNNI tile over the whole padded K,
         # `cols` elements apart, 16 elements per K row (see `PackedB`).
@@ -2794,6 +3048,12 @@ def _amx_bf16_gemm_geo_impl[
     # over the caller's A or B (Emerald Rapids, bf16 334x384x6690).
     var ks_off = body_bytes + ((2 << 20) if ks > 0 else 0)
     body_bytes = ks_off + ks_bytes
+    # The split A of `amx_f16_hilo_gemm`, 2 MB past the rest (as the
+    # partials above).
+    var a3_off = 0
+    comptime if dtype == DType.float16 and TDT == DType.bfloat16:
+        a3_off = body_bytes + (2 << 20)
+        body_bytes = a3_off + ((32 * mblocks * k * 2 + 63) & ~63)
     # Pieces and hinted-load sweeps take the huge-page workspace; the plain
     # sweep keeps the ordinary one (see `Scratch`). The deep-K route keeps
     # the ordinary one too: on the huge one the next small call found its
@@ -2833,7 +3093,22 @@ def _amx_bf16_gemm_geo_impl[
             var hi = (((w + 1) * mblocks) // num_workers) * tiles_gi
             ctr[(w * ngroups + gi) * 8] = Int64((hi << 32) | lo)
     var ctr_a = ctr.unsafe_bitcast[Atomic[Int64]]()
-    comptime if CONVERT_A:
+    comptime if dtype == DType.float16 and TDT == DType.bfloat16:
+        # The exact f16 split: A split once into a bf16 copy that the sweep
+        # reads as a plain bf16 A; B split as it packs.
+        var a3 = (sbase + a3_off).unsafe_bitcast[Scalar[TDT]]()
+        _hilo_split_a(a_view, a3.unsafe_bitcast[BFloat16](), k, 32 * mblocks, num_workers)
+        _amx_sweep(
+            c_view,
+            Tile(a3.as_imm(), m, k, k),
+            b_view, a_view, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf,
+            pad_in_worker, m, n, k,
+            kp, 0, 0, num_j_tiles, per, split_m, num_workers, group,
+            mbb, mblocks, kc_len, num_kblocks, tile_elems, bp_per_worker,
+            sc_per_worker, pf_c, pack_sub, False, False, ctr_a, ngroups, chunk,
+            1, nt_req == 1, 0, 0, ks_c, 0,
+        )
+    elif CONVERT_A:
         # a_view is never read for tiles here (the blocks come from ac_buf);
         # the bitcast view only gives the sweep its tile-dtype type.
         _amx_sweep[CONVERT_A=True](
