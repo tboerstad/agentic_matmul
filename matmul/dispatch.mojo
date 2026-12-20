@@ -392,6 +392,18 @@ def _thin_n[
             # 913x32x2703), and 17-24 and 33-48 columns already ran level or
             # ahead on their f16 zy and 6x4 routes.
             nopack_gemm[dtype, 10, 2, WIDEN=True, SKIP=1 << 19](c, a, b)
+        elif F16W and 2 * NELTS < n and (
+            c.rows * n * a.cols >= (1 << 23) or pool_is_warm()
+        ):
+            # f16 33-128 columns that reach here (the zy and deep-K rules
+            # above take most) read A and B in place on 6x4; widened, the
+            # same tile ran 1.1-1.6x faster (Emerald Rapids, 4 cores,
+            # in-process: 182x53x158 1.64x, 100x60x300 1.57x, 80x60x900
+            # 1.47x, 129x51x203 1.27x, 64x56x500 1.13x). Cold under 8M it
+            # lost (64x56x500 0.81x, 70x48x300 0.85x, 80x60x900 0.86x).
+            # The copies start 2 MB in: at the front, 128^3 right after
+            # 80x60x900 ran 0.59x.
+            nopack_gemm[dtype, 6, 4, WIDEN=True, SKIP=1 << 19](c, a, b)
         elif n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
