@@ -853,8 +853,9 @@ def _pack_vnni_onepass[
     # 256x4096x1024 1.09x, 512x4096x1024 1.08x, 96x4096x4096 1.07x,
     # 256x1024x4096 and 2048^3 1.04x, 512x2048x2048 and 1024^3 1.03x;
     # cold calls level (0.98-1.01x). The caller
-    # sets `light_pf` for those and for a warm pool: cold few-row calls
-    # (32x2048x2048, 64x2048x2048) lost 3-5% with it.
+    # sets `light_pf` for those and for a warm pool from 32 rows: cold
+    # few-row calls (32x2048x2048, 64x2048x2048) lost 3-5% with it, and
+    # warm 16x1024x1024 0.92-0.94x (in review).
     var pcols = cols
     if light_pf and (b.stride * size_of[Scalar[dtype]]()) % 1024 == 0:
         pcols = min(cols, 32)
@@ -3316,7 +3317,7 @@ def _amx_sweep_worker[
                                     _pack_vnni_group(
                                         b_view, bp + t0 * tile_elems, (jg + t0) * 32,
                                         n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
-                                        few_big, few_big or m > 256,
+                                        few_big, (few_big and m >= 32) or m > 256,
                                     )
                         var last = kb == num_kblocks - 1
                         var steps = kc // 32
