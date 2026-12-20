@@ -775,6 +775,22 @@ def _wide_n[
             # from 128 rows it still won to 48 MB (157x6365x886
             # 1.09x, 148x4760x1588 1.08x, 130x9000x2048 at 73 MB 0.97x).
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+        elif (
+            WIDEN
+            and dtype == DType.float16
+            and 40 <= m < 150
+            and k <= 2048
+            and k * n <= (12 << 20)
+        ):
+            # f16 with 40-149 rows: one K panel on the finer tile with A
+            # widened once and shared (as `_tall_k`'s f16 rung), where the
+            # per-worker packed A below keeps C in an f32 staging copy over
+            # 256-step panels (in-process, Emerald Rapids, 4 cores):
+            # 96x4000x800 1.68x, 64x2000x1200 1.46x, 72x5000x700 1.38x,
+            # 110x3000x600 1.39x, 140x6000x1200 1.36x, 80x3075x1159 1.33x,
+            # 40x3000x1000 1.36x, 44x3873x1900 1.25x, 128x9000x1300 1.25x.
+            # Near 192 rows it lost (190x5000x2000 0.83x).
+            _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](c, a, b, k)
         elif m <= 192:
             # An A that fits half the L2 is packed once and shared, and the
             # workers take whole j-tiles over every K-panel from their own
