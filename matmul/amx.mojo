@@ -2594,13 +2594,18 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
     under 64 rows, columns or K (K = 16-58 level or lost, 288x1578x69
     0.90x), under 400 rows below 2^27 (256^3 0.62x, 202x467x194 0.76x,
     384^3 after an f32 call 0.80x), N under 240 past K 300 (112x69x5057
-    0.58x, 81x189x564 0.64x: the f16 thin-N routes are faster), and A past
+    0.58x, 81x189x564 0.64x: the f16 thin-N routes are faster) unless there
+    are 600+ rows over 80+ columns (in one process against the f16 route:
+    2391x238x1758 1.75x, 800x150x800 1.79x, 4638x168x2716 1.66x, 2000x96x500
+    1.58x, 3000x200x5000 1.55x, 1000x80x4000 1.36x, 600x100x1500 1.14x;
+    400x200x2000 0.85x, 500x230x400 0.80x, 3000x64x3000 level), and A past
     2^24 elements (the split copy of A is 6 bytes per element). Cold calls
     under 2^27 lost (597x450x140 0.73x, 1151x211x109 0.81x)."""
     return (
         m >= 64 and n >= 64 and k >= 64
         and ((m >= 400 and m * n * k >= (1 << 22)) or m * n * k >= (1 << 27))
-        and m * k <= (1 << 24) and not (n < 240 and k > 300)
+        and m * k <= (1 << 24)
+        and not (n < 240 and k > 300 and (m < 600 or n < 80))
     )
 
 
