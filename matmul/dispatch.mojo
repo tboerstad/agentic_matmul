@@ -990,6 +990,22 @@ def _tall_k[
             if m < 192 and (k <= 3072 or n < 1000):
                 _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](c, a, b, k)
                 return
+            # 257-1024 rows: the same A widened once and shared, over K
+            # panels of 2048, where the per-worker packed f16 A below keeps
+            # C in an f32 staging copy over L2-sized panels (in-process,
+            # Emerald Rapids, 4 cores): 512x2048x11008 1.05-1.2x,
+            # 512x4096x6000 1.42x, 400x2000x6000 1.24x, 300x3000x5000 1.22x,
+            # 300x1024x8000 1.11x, 768x2048x8192 1.09x; from 1500 rows level
+            # (1500x1500x6000, 2048x1024x8192). Down projections from 384
+            # rows (N > M, K >= 4N, K >= 4096: dn-m512) read level here
+            # (512x2048x11008 1.02x) and are left to the route for them.
+            if 256 < m <= 1024 and not (
+                m >= 384 and n > m and k >= 4 * n and k >= 4096
+            ):
+                _prefill_kc[dtype, 4 * NELTS, True, True, FAST=FAST](
+                    c, a, b, min(k, 2048)
+                )
+                return
         if m <= 64:
             _prefill[dtype, 256, 8 * NELTS, FAST=FAST](c, a, b)
         elif m < 192:
