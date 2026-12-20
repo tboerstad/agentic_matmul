@@ -9,7 +9,10 @@ behind every pick live in README.md and docs/DESIGN.md.
 """
 
 from matmul.amx import (
+    _HAS_AMX_FP16_TARGET,
     amx_bf16_gemm,
+    amx_f16_hilo_gemm,
+    f16_hilo_ok,
     amx_bf16_ksplit_few,
     amx_bf16_usable,
     amx_few_rows_ks,
@@ -1416,6 +1419,13 @@ def matmul_dispatch[
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
+            return
+    # f16 without AMX-FP16 on the bf16 tiles, exactly: each f16 splits into
+    # two bf16 parts and the sweep runs three bf16 products over K
+    # (`amx_f16_hilo_gemm`).
+    comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
+        if f16_hilo_ok(m, n, k) and amx_bf16_usable() and (m * n * k >= (1 << 27) or pool_is_warm()):
+            amx_f16_hilo_gemm(rebind[Matrix[DType.float16]](c), rebind[Matrix[DType.float16]](a), rebind[Matrix[DType.float16]](b))
             return
     # f16 under ACCURATE without AMX-FP16 accumulates in f32 either way; the
     # f32 cascade, fed with widened copies of A and B, ran its shapes at
