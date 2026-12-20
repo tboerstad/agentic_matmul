@@ -765,6 +765,18 @@ def _wide_n[
             # (shallow K): f32 2000x6000x127 1.18x, 768x4096x200 1.24x,
             # 4096x4096x128 1.14x over the packed path.
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
+        elif WIDEN and dtype == DType.float16 and m >= 550 and 300 <= k <= 900:
+            # f16 from 550 rows over K 300-900: the grid (A widened per row
+            # group or once, B packed once per column panel) beat the
+            # prefill panels below, which widen A into a shared pack and
+            # stage C in f32 past one K panel (in-process, Emerald Rapids, 4
+            # cores): 864x3210x848 1.25x, 1202x4284x382 1.24x, 726x2125x692
+            # 1.20x, 600x10000x800 1.21x, 1500x4000x300 1.18x, 2000x3000x600
+            # 1.15x. Past K 1200 it read level or lost (1200x2000x2048
+            # 0.94x), under K 300 level or lost (1118x9887x179 0.95x,
+            # 2159x2868x208 1.00x), and under 550 rows level (300x3000x700,
+            # 250x2500x1000).
+            pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         elif (
             dtype == DType.float32
             and 40 <= m <= 192
