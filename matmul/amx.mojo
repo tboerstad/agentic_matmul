@@ -2063,6 +2063,33 @@ def _amx_split_2d[dtype: DType](
     ) and not _amx_2d_handover[dtype](mblocks, num_j_tiles, k)
 
 
+def _amx_low_2d[dtype: DType](
+    split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
+) -> Bool:
+    """Whether a bf16 grid under the two by two floor (`_amx_split_2d_test`
+    asks mblocks * j-tiles * K >= 48000) still splits two by two, when the
+    caller finds the pool warm: from 8 row blocks, 5-14 j-tiles (to 24 at K
+    128 and under). Emerald Rapids, 4 cores, warm, separate processes:
+    320x320x64 1.59-1.87x, 416x320x200 1.31x, 320x320x128 1.24x,
+    256x576x128 1.18x, 320x320x320 1.04x; 256-512 rows at N 320 otherwise
+    level. Ungated, cold calls lost up to 6% (256x320x64 0.94x, 320x448x320
+    0.95x, in one process), so a cold pool keeps the column split (cold
+    level, 0.98-1.03x)."""
+    comptime if dtype != DType.bfloat16:
+        return False
+    if split_m or num_workers != 4 or mblocks < 8:
+        return False
+    if num_j_tiles < 5 or num_j_tiles > 24 or (num_j_tiles > 14 and k > 128):
+        return False
+    if mblocks * num_j_tiles * k >= 48000:
+        return False
+    if _amx_2d_handover[dtype](mblocks, num_j_tiles, k):
+        return False
+    var one_d = ceildiv(num_j_tiles, 4) * mblocks
+    var two_d = ceildiv(num_j_tiles, 2) * ceildiv(mblocks, 2)
+    return two_d * 10 <= one_d * 9
+
+
 def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
     """The K slices for a bf16 shape of 9-31 or 33-63 rows over a deep K
     (or 64-511 rows over a narrow N and a deeper K, see below)
@@ -2476,6 +2503,12 @@ def _amx_bf16_gemm_geo_impl[
     var m_rem = 0 if CONVERT_A else m % 32
     if ks == 0 and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
         per = ceildiv(num_j_tiles, 2)
+    elif ks == 0 and _amx_low_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
+        # The only pool_is_warm() ask for these sizes (the dispatch asks
+        # only below 2^22, and the B past 1 MB asks below never meet this
+        # grid). The workers read the choice back from `per`.
+        if pool_is_warm():
+            per = ceildiv(num_j_tiles, 2)
     # A tile row is 64 bytes, and when the rows of A do not start on cache
     # lines (K not a multiple of 32, or A itself unaligned) every row of
     # every tile load straddles two lines: a K step took 84 ns at the
@@ -3042,7 +3075,13 @@ def _amx_sweep_worker[
     # Balanced row-block ranges: no worker more than one block ahead.
     var mb0 = (worker_id * mblocks) // num_workers if split_m else 0
     var mb1 = ((worker_id + 1) * mblocks) // num_workers if split_m else mblocks
-    if not KS and _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k):
+    if not KS and (
+        _amx_split_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
+        or (
+            per == ceildiv(num_j_tiles, 2)
+            and _amx_low_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
+        )
+    ):
         var wr = worker_id // 2
         var wc = worker_id % 2
         jt0 = (wc * num_j_tiles) // 2

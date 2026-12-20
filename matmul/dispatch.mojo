@@ -1357,24 +1357,41 @@ def matmul_dispatch[
     # Up to N = 320 over a deep K, a K split that widens A one row block at
     # a time skips the f32 copy of A (`_widen_ksplit_ok`).
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        # Up to 128 columns over K from 1024 with an f32 B of up to 1 MB,
+        # from 150 rows, the no-pack tiles on A widened per band and a
+        # widened copy of B ran ahead of the K split and of the widened
+        # copies (Emerald Rapids, 4 cores, in-process): 2000x20x2000 1.72x,
+        # 1500x32x3000 1.62x, 3000x24x1024 1.52x, 150x40x1100 1.52x,
+        # 900x60x4000 1.46x, 300x96x2500 1.28x, 2366x83x1627 1.26x,
+        # 859x73x1849 1.30x; up to 16 columns the 12x1 tile (3000x16x6000
+        # 1.7x, 1000x8x8000 2.0x, 500x12x2000 2.7x). Under 150 rows it
+        # lost (32x64x4000 0.76x, 60x100x2400 0.82x, 128x32x8000 0.93x).
+        if m >= 150 and n <= 128 and k >= 1024 and k * n * 4 <= (1 << 20):
+            if n <= 16:
+                nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+            else:
+                nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+            return
         if _widen_ksplit_ok(m, n, k):
             widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-        # Under the widened-copies band's size floor, K 1000-2048 past 300
+        # Under the widened-copies band's size floor, K 1000-2560 past 300
         # columns: the 2D pack-B-only grid on f16 storage (A widened per
         # row group or once) beat the f16 cascade, whose packed kernels
         # keep C in an f32 staging copy over several K panels (Emerald
         # Rapids, 4 cores, in-process): 400x400x1200 1.28x, 300x400x1500
         # 1.26x, 256x512x1024 1.24x, 160x3000x1500 1.31x, 500x4000x1000
-        # 1.19x. Past K 2048 it read level (300x400x3000, 150x600x4000),
+        # 1.19x; K 2049-2560: 202x750x2167 1.22x, 250x1000x2500 1.23x,
+        # 300x800x2200 1.23x, 180x2500x2100 1.40x. From K 3000 it read
+        # level (300x400x3000, 200x2000x3000, 150x600x4000),
         # and so did 300 columns and fewer at process level (180x300x1100,
         # 250x260x1300); under 150 rows or K 1000 level or lost
         # (128x400x1200 0.98x, 800x400x400 0.93x).
         if (
             n > 300
             and m >= 150
-            and 1000 <= k <= 2048
+            and 1000 <= k <= 2560
             and m * k <= (8 << 20)
             and not _widen_f16_ok(m, n, k)
         ):
