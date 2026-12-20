@@ -2077,6 +2077,7 @@ def _amx_split_2d[dtype: DType](
     ) or _amx_exact_2d[dtype](split_m, num_workers, mblocks, num_j_tiles, k)
 
 
+@no_inline
 def _amx_exact_2d[dtype: DType](
     split_m: Bool, num_workers: Int, mblocks: Int, num_j_tiles: Int, k: Int
 ) -> Bool:
@@ -2097,9 +2098,20 @@ def _amx_exact_2d[dtype: DType](
     12 j-tiles (448x384x512 0.90-1.0x, 384x384x768 0.95x)."""
     comptime if dtype != DType.bfloat16:
         return False
+    if split_m or num_workers != 4:
+        return False
+    # 12 or 16 j-tiles over a shallower K: 12-20 row blocks, K 160-300.
+    # Emerald Rapids, 4 cores, warm, separate processes, 14-16 rounds, two
+    # host states: 480x384x200 1.52x, 576x512x160 1.20-1.47x, 640x384x256
+    # 1.33x, 640x512x300 1.32x, 384x384x256 1.08-1.29x, 448x384x300
+    # 1.06-1.26x, 512x512x256 1.0-1.22x, 448x512x256 1.21x, 512x384x300
+    # 1.19x, 608x448x224 1.41x, 384x384x192 1.10x. Past K 300 it lost
+    # (384x384x384 0.88x, 448x512x384 0.95x, 384x512x512 0.92x), and so did
+    # 15 j-tiles (512x480x256 0.93x, 640x480x288 0.82x); from 768 rows level.
+    if (num_j_tiles == 12 or num_j_tiles == 16) and 12 <= mblocks <= 20 and 160 <= k <= 300:
+        return True
     return (
-        not split_m and num_workers == 4
-        and (num_j_tiles == 4 or num_j_tiles == 8)
+        (num_j_tiles == 4 or num_j_tiles == 8)
         and 15 <= mblocks <= 20
         and 256 <= k <= 768
     )
