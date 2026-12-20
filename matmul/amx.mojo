@@ -826,6 +826,50 @@ def _pack_vnni_pair[
         dst.unsafe_store(offset=0, val=v0.cast[tdt]().interleave(v1.cast[tdt]()))
 
 
+@no_inline
+def _pack_vnni_onepass[
+    dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin
+](
+    b: Tile[dtype, b_org],
+    bp: Pointer[Scalar[tdt], bp_org],
+    j_base: Int,
+    k0: Int,
+    real: Int,
+    cols: Int,
+    tile_elems: Int,
+    warm: Bool,
+):
+    """Pack the `real // 2` row pairs of one group in a single pass: whole
+    j-tiles by 64-byte loads and a ragged last j-tile through the 16-column
+    helper, with the 16-rows-ahead prefetch unless the B is warm (at most
+    1 MB). Used for bf16 when N is ragged or B is past the warm sizes."""
+    var half = tile_elems // 2
+    var full = cols // 32
+    for k2 in range(real // 2):
+        var r0 = b.addr(k0 + 2 * k2, j_base)
+        var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
+        if not warm:
+            for o in range(0, cols, 32):
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(k0 + 2 * k2 + 16, j_base + o)
+                )
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                    b.addr(k0 + 2 * k2 + 17, j_base + o)
+                )
+        for t in range(full):
+            var v0 = (r0 + 32 * t).unsafe_load[width=32]()
+            var v1 = (r1 + 32 * t).unsafe_load[width=32]()
+            var iv = v0.cast[tdt]().interleave(v1.cast[tdt]())
+            var dst = bp + t * tile_elems + k2 * 32
+            dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
+            (dst + half).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
+        if cols > 32 * full:
+            _pack_vnni_pair[ROWS=2](
+                r0 + 32 * full, r1 + 32 * full,
+                bp + full * tile_elems + k2 * 32, tile_elems, cols - 32 * full,
+            )
+
+
 @always_inline
 def _pack_vnni_group[
     dtype: DType, tdt: DType, b_org: ImmOrigin, bp_org: MutOrigin
@@ -889,42 +933,31 @@ def _pack_vnni_group[
     # its two loops.
     comptime if dtype == tdt:
         var b_bytes = b.rows * b.stride * size_of[Scalar[dtype]]()
-        var whole = cols == 32 * tiles
-        var warm = b_bytes <= (1 << 20) and whole
-        comptime if dtype == DType.bfloat16:
-            warm = b_bytes <= (1 << 20)
-        if whole and few_rows and b_bytes <= (4 << 20) and b.rows < 4096 and n % 32 == 0:
-            warm = True
-        var wide = warm
-        comptime if dtype == DType.bfloat16:
-            wide = True
-        if wide:
+        if cols == 32 * tiles and (
+            b_bytes <= (1 << 20)
+            or (few_rows and b_bytes <= (4 << 20) and b.rows < 4096 and n % 32 == 0)
+        ):
             var half = tile_elems // 2
-            var full = cols // 32
             for k2 in range(real // 2):
                 var r0 = b.addr(k0 + 2 * k2, j_base)
                 var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
-                if not warm:
-                    for o in range(0, cols, 32):
-                        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-                            b.addr(k0 + 2 * k2 + 16, j_base + o)
-                        )
-                        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
-                            b.addr(k0 + 2 * k2 + 17, j_base + o)
-                        )
-                for t in range(full):
+                for t in range(tiles):
                     var v0 = (r0 + 32 * t).unsafe_load[width=32]()
                     var v1 = (r1 + 32 * t).unsafe_load[width=32]()
                     var iv = v0.cast[tdt]().interleave(v1.cast[tdt]())
                     var dst = bp + t * tile_elems + k2 * 32
                     dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
                     (dst + half).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
-                if cols > 32 * full:
-                    _pack_vnni_pair[ROWS=2](
-                        r0 + 32 * full, r1 + 32 * full,
-                        bp + full * tile_elems + k2 * 32, tile_elems, cols - 32 * full,
-                    )
             k2_done = real // 2
+        else:
+            comptime if dtype == DType.bfloat16:
+                # The one-pass loop lives out of line so the small warm
+                # packs above keep their code (cold 128^3 read 0.89-0.92x
+                # with both loops in one body).
+                _pack_vnni_onepass(
+                    b, bp, j_base, k0, real, cols, tile_elems, b_bytes <= (1 << 20)
+                )
+                k2_done = real // 2
     # f16 on B rows a whole number of 1 KB apart packs without the
     # prefetches: those rows map to few L1/L2 sets, and the 16-rows-ahead
     # lines evicted the rows being packed (Granite Rapids, 4 cores:
