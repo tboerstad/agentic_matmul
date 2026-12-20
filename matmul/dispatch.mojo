@@ -1553,12 +1553,18 @@ def matmul_dispatch[
             # 74x342x1891 1.16x, 69x368x1133 1.12x; after an f32 300^3 call
             # 1.07-1.40x. Cold it lost (69x368x1133 0.78x: every worker widens
             # all of A from DRAM), and so did 400+ columns (83x477x1816 0.88x)
-            # and fewer rows (50-58 rows level).
+            # and fewer rows (50-58 rows level). The band is no longer
+            # widened ahead of the tiles: the first row block of each column
+            # panel stores the f32 rows it converts and the other blocks
+            # read them (`_kb_block_s`), 1.03-1.17x over the widened band
+            # (60x384x1100 1.12x, 66x372x1790 1.17x, 65x373x1506 1.13x,
+            # 95x348x1711 1.10x, 69x368x1133 1.09-1.13x, 91x321x1446 1.05x,
+            # 74x342x1891 1.04x, 85x336x1892 1.03x).
             if (
                 60 <= m <= 96 and 320 <= n <= 384 and 1100 <= k <= 2048
                 and pool_is_warm()
             ):
-                prefetch_ncols_gemm[dtype, 9, 2048, WIDEN_BP=True](c, a, b)
+                prefetch_ncols_gemm[dtype, 9, 2048](c, a, b)
                 return
             if (
                 10 <= m <= 32 and 64 <= n < 128 and k * n * 2 <= (2 << 20)
