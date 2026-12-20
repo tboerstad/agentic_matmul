@@ -20,6 +20,7 @@ from matmul.microkernel import (
     masked_microkernel,
     partial_n_microkernel,
 )
+from matmul.kpack import _kpack_taildot_rows
 from matmul.nopack import _widen_a_into
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -426,6 +427,20 @@ def pack_b_only_2d[
     # carry the extra full tiles.
     var full_tiles = (num_cols - 1) * num_i_panels
     var last_vecs = ceildiv(n - (num_cols - 1) * NR, NELTS)
+    # f64 with one or two columns past the last whole vector: those columns
+    # run as dot products along K over the A rows (`_kpack_taildot`), from a
+    # contiguous copy of them per worker, next to the last column's whole
+    # vectors. As a vector of their own they cost a full 1-vector tile per
+    # row block, 7 loads per 6 FMAs (300x129x500 ran 0.80x of 300x136x500).
+    # Emerald Rapids, separate processes, 4 cores: 300x161x1000 1.15x,
+    # 100x97x1000 1.11x, 300x130x500 1.10x, 300x129x500 1.09x, 1000x97x500
+    # 1.09x; 1 core 100x97x1000 1.10x, 300x161x1000 1.08x.
+    var tcols = 0
+    comptime if dtype == DType.float64 and not WIDEN_A:
+        var lc = n - (num_cols - 1) * NR
+        if n > NR and 1 <= lc % NELTS <= 2:
+            tcols = lc % NELTS
+            last_vecs = max(1, lc // NELTS)
     var full_cost = full_tiles * NR_VECS
     var total_cost = full_cost + num_i_panels * last_vecs
 
@@ -482,8 +497,13 @@ def pack_b_only_2d[
     var aw_bytes = 0
     comptime if WIDEN_A:
         aw_bytes = num_workers * gw_per * 4 if gw else (m * k * 4 + 63) & ~63
-    var scratch = Scratch(aw_off + aw_bytes)
+    # The tail columns' copies, k values per column and worker, last so the
+    # other regions keep their places.
+    var tb_off = (aw_off + aw_bytes + 63) & ~63
+    var tb_per = (2 * k + 7) // 8 * 8
+    var scratch = Scratch(tb_off + (num_workers * tb_per * size_of[Scalar[CDT]]() if tcols > 0 else 0))
     var bp_buf = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
+    var tb_buf = (scratch.ptr + tb_off).unsafe_bitcast[Scalar[CDT]]()
     var aw = (scratch.ptr + aw_off).unsafe_bitcast[Float32]()
     # Each worker walks its static share through a cursor of its own (runs
     # of a quarter column of tiles, or one row group when row blocking), and
@@ -500,9 +520,30 @@ def pack_b_only_2d[
     var cur_a = cur.unsafe_bitcast[Atomic[Int64]]()
 
     @always_inline
-    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin]) {imm c_view, imm a_view, imm aw, imm m, imm k}:
+    def run_tile(ip: Int, jr: Int, cols: Int, bp_panel: Pointer[Scalar[CDT], MutAnyOrigin], tbw: Pointer[Scalar[CDT], MutUntrackedOrigin]) {imm c_view, imm a_view, imm aw, imm m, imm n, imm k, imm tcols}:
         var i0 = ip * MR
         var rows = min(MR, m - i0)
+        comptime if dtype == DType.float64 and not WIDEN_A:
+            if tcols > 0 and jr + cols == n:
+                var cv = cols - tcols
+                if cv > 0:
+                    if rows == MR:
+                        partial_n_microkernel[dtype, MR, NR_VECS, NELTS, NR, KU](
+                            c_view.sub(i0, jr), a_view.addr(i0, 0), 1, k,
+                            bp_panel, k, cv, True,
+                        )
+                    else:
+                        masked_microkernel[dtype, MR, NR_VECS, NELTS, NR](
+                            c_view.sub(i0, jr), a_view.sub(i0, 0), bp_panel, k,
+                            rows, cv, True,
+                        )
+                _kpack_taildot_rows[CDT, MR, FIRST=True](
+                    rows, tcols,
+                    Pointer[Scalar[CDT], MutUntrackedOrigin](unsafe_from_address=Int(c_view.addr(i0, n - tcols))),
+                    c_view.stride,
+                    a_view.addr(i0, 0).unsafe_bitcast[Scalar[CDT]](), a_view.stride, tbw, k,
+                )
+                return
         comptime if WIDEN_A:
             var at = Tile(aw.as_imm(), m, k, k)
             if rows == MR and cols == NR:
@@ -562,8 +603,16 @@ def pack_b_only_2d[
                 c_view.sub(i0, jr), at.sub(li, 0), bp_panel, k, rows, cols, True,
             )
 
-    def worker(worker_id: Int) {imm a_view, imm aw, imm m, imm gw, imm gw_per, imm run_tile_g, imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm ch, imm num_rg, imm cur_a}:
+    def worker(worker_id: Int) {imm a_view, imm aw, imm m, imm tcols, imm tb_buf, imm tb_per, imm num_cols, imm gw, imm gw_per, imm run_tile_g, imm b_view, mut bp_buf, imm n, imm k, imm num_i_panels, imm num_workers, imm total_cost, imm tile_at, imm run_tile, imm blocked, imm buf_cols, imm ch, imm num_rg, imm cur_a}:
         var bp_base = bp_buf + worker_id * buf_cols * k * NR
+        var tbw = tb_buf + worker_id * tb_per
+
+        @always_inline
+        def copy_tail() {imm b_view, imm tbw, imm n, imm k, imm tcols}:
+            for p in range(k):
+                var src = b_view.addr(p, n - tcols)
+                for t in range(tcols):
+                    tbw[t * k + p] = src[t].cast[CDT]()
         # The columns packed in this worker's buffer: [have_s, have_e].
         var have_s = -1
         var have_e = -2
@@ -588,6 +637,8 @@ def pack_b_only_2d[
                                 b_view, bp_base + (col - col_s) * k * NR, 0, jr, k,
                                 min(NR, n - jr),
                             )
+                            if tcols > 0 and col == num_cols - 1:
+                                copy_tail()
                         have_s = col_s
                         have_e = col_e
                     var g0 = g * MB_PANELS
@@ -624,7 +675,7 @@ def pack_b_only_2d[
                         var cols = min(NR, n - jr)
                         var bp_panel = bp_base + (col - col_s) * k * NR
                         for ip in range(lo, hi):
-                            run_tile(ip, jr, cols, bp_panel)
+                            run_tile(ip, jr, cols, bp_panel, tbw)
                 continue
             # Column-major flat index so a run walks down a column: the
             # worker packs a column once on entry and reuses it down the rows.
@@ -641,9 +692,11 @@ def pack_b_only_2d[
                         _pack_b_slab[dtype, NR, NR_VECS, NELTS](
                             b_view, bp_base, 0, jr, k, cols
                         )
+                        if tcols > 0 and col == num_cols - 1:
+                            copy_tail()
                         have_s = col
                         have_e = -2
-                    run_tile(ip, jr, cols, bp_base)
+                    run_tile(ip, jr, cols, bp_base, tbw)
 
     comptime if WIDEN_A:
         def widen(worker_id: Int) {imm a_view, imm aw, imm m, imm k, imm num_workers}:
