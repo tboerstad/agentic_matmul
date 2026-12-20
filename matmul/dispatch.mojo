@@ -1357,6 +1357,21 @@ def matmul_dispatch[
     # Up to N = 320 over a deep K, a K split that widens A one row block at
     # a time skips the f32 copy of A (`_widen_ksplit_ok`).
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        # Up to 128 columns over K from 1024 with an f32 B of up to 1 MB,
+        # from 150 rows, the no-pack tiles on A widened per band and a
+        # widened copy of B ran ahead of the K split and of the widened
+        # copies (Emerald Rapids, 4 cores, in-process): 2000x20x2000 1.72x,
+        # 1500x32x3000 1.62x, 3000x24x1024 1.52x, 150x40x1100 1.52x,
+        # 900x60x4000 1.46x, 300x96x2500 1.28x, 2366x83x1627 1.26x,
+        # 859x73x1849 1.30x; up to 16 columns the 12x1 tile (3000x16x6000
+        # 1.7x, 1000x8x8000 2.0x, 500x12x2000 2.7x). Under 150 rows it
+        # lost (32x64x4000 0.76x, 60x100x2400 0.82x, 128x32x8000 0.93x).
+        if m >= 150 and n <= 128 and k >= 1024 and k * n * 4 <= (1 << 20):
+            if n <= 16:
+                nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+            else:
+                nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+            return
         if _widen_ksplit_ok(m, n, k):
             widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
