@@ -1525,6 +1525,19 @@ def matmul_dispatch[
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
             return
     comptime if dtype == DType.float16 and not FAST:
+        comptime if not _IS_16_REG:
+            # Deep K with N wider than M (down-projection shapes, 384+
+            # rows): the f16 packed kernel with one shared f32 copy of A,
+            # B widened as it packs, in K panels of 2048. The widen route
+            # below copies all of B to f32 first, which streams twice the
+            # bytes of B through the L3 (Emerald Rapids, 4 cores:
+            # 512x2048x11008 1.10x, 384x1536x6144 1.16x, 1024x2048x8192
+            # 1.09x). Under 512 rows it lost at K = 4096 (256x1024x4096
+            # 0.92x, 384x400x4096 0.77x, 384x1024x4096 0.90x), so those take
+            # it only from K = 6000 (384x1024x6144 1.25x).
+            if m >= 384 and n > m and k >= 4 * n and k >= 4096 and (m >= 512 or k >= 6000):
+                packed_gemm[dtype, 6, 4 * NELTS, 2048, 2, 4 * NELTS, True, True, FAST=FAST](c, a, b)
+                return
         if _widen_f16_ok(m, n, k):
             comptime if not _IS_16_REG:
                 # Up to K = 2048 (one K panel) the 2D pack-B-only grid on
