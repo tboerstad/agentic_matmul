@@ -493,6 +493,7 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](16385, 257, 63, T(0.01))  # same band, small B: no-pack tiles on widened A and B
     check[DType.float16, P](333, 8181, 58, T(0.01))   # wide-N 2D grid on a widened A, M/N tails
     check[DType.float16, P](335, 2600, 401, T(0.01))  # same, row blocked, odd K
+    check[DType.float16, P](705, 1861, 993, T(0.01))  # wide N from 550 rows, K 901-999: 2D grid
     check[DType.float16, P](1171, 634, 671, T(0.01))  # same, A widened per row group, partial last group and panel
     check[DType.float16, P](401, 403, 1201, T(f16_amx_tol(1201)))  # under the copies' size floor, K 1000-2560: 2D grid
     check[DType.float16, P](203, 751, 2169, T(f16_amx_tol(2169)))  # same, past K 2048
