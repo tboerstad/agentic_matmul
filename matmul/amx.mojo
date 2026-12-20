@@ -838,6 +838,7 @@ def _pack_vnni_onepass[
     cols: Int,
     tile_elems: Int,
     warm: Bool,
+    light_pf: Bool,
 ):
     """Pack the `real // 2` row pairs of one group in a single pass: whole
     j-tiles by 64-byte loads and a ragged last j-tile through the 16-column
@@ -845,11 +846,24 @@ def _pack_vnni_onepass[
     1 MB). Used for bf16 when N is ragged or B is past the warm sizes."""
     var half = tile_elems // 2
     var full = cols // 32
+    # B rows a whole number of 1 KB apart (N a multiple of 512) prefetch only
+    # the first line of each row span: those rows map to few L1/L2 sets,
+    # and prefetching the whole span there cost more than it saved.
+    # Emerald Rapids, 4 cores, separate processes: 64x2048x2048 1.12x,
+    # 256x4096x1024 1.09x, 512x4096x1024 1.08x, 96x4096x4096 1.07x,
+    # 256x1024x4096 and 2048^3 1.04x, 512x2048x2048 and 1024^3 1.03x;
+    # cold calls level (0.98-1.01x). The caller
+    # sets `light_pf` for those and for a warm pool from 32 rows: cold
+    # few-row calls (32x2048x2048, 64x2048x2048) lost 3-5% with it, and
+    # warm 16x1024x1024 0.92-0.94x (in review).
+    var pcols = cols
+    if light_pf and (b.stride * size_of[Scalar[dtype]]()) % 1024 == 0:
+        pcols = min(cols, 32)
     for k2 in range(real // 2):
         var r0 = b.addr(k0 + 2 * k2, j_base)
         var r1 = b.addr(k0 + 2 * k2 + 1, j_base)
         if not warm:
-            for o in range(0, cols, 32):
+            for o in range(0, pcols, 32):
                 prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
                     b.addr(k0 + 2 * k2 + 16, j_base + o)
                 )
@@ -883,6 +897,7 @@ def _pack_vnni_group[
     tile_elems: Int,
     tiles: Int,
     few_rows: Bool = False,
+    light_pf: Bool = False,
 ):
     """Pair-interleave the K block k0 .. k0+kc of `tiles` consecutive
     32-column j-tiles of B (columns j_base .. j_base + 32*tiles, clipped to
@@ -955,7 +970,8 @@ def _pack_vnni_group[
                 # packs above keep their code (cold 128^3 read 0.89-0.92x
                 # with both loops in one body).
                 _pack_vnni_onepass(
-                    b, bp, j_base, k0, real, cols, tile_elems, b_bytes <= (1 << 20)
+                    b, bp, j_base, k0, real, cols, tile_elems, b_bytes <= (1 << 20),
+                    light_pf,
                 )
                 k2_done = real // 2
     # f16 on B rows a whole number of 1 KB apart packs without the
@@ -3262,7 +3278,7 @@ def _amx_sweep_worker[
                                     _pack_vnni_group(
                                         b_view, bp + t0 * tile_elems, (jg + t0) * 32,
                                         n, k0, kc, tile_elems, min(pack_sub, tiles - t0),
-                                        few_big,
+                                        few_big, (few_big and m >= 32) or m > 256,
                                     )
                         var last = kb == num_kblocks - 1
                         var steps = kc // 32
