@@ -973,6 +973,17 @@ def _tall_k[
             # cores). At K = 2000 it read level (120x700x2000 0.99x,
             # 130x1000x2000 1.03x), and so did fewer rows in-process
             # (100x600x3000 0.96x).
+            # 80-149 rows over 301-512 columns at K 4097-5000: the K groups
+            # over packed B pieces (B widened as it packs, A per piece)
+            # beat one K panel on the shared widened A (in-process, Emerald
+            # Rapids, 4 cores): 92x332x4562 1.65x, 90x380x4200 1.54x,
+            # 120x450x4500 1.25x, 80x320x6000 1.10x, 110x340x7000 1.06x,
+            # 100x400x5000 1.04x; from K 6000 level at process level
+            # (80x320x6000, 140x500x8000). 64 rows lost at K 4000
+            # (64x400x4000 0.84x), and so did 600 columns at K 3000.
+            if 80 <= m < 150 and 300 < n <= 512 and 4096 < k <= 5000:
+                ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 512)
+                return
             if 110 <= m < 192 and 2500 <= k <= 4096:
                 pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
                 return
