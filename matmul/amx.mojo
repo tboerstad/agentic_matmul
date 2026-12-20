@@ -459,7 +459,7 @@ comptime _AMX_PIECE_MIN_STEPS = 25
 comptime _AMX_NT_MIN_STEPS = 9
 
 
-def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False) -> Tuple[Int, Int, Int, Int, Int]:
+def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False, shallow_nt: Bool = False) -> Tuple[Int, Int, Int, Int, Int]:
     """`_amx_geometry` for bf16 storage, plus the K piece length in 32-deep
     steps (0: no pieces) and whether the packed B loads with `tileloaddt1`
     (1) or `tileloadd` (0). Measured on one 4-core Granite Rapids
@@ -544,8 +544,21 @@ def _amx_geometry_bf16(m: Int, k: Int, n: Int = 0, one_kb_thin: Bool = False) ->
         and n > 512
         and (n % 32 != 0 or (n >= 1024 and m >= 384))
     )
+    # bf16 (`shallow_nt`) takes the hinted B load from 6 K steps on a C of
+    # at least 2^19 elements, without the deferred block end (see the
+    # dispatch in `_amx_sweep`). 4 cores, separate processes, warm:
+    # 1500x1001x227 1.07-1.11x, 2048x2048x256 1.08x, 1024x1024x256
+    # 1.03-1.08x, 512x1024x256 1.04-1.06x, 1024x1024x192 1.02-1.04x; cold
+    # level. With the deferred block end too it won more warm (512x1024x256
+    # 1.14x) but lost cold (1500x1001x227 0.90x, 1024x1024x192 0.94x: that
+    # block end drops the C write prefetch). Smaller C read level (384^3 to
+    # 653x238 at K 192-256), and 5 steps lost (653x238x84 0.86x, in one
+    # process), as did narrow N (4096x48x256 0.86x).
+    var nt_min = _AMX_NT_MIN_STEPS
+    if shallow_nt and n >= 224 and m * n >= (1 << 19):
+        nt_min = 6
     var nt = 1 if (
-        steps >= _AMX_NT_MIN_STEPS
+        steps >= nt_min
         and (m >= 192 or k <= 768)
         and (k <= 1536 or m >= 2048 or ragged)
     ) else 0
@@ -2211,7 +2224,9 @@ def amx_bf16_gemm[
                 c, a, b, kg[0], kg[1], 1, 0, _AMX_PIECE_STEPS, 1, ks, 0, pre
             )
             return
-        var g = _amx_geometry_bf16(a.rows, a.cols, b.cols, dtype == DType.bfloat16)
+        var g = _amx_geometry_bf16(
+            a.rows, a.cols, b.cols, dtype == DType.bfloat16, dtype == DType.bfloat16
+        )
         var piece = g[3]
         # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
@@ -4210,7 +4225,9 @@ def _amx_sweep[
                 # hinted-B shapes keep their code as it was.
                 var dfr = False
                 comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
-                    dfr = kc_len <= 704 and (
+                    # Not under 9 K steps (`shallow_nt` in the geometry):
+                    # there it lost cold calls (1500x1001x227 0.90x).
+                    dfr = kc_len <= 704 and kc_len >= 32 * _AMX_NT_MIN_STEPS and (
                         pack_a
                         or ((a_view.stride * 2) % 64 == 0 and Int(a_view.ptr) % 64 == 0)
                     )
