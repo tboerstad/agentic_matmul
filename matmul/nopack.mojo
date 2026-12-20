@@ -23,7 +23,7 @@ from std.memory import stack_allocation
 from std.atomic import Atomic
 from std.math import ceildiv
 from std.sys import num_physical_cores, simd_width_of, size_of
-from std.sys.intrinsics import masked_load, masked_store
+from std.sys.intrinsics import PrefetchOptions, masked_load, masked_store, prefetch
 
 
 @no_inline
@@ -881,10 +881,42 @@ def nopack_gemm[
     fork_join(worker, num_workers)
 
 
+@always_inline
+def _pf_c_rows[
+    dtype: DType, R: Int, NR_VECS: Int, NELTS: Int, c_org: MutOrigin,
+](c: Tile[dtype, c_org], i: Int, j: Int):
+    """Prefetch for write the NR-wide pieces of C rows [i, i+R) at column j
+    that do not start on a cache line (one hint per line, and the piece's
+    last byte for the line it runs over into)."""
+    comptime BYTES = NR_VECS * NELTS * size_of[Scalar[dtype]]()
+    comptime for r in range(R):
+        var cp = c.addr(i + r, j).unsafe_bitcast[UInt8]()
+        if Int(cp) & 63 != 0:
+            comptime for l in range((BYTES + 63) // 64 + 1):
+                prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+                    cp + min(l * 64, BYTES - 1)
+                )
+
+
+@always_inline
+def _pf_b_piece[
+    dtype: DType, NR_VECS: Int, NELTS: Int, org: ImmOrigin
+](b: Tile[dtype, org], p: Int, j: Int):
+    """Prefetch the NR-wide piece of B row p at column j into L1. Past the
+    end of B it is harmless: a prefetch never faults."""
+    comptime BYTES = NR_VECS * NELTS * size_of[Scalar[dtype]]()
+    var pf = b.addr(p, j).unsafe_bitcast[UInt8]()
+    comptime for l in range((BYTES + 63) // 64 + 1):
+        prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+            pf + min(l * 64, BYTES - 1)
+        )
+
+
 @no_inline
 def _ncols_colsweep[
     dtype: DType, cdtype: DType, R: Int, RT: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ADT: DType = dtype, BDT: DType = dtype,
+    PF: Bool = True,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -898,23 +930,60 @@ def _ncols_colsweep[
     per block) read all of the band's B from L2 once per block: f32 at 4
     cores 12x5233x19 1.10x, 18x3012x26 1.15-1.2x, 28x986x54 1.07x. Same K
     order per element, so the result is unchanged. The last n % NR columns
-    go through `_nopack_block_tail` per block."""
+    go through `_nopack_block_tail` per block.
+
+    Two software prefetches (PF), since in this order neither stream is one
+    the hardware follows (C: a few lines per row once per tile; B: K
+    rows a whole row of N apart):
+    - before a block's K loop, for write, the lines its tile will store,
+      for the rows of C that do not start on a line there. A store that
+      straddles two lines and misses L1 cost far more than an aligned one:
+      alone this read 18x3012x26 1.03-1.06x, 28x986x54 1.04-1.15x,
+      12x5233x19 1.05-1.07x, 13x777x33 1.18x, 30x4001x20 1.14x. Rows on a
+      line are skipped (20x2000x60 level with the test, 0.96-1.0x with the
+      hints unconditional), and writing each vector as line-safe halves or
+      quarters instead read only 1.01-1.04x.
+    - in the tile's last block, each B row of the next tile, so that the
+      tile's first block finds its K x NR piece in L1: 11x8001x60 1.08x,
+      12x5233x19 1.03-1.05x, 18x3012x26 and 28x986x54 1.01-1.03x on top.
+    Both, Emerald Rapids, 4 cores, warm, in one binary: 18x3012x26
+    1.06-1.08x, 28x986x54 1.10-1.12x, 12x5233x19 1.11-1.12x, 13x777x33
+    1.16-1.20x, 30x4001x20 1.15x, 11x8001x60 1.08x; 20x2000x60, 9x999x100,
+    20x1501x100 level (1.00-1.02x)."""
     comptime NR = NR_VECS * NELTS
+    # The block that prefetches the next tile's B: the tile's last one.
+    comptime NBL = 1 if (PF and RT == 0) else 0
     var n = c.cols
     var k = a.cols
     var j = 0
     while j + NR <= n:
-        for ib in range(nb):
+        for ib in range(nb - NBL):
             var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            comptime if PF:
+                _pf_c_rows[dtype, R, NR_VECS, NELTS](c, ib * R, j)
             for p in range(k):
                 tile.rank1_update(
                     load_a_col[R, cdtype](a.addr(ib * R, p), a.stride),
                     load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
                 )
             tile.store(c.sub(ib * R, j))
+        comptime if NBL == 1:
+            var last = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            _pf_c_rows[dtype, R, NR_VECS, NELTS](c, (nb - 1) * R, j)
+            for p in range(k):
+                _pf_b_piece[BDT, NR_VECS, NELTS](b, p, j + NR)
+                last.rank1_update(
+                    load_a_col[R, cdtype](a.addr((nb - 1) * R, p), a.stride),
+                    load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
+                )
+            last.store(c.sub((nb - 1) * R, j))
         comptime if RT > 0:
             var tail = RegisterTile[cdtype, RT, NR_VECS, NELTS]()
+            comptime if PF:
+                _pf_c_rows[dtype, RT, NR_VECS, NELTS](c, nb * R, j)
             for p in range(k):
+                comptime if PF:
+                    _pf_b_piece[BDT, NR_VECS, NELTS](b, p, j + NR)
                 tail.rank1_update(
                     load_a_col[RT, cdtype](a.addr(nb * R, p), a.stride),
                     load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j)),
@@ -935,6 +1004,7 @@ comptime _NCOLS_WB_K = 160
 def _ncols_colsweep_w[
     dtype: DType, cdtype: DType, R: Int, RT: Int, NR_VECS: Int, NELTS: Int,
     c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin, ADT: DType = dtype, BDT: DType = dtype,
+    PF: Bool = True,
 ](
     c: Tile[dtype, c_org],
     a: Tile[ADT, a_org],
@@ -952,7 +1022,12 @@ def _ncols_colsweep_w[
     16x3000x64 1.09x, 24x4000x16 1.06-1.14x. Widening the piece in a pass
     of its own ahead of the blocks read mixed (0.81-1.10x). Same K order
     per element, so the result is unchanged. K <= _NCOLS_WB_K (the copy is
-    K * NR floats: 30 KB at 160)."""
+    K * NR floats: 30 KB at 160).
+
+    With the two prefetches of `_ncols_colsweep` (PF; the next tile's B rows
+    are fetched in the converting block, the tile's first): f16 18x3012x26
+    1.02-1.03x, 28x986x54 1.04-1.06x, 12x5233x19 1.04-1.11x, 11x8001x60
+    1.04-1.05x, 20x2000x60 1.01-1.02x, 13x777x33 and 24x4000x16 level."""
     comptime NR = NR_VECS * NELTS
     var n = c.cols
     var k = a.cols
@@ -965,7 +1040,11 @@ def _ncols_colsweep_w[
     var j = 0
     while j + NR <= n:
         var first = RegisterTile[cdtype, R0, NR_VECS, NELTS]()
+        comptime if PF:
+            _pf_c_rows[dtype, R0, NR_VECS, NELTS](c, m - R0, j)
         for p in range(k):
+            comptime if PF:
+                _pf_b_piece[BDT, NR_VECS, NELTS](b, p, j + NR)
             var bv = load_b_row[NR_VECS, NELTS, cdtype](b.addr(p, j))
             first.rank1_update(load_a_col[R0, cdtype](a.addr(m - R0, p), a.stride), bv)
             comptime for v in range(NR_VECS):
@@ -973,6 +1052,8 @@ def _ncols_colsweep_w[
         first.store(c.sub(m - R0, j))
         for ib in range(nb - I0):
             var tile = RegisterTile[cdtype, R, NR_VECS, NELTS]()
+            comptime if PF:
+                _pf_c_rows[dtype, R, NR_VECS, NELTS](c, ib * R, j)
             for p in range(k):
                 tile.rank1_update(
                     load_a_col[R, cdtype](a.addr(ib * R, p), a.stride),
@@ -1029,9 +1110,22 @@ def _ncols_band[
     comptime if COLS:
         # Only while a tile's K x NR piece of B fits L1 (32 KB): past that
         # every block reads it from L2 in either order (12x2000x400 0.97x).
-        # Rows that MR already divides keep the sweep: there the order alone
-        # changes and read 0.97x (24x4000x16, 16x2000x32).
-        if m > MR and m % MR != 0 and a.cols * (NR_VECS * NELTS) * size_of[Scalar[BDT]]() <= 32768:
+        # Rows that MR already divides keep the sweep while C's rows are a
+        # whole number of lines apart: there the order alone changes and
+        # read 0.97x (24x4000x16, 16x2000x32) before the column order's
+        # prefetches, and with them 0.95-1.09x (32x1024x48 0.95-0.97x,
+        # 24x400x40 0.97x, 16x2000x32 level, 16x3000x64 1.06-1.09x). On
+        # other row strides the column order with its C prefetch wins
+        # there too (f32, against the sweep: 16x3012x26 1.14-1.18x,
+        # 24x1001x40 1.11-1.16x, 32x3001x30 1.18-1.20x, 24x5001x24
+        # 1.30-1.34x, 16x777x33 1.23-1.24x, 32x999x60 1.12x, 24x2001x100
+        # 1.08x, 16x300x100 1.04-1.08x, 16x255x127 1.03x, 16x1000x40
+        # 1.0-1.08x, 24x1500x160 and 16x1004x128 1.01-1.03x).
+        if (
+            m > MR
+            and (m % MR != 0 or c.stride * size_of[Scalar[dtype]]() % 64 != 0)
+            and a.cols * (NR_VECS * NELTS) * size_of[Scalar[BDT]]() <= 32768
+        ):
             var rb = ceildiv(m, ceildiv(m, MR))
             var nb = m // rb
             var rt = m - nb * rb
