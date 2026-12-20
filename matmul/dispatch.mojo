@@ -1416,15 +1416,18 @@ def matmul_dispatch[
         # 64x20x3000 1.45x, 135x24x1244 1.61x, 128x24x1100 1.54x,
         # 32x20x5000 1.44x, 200x20x3000 1.30x, 500x24x2000 1.18x,
         # 600x20x2000 1.12x; 33-40 columns 32x36x3000 1.32x, 100x36x5000
-        # 1.32x, 120x40x2000 1.39x. Past 600 rows (1000x18x1500 0.89x of
-        # the 6x4 tile) and for 33-40 from 150 rows (200x40x2000 0.99x) the
-        # routes below held. Cold, 33-40 columns under 8M multiply-adds
+        # 1.32x, 120x40x2000 1.39x; past 600 rows against the 6x4 tile
+        # 2007x19x1106 1.15x, 3000x20x1200 1.18x, 5000x17x1100 1.29x,
+        # 1200x21x1024 1.21x, 2000x24x3000 1.11x; past 6M elements of A
+        # the widened A copy made small calls right after slower
+        # (64x64x64 after 10000x20x1024 0.68x). For 33-40 from 150 rows
+        # (200x40x2000 0.99x) the routes below held. Cold, 33-40 columns under 8M multiply-adds
         # lost (32x36x3000 0.92x, 64x40x1100 0.97x), and every shape under
         # 2.6M.
         if (
             k >= 1024 and m >= 32 and m * n * k >= (5 << 19)
             and (
-                (16 < n <= 24 and m <= 600)
+                (16 < n <= 24 and m * k <= (6 << 20))
                 or (
                     32 < n <= 40 and m < 150
                     and (m * n * k >= (1 << 23) or pool_is_warm())
