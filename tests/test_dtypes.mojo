@@ -293,6 +293,8 @@ def main() raises:
     check[DType.float32](256, 64, 20000, 2e-3)  # f32 K split, N one tile, slice past half the L2: K pieces
     check[DType.float32](800, 90, 200, 1e-4)    # f32 nopack, 160+ rows per worker, misaligned B rows: aligned B copy per worker
     check[DType.float32](40, 900, 1500, 1e-3)   # f32 prefetch_ncols, 3+ row blocks: first block keeps an aligned B copy
+    check[DType.float32](18, 85, 7562, 1e-3)    # f32 K split, few rows: even 9-row blocks on a 3-vector tile (warm)
+    check[DType.float32](16, 3012, 26, 1e-4)    # f32 ncols, 16 rows misaligned N: column sweep with C write prefetch
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](80, 31, 3001, 0.02)   # AMX: 3 row blocks split M, ragged panel masked pack
     check[DType.bfloat16](70, 47, 1000, 0.02)   # AMX: ragged second panel, odd K
