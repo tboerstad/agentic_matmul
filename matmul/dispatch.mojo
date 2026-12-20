@@ -1423,6 +1423,32 @@ def matmul_dispatch[
             else:
                 nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
             return
+        # 64-149 rows on the thin-N tiles of `_thin_n` (12x1 up to 16
+        # columns, 10x2 at 25-31), where the 6x4 tile lost: against the K
+        # split (Emerald Rapids, 4 cores, in-process) 135x31x1244 1.35x,
+        # 100x31x1100 1.79x, 135x16x2500 1.54x, 100x16x12000 1.34x,
+        # 80x26x3000 1.58x, 140x8x8000 1.30x; a B past 1 MB lost
+        # (140x28x16000 0.82x). At process level, right after an
+        # f32 call, under 64 rows and a 25-31 column B past 512 KB lost
+        # (48x16x3000 0.95x, 56x31x3000 0.98x, 80x31x8000 0.95x), and
+        # under 2.6M multiply-adds a cold call did (64x8x1100 0.90x,
+        # 66x16x2100 0.96x), and 10x2 cold under 8M (64x28x1500 0.90x,
+        # 80x28x1200 0.93x, 100x26x1100 0.93x, 80x31x2000 0.95x).
+        if (
+            64 <= m < 150 and k >= 1024 and m * n * k >= (5 << 19)
+            and (
+                (n <= 16 and k * n * 4 <= (1 << 20))
+                or (
+                    25 <= n <= 31 and k * n * 4 <= (1 << 19)
+                    and (m * n * k >= (1 << 23) or pool_is_warm())
+                )
+            )
+        ):
+            if n <= 16:
+                nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+            else:
+                nopack_gemm[dtype, 10, 2, WIDEN=True, SKIP=1 << 19](c, a, b)
+            return
         if _widen_ksplit_ok(m, n, k):
             widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
