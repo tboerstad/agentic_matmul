@@ -383,6 +383,15 @@ def _thin_n[
             # 2 MB into the workspace: at its front, small calls right after
             # ran 0.5-0.87x (128x128x128 after 1000x12x1000).
             nopack_gemm[dtype, 12, 1, WIDEN=True, SKIP=1 << 19](c, a, b)
+        elif F16W and NELTS + NELTS // 2 < n < 2 * NELTS:
+            # f16 25-31 columns read A and B in place on 10x2; widened (A
+            # per band, B once) the same tile ran 1.3-1.6x faster (Emerald
+            # Rapids, 4 cores, in-process: 1500x30x700 1.60x, 1500x26x700
+            # 1.51x, 5000x31x200 1.60x, 1325x30x659 1.42x, 300x29x100
+            # 1.39x). 32 columns read level at process level (3000x32x2000,
+            # 913x32x2703), and 17-24 and 33-48 columns already ran level or
+            # ahead on their f16 zy and 6x4 routes.
+            nopack_gemm[dtype, 10, 2, WIDEN=True, SKIP=1 << 19](c, a, b)
         elif n < NELTS and NELTS == 16:
             # f32 N < 16, one masked vector: 12 rows of chains instead of 6
             # (3000x12x3000 +20-25%, 1000x9x1000 +15%).
