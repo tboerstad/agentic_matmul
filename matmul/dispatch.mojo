@@ -1408,6 +1408,34 @@ def matmul_dispatch[
     # Up to N = 320 over a deep K, a K split that widens A one row block at
     # a time skips the f32 copy of A (`_widen_ksplit_ok`).
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
+        # 17-24 and 33-40 columns over K from 1024 on the widened zy tiles
+        # (16 + 8 lanes per row, or two vectors and a half one; A widened
+        # in K pieces on the stack since `_zy_block_w`), where the K split
+        # and the 6x4 tile ran them at 0.6-0.8x of f32 (Emerald Rapids, 4
+        # cores, in-process, against the current route): 54x19x7211 1.42x,
+        # 64x20x3000 1.45x, 135x24x1244 1.61x, 128x24x1100 1.54x,
+        # 32x20x5000 1.44x, 200x20x3000 1.30x, 500x24x2000 1.18x,
+        # 600x20x2000 1.12x; 33-40 columns 32x36x3000 1.32x, 100x36x5000
+        # 1.32x, 120x40x2000 1.39x. Past 600 rows (1000x18x1500 0.89x of
+        # the 6x4 tile) and for 33-40 from 150 rows (200x40x2000 0.99x) the
+        # routes below held. Cold, 33-40 columns under 8M multiply-adds
+        # lost (32x36x3000 0.92x, 64x40x1100 0.97x), and every shape under
+        # 2.6M.
+        if (
+            k >= 1024 and m >= 32 and m * n * k >= (5 << 19)
+            and (
+                (16 < n <= 24 and m <= 600)
+                or (
+                    32 < n <= 40 and m < 150
+                    and (m * n * k >= (1 << 23) or pool_is_warm())
+                )
+            )
+        ):
+            if n <= 24:
+                nopack_zy_gemm[dtype, 12, WIDEN=True](c, a, b)
+            else:
+                nopack_zy_gemm[dtype, 9, NZ=2, WIDEN=True](c, a, b)
+            return
         # Up to 128 columns over K from 1024 with an f32 B of up to 1 MB,
         # from 150 rows, the no-pack tiles on A widened per band and a
         # widened copy of B ran ahead of the K split and of the widened
