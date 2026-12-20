@@ -2515,6 +2515,23 @@ def _amx_bf16_gemm_geo_impl[
     # 249x4791x3185 stride against 46 ns line-aligned, and 38-50 ns against
     # 30-36 ns with the block in the L1 (K = 282 and 408).
     var group = per if rows_own_c else max(1, min(group_req, per))
+    # bf16: when the L2 budget splits a worker's j-tiles into two groups
+    # and all of them still fit next to A (packed B at most 1 MB, with A at
+    # most 2 MB), one group: A streams through the K sweep once in place of
+    # twice. Emerald Rapids, 4 cores, separate processes: 240x750x2167
+    # 1.14x, 202x700x2500 1.11x, 160x750x2167 1.09x, 202x750x2167 1.05-1.08x,
+    # 224x736x2167 1.05x, 202x800x2167 and 256x750x2167 level; cold level.
+    # Past the fit it lost (in one process 202x1000x2167 0.93x,
+    # 240x1717x1559 0.91x), and under 160 rows too (warm 128x722x1907
+    # 0.89-0.94x, in review).
+    comptime if dtype == DType.bfloat16:
+        if (
+            not rows_own_c and num_kblocks == 1 and group < per and m >= 160
+            and ceildiv(per, group) == 2
+            and per * kc_len * 64 <= (1 << 20)
+            and per * kc_len * 64 + m * k * 2 <= (2 << 20)
+        ):
+            group = per
     var a_split = False
     comptime if not CONVERT_A:
         a_split = (
