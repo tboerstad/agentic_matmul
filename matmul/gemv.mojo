@@ -1,6 +1,7 @@
 """The decode GEMV: the M = 1 kernel, parallelized over K rows of B or over
 columns of C."""
 
+from matmul.amx import amx_fp16_usable
 from matmul.cpu_cache import l3_cache_size
 from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
@@ -191,6 +192,20 @@ def decode_gemv[
     # Under 2^19 the dispatcher only sends one row here once it has seen a
     # warm pool, so it is not asked again.
     var l3 = l3_cache_size()
+    # Granite Rapids (AMX-FP16 builds): the cpuid L3 is the whole socket's
+    # (528 MB on the 4-core GNR VM), but a 4-core guest keeps only about
+    # 64 MB of B resident, and past that B streams at DRAM speed (~40 GB/s).
+    # From 64 to 160 MB of 32/64-bit B the column split with software
+    # prefetch ran 1.05-1.28x the K split (f32 decode 1x11008x2048, 90 MB,
+    # 1.17-1.25; f64 1x4096x4096 1.11); from 192 MB on the K split's long
+    # sequential streams were level or ahead again (f64 1x16384x1900 0.87 on
+    # the column split). 16-bit B kept the K split (column split 0.75-1.0).
+    var col_split_band = False
+    comptime if size_of[Scalar[dtype]]() >= 4:
+        var b_bytes = k * n * size_of[Scalar[dtype]]()
+        col_split_band = (
+            b_bytes > (64 << 20) and b_bytes <= (160 << 20) and amx_fp16_usable()
+        )
     if (
         m == 1
         and nw > 1
@@ -198,6 +213,7 @@ def decode_gemv[
         and n >= (512 if size_of[Scalar[dtype]]() < 4 else 128)
         and l3 > 0
         and k * n * size_of[Scalar[dtype]]() <= l3
+        and not col_split_band
         and (k * n < (1 << 19) or pool_is_warm())
     ):
         _gemv_ksplit[KU=KU, FAST=FAST](c, a, b, nw)
