@@ -44,10 +44,10 @@ def _pack_a_panel[
 ):
     """Pack MR rows of A (top-left (i0, pc), kc deep) as [k][MR], so each
     K-step's MR A scalars are contiguous. The pack widens to the compute
-    dtype in the same touch (a no-op cast when they match). For float16
-    widening to float32, converting 8 elements per row lets LLVM emit one
-    vector conversion instead of one per scalar."""
-    comptime if dtype == DType.float16 and pdtype != dtype:
+    dtype in the same touch (a no-op cast when they match). For 16-bit
+    float16 and bfloat16 widening to float32, converting 8 elements per row
+    lets LLVM emit vector conversions."""
+    comptime if (dtype == DType.float16 or dtype == DType.bfloat16) and pdtype != dtype:
         var pk = 0
         while pk + 8 <= kc:
             comptime for mr in range(MR):
@@ -407,7 +407,9 @@ def pack_b_only_2d[
     # broadcast from memory runs on a load port. f16 332x8180x128 ran the
     # grid at 341 GFLOPS from f16 A and 514 on the shared widened A of
     # `_prefill` (Emerald Rapids, 4 cores, no AMX-FP16).
-    comptime WIDEN_A = dtype == DType.float16 and CDT == DType.float32
+    comptime WIDEN_A = (
+        dtype == DType.float16 or dtype == DType.bfloat16
+    ) and CDT == DType.float32
 
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
