@@ -418,6 +418,8 @@ def main() raises:
     check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # N <= 16 widened 12x1, half vector
     check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
     check[DType.float16](200, 65, 6000, f16_amx_tol(6000)) # widen K split, N 64-66: fused block (A widened per 32 K steps, tail dots fused)
+    check[DType.float16](18, 85, 7562, f16_amx_tol(7562))  # AMX-FP16: few-row tile K split, one slice per core (else the FMA K split)
+    check[DType.float16](40, 300, 5000, f16_amx_tol(5000))  # same, 33-63 rows, ragged N
     check[DType.float16](1000, 100, 300, f16_amx_tol(300)) # WIDEN B copy rows padded to whole vectors
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
@@ -510,6 +512,7 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](81, 61, 901, T(0.01))  # 33-128 columns on the thin-N fallback: widened 6x4
     check[DType.float16, P](1001, 201, 1003, T(f16_amx_tol(1003)))  # N 80-239 past K 300 from 600 rows: hi/lo on bf16 AMX
     check[DType.float16, P](573, 197, 701, T(f16_amx_tol(701)))  # same from 500 rows at N 160-239, K 680+
+    check[DType.float16, P](146, 544, 1536, T(f16_amx_tol(1536)))  # 128+ rows, N 450+, K 1200-1600: hi/lo on bf16 AMX (warm)
     check[DType.float16, P](55, 19, 7211, T(f16_amx_tol(7211)))  # 17-24 columns, deep K: widened zy tile
     check[DType.float16, P](2007, 19, 1106, T(f16_amx_tol(1106)))  # same past 600 rows
     check[DType.float16, P](101, 37, 3001, T(f16_amx_tol(3001)))  # 33-40 columns, deep K: widened zy 9x(2+half)

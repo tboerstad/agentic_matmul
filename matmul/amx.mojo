@@ -2610,13 +2610,21 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
     192x768x512 1.50x (after an f32 call 1.67x), 160x600x700 1.50x, 64x768x1024
     1.5-2.0x, 64x1024x512 1.71x, 80x1024x1024 1.43x, 200x600x1000 1.27x,
     128x1024x512 1.21-1.39x. With N under 600 or K past 1024 it lost there
-    (128x256x2048 0.74x, 96x512x2048 0.79x, 200x300x800 0.82x)."""
+    (128x256x2048 0.74x, 96x512x2048 0.79x, 200x300x800 0.82x).
+
+    Also under 2^27 from 128 rows with N from 450 and K 1200-1600, separate
+    processes: 146x544x1536 1.19x, 138x581x1521 1.18x, 174x476x1484 1.16x,
+    157x587x1427 1.15x, 134x506x1579 1.14x, 140x485x1370 1.10x (after an f32
+    call 1.03-1.23x, cold level). Under K 1200 it read level or lost
+    (225x473x1062 0.97x, 350x480x1030 0.99x, 160x497x1162 1.00x), and so did
+    N under 450 (220x365x1307 0.90x in one process)."""
     return (
         m >= 64 and n >= 64 and k >= 64
         and (
             (m >= 400 and m * n * k >= (1 << 22))
             or m * n * k >= (1 << 27)
             or (n >= 600 and 512 <= k <= 1024 and m * n * k >= (1 << 24))
+            or (m >= 128 and n >= 450 and 1200 <= k <= 1600 and m * n * k >= (1 << 24))
         )
         and m * k <= (1 << 24)
         and not (n < 240 and k > 300 and (m < (500 if n >= 160 and k >= 680 else 600) or n < 80))

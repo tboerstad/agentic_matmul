@@ -1371,7 +1371,12 @@ def matmul_dispatch[
     # 72x128x6000 1.29x, 96x64x6000 1.26x). The routes below ask `pool_is_warm`
     # themselves, and a second ask in the same call would find the pool
     # warm (asking counts as activity), so this one only peeks.
-    comptime if dtype == DType.bfloat16:
+    # f16 on AMX-FP16 takes the same split (Granite Rapids build, 4 cores,
+    # separate processes against the f16 routes: warm 64x64x10000 2.1x,
+    # 40x300x5000 2.1x, 12x128x6000 1.9x, 96x200x6000 1.8x, 24x256x5000
+    # 1.7x, 60x128x6000 1.5x, 18x85x7562 1.4x; after an f32 call 1.4-3.2x;
+    # cold 1.0-1.24x; small calls right after it 1.03-1.87x).
+    comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and not FAST and _HAS_AMX_FP16_TARGET):
         var ks_few = amx_few_rows_ks(m, n, k)
         if ks_few > 0 and amx_usable[dtype]() and (
             (m * n * k >= (1 << 23) and (m < 64 or k >= 6000))
