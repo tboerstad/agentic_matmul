@@ -11,7 +11,8 @@ advance; `pack_b` does the same here:
     var pb = pack_b(w)          # once per weight matrix
     matmul_prepacked(c, a, pb)  # C = A * W, any number of times
 
-`matmul_prepacked` takes the tile kernel's own route for the shape, K
+`matmul_prepacked` takes the tile kernel's own route for the shape (one row of A
+runs a vdpbf16ps GEMV over the packed tiles instead), K
 splits included (`amx_bf16_gemm`, and the few-row K split ahead of it as
 `matmul_dispatch` takes it), so its C matches `matmul_dispatch`'s up to the
 rounding of the route: `matmul_dispatch` may also pick an FMA route for
@@ -37,6 +38,7 @@ offset into it.
 """
 
 from matmul.amx import (
+    _dp_bf16,
     _amx_geometry,
     _amx_tile_dtype,
     _pack_vnni_group,
@@ -54,7 +56,8 @@ from matmul.matrix import Matrix
 from std.ffi import external_call
 from std.math import ceildiv
 from std.memory.alloc import unsafe_alloc
-from std.sys import num_physical_cores
+from std.memory import bitcast
+from std.sys import CompilationTarget, num_physical_cores
 
 comptime _BF16 = DType.bfloat16
 comptime _F16 = DType.float16
@@ -199,6 +202,11 @@ def matmul_prepacked[
         else:
             matmul_dispatch(c, a, pb.plain)
         return
+    # One row: a GEMV over the packed tiles (`_gemv_prepacked`).
+    comptime if dtype == _BF16 and CompilationTarget._has_feature["avx512bf16"]():
+        if m == 1:
+            _gemv_prepacked(c, a, pb)
+            return
     # The few-row K split, on the same terms as in `matmul_dispatch`.
     var ks_few = amx_few_rows_ks(m, n, k)
     if ks_few > 0 and (
@@ -225,3 +233,76 @@ def _f16_hilo_pre_ok(m: Int, n: Int, k: Int) -> Bool:
         m >= 16 and m * n * k >= (1 << 22)
         and not (n <= 200 and k <= 200 and m * n * k < (1 << 23))
     )
+
+
+def _gemv_prepacked[dtype: DType](mut c: Matrix[dtype], a: Matrix[dtype], pb: PackedB[dtype]):
+    """C = a * B for one row of A over the prepacked bf16 B, with vdpbf16ps:
+    a packed K row pair of a 16-column panel is exactly one vdpbf16ps
+    operand, so each worker streams its j-tiles, each one contiguous run
+    over the whole padded K, against a broadcast pair of A. The tile
+    sweep's one-row route there ran 0.52-0.92x of `matmul_dispatch` on the
+    plain B (1x1024x1024 0.52x, 1x11008x2048 0.80x). Against that route
+    (Emerald Rapids, 4 cores, separate processes): warm 1x4096x4096 1.22x,
+    1x11008x2048 1.20x, 1x2048x2048 4.6x, 1x1024x1024 3.7x, 1x300x1000
+    1.7x, 1x512x512 1.3x; cold 1x4096x4096 and 1x11008x2048 1.10x,
+    1x2048x2048 2.05x, and under 2 MB of B 0.82-0.97x (1x1024x1024 0.82x,
+    1x300x1000 0.89x). Against `matmul_dispatch` warm 1.03-2.3x."""
+    var kp = pb.kc_len
+    var k = pb.k
+    var n = pb.n
+    var njt = pb.num_j_tiles
+    var te = pb.tile_elems
+    var half = te // 2
+    var base = pb.buf.unsafe_bitcast[BFloat16]()
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    # A's K pairs as 32-bit words, zero past K (the packed rows past K are
+    # zeros too, but A must not be read past its row).
+    var npair = kp // 2
+    var ap = unsafe_alloc[UInt32](npair)
+    var arow = a_view.addr(0, 0).unsafe_bitcast[BFloat16]()
+    for q in range(npair):
+        var lo = arow[2 * q] if 2 * q < k else BFloat16(0)
+        var hi = arow[2 * q + 1] if 2 * q + 1 < k else BFloat16(0)
+        ap[q] = bitcast[DType.uint32, 1](SIMD[DType.bfloat16, 2](lo, hi))[0]
+    # All cores from 64K pair-products per worker, and under 8 MB of B only
+    # while the pool is warm: cold (one call per 20 ms) the fork cost more
+    # than the split saved there (1x300x1000 0.54x, 1x1024x1024 0.81x of
+    # the serial tile route).
+    var nw = max(1, min(num_physical_cores(), njt, ceildiv(kp * n, 1 << 16)))
+    if kp * n * 2 < (8 << 20) and not pool_warm_peek():
+        nw = 1
+
+    def worker(w: Int) {imm base, imm ap, imm c_view, imm n, imm njt, imm te, imm half, imm npair, imm nw}:
+        var jt0 = (w * njt) // nw
+        var jt1 = ((w + 1) * njt) // nw
+        var out = c_view.addr(0, 0).unsafe_bitcast[BFloat16]()
+        for jt in range(jt0, jt1):
+            var t = base + jt * te
+            var x0 = SIMD[DType.float32, 16](0)
+            var x1 = SIMD[DType.float32, 16](0)
+            var y0 = SIMD[DType.float32, 16](0)
+            var y1 = SIMD[DType.float32, 16](0)
+            var q = 0
+            while q + 2 <= npair:
+                var a0 = bitcast[DType.bfloat16, 32](SIMD[DType.uint32, 16](ap[q]))
+                var a1 = bitcast[DType.bfloat16, 32](SIMD[DType.uint32, 16](ap[q + 1]))
+                x0 = _dp_bf16(x0, a0, (t + q * 32).unsafe_load[width=32]())
+                y0 = _dp_bf16(y0, a0, (t + half + q * 32).unsafe_load[width=32]())
+                x1 = _dp_bf16(x1, a1, (t + (q + 1) * 32).unsafe_load[width=32]())
+                y1 = _dp_bf16(y1, a1, (t + half + (q + 1) * 32).unsafe_load[width=32]())
+                q += 2
+            if q < npair:
+                var a0 = bitcast[DType.bfloat16, 32](SIMD[DType.uint32, 16](ap[q]))
+                x0 = _dp_bf16(x0, a0, (t + q * 32).unsafe_load[width=32]())
+                y0 = _dp_bf16(y0, a0, (t + half + q * 32).unsafe_load[width=32]())
+            var r = (x0 + x1).cast[_BF16]().join((y0 + y1).cast[_BF16]())
+            var j0 = jt * 32
+            if j0 + 32 <= n:
+                (out + j0).unsafe_store(offset=0, val=r)
+            else:
+                for e in range(n - j0):
+                    out[j0 + e] = r[e]
+
+    fork_join(worker, nw)
+    ap.unsafe_free()

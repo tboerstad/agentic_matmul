@@ -63,8 +63,10 @@ def check(m: Int, n: Int, k: Int) raises:
             worst = max(worst, err)
     if worst > 1e-2:
         raise Error(String("prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
-    # Against the same route with B packed in the call.
-    if pb.amx:
+    # Against the same route with B packed in the call (one row runs the
+    # GEMV over the packed tiles instead, checked against the reference
+    # above only).
+    if pb.amx and m > 1:
         var c2 = c2_ref^
         var diff = 0
         for i in range(m):
@@ -165,7 +167,8 @@ def check16(m: Int, n: Int, k: Int) raises:
 def main() raises:
     print("AMX bf16:", amx_usable[D]())
     var shapes = [
-        (1, 64, 64), (5, 33, 70), (16, 16, 16), (32, 32, 32), (33, 47, 51),
+        (1, 64, 64), (1, 33, 70), (1, 1000, 999), (1, 47, 3), (1, 2847, 2721),
+        (5, 33, 70), (16, 16, 16), (32, 32, 32), (33, 47, 51),
         (69, 368, 1133), (96, 300, 2048), (100, 100, 3100), (128, 129, 4100),
         (300, 300, 300), (257, 500, 777), (512, 64, 6000), (64, 1000, 96),
         (24, 200, 4000), (20, 128, 3001), (300, 300, 5000), (334, 384, 6690),
