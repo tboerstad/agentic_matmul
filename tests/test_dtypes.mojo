@@ -421,6 +421,10 @@ def main() raises:
     check[DType.float16](200, 65, 6000, f16_amx_tol(6000)) # widen K split, N 64-66: fused block (A widened per 32 K steps, tail dots fused)
     check[DType.float16](18, 85, 7562, f16_amx_tol(7562))  # AMX-FP16: few-row tile K split, one slice per core (else the FMA K split)
     check[DType.float16](40, 300, 5000, f16_amx_tol(5000))  # same, 33-63 rows, ragged N
+    check[DType.float16](31, 500, 1000, f16_amx_tol(1000))  # AMX-FP16: one-block workers on the L1 B ring, ragged N tile
+    check[DType.float16](33, 722, 1907, f16_amx_tol(1907))  # AMX-FP16: 32-row block plus a 1-row block on the tall ring
+    check[DType.float16](512, 256, 256, f16_amx_tol(256))  # AMX-FP16: exact two by two split (8 j-tiles, 16 row blocks)
+    check[DType.float16](320, 320, 64, f16_amx_tol(64))    # AMX-FP16: two by two under the floor when the pool is warm
     check[DType.float16](1000, 100, 300, f16_amx_tol(300)) # WIDEN B copy rows padded to whole vectors
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
