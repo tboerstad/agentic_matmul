@@ -2617,7 +2617,14 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
     157x587x1427 1.15x, 134x506x1579 1.14x, 140x485x1370 1.10x (after an f32
     call 1.03-1.23x, cold level). Under K 1200 it read level or lost
     (225x473x1062 0.97x, 350x480x1030 0.99x, 160x497x1162 1.00x), and so did
-    N under 450 (220x365x1307 0.90x in one process)."""
+    N under 450 (220x365x1307 0.90x in one process).
+
+    From 150 rows at N 300-599 and K 600-1400 (under 300 rows or N under
+    450): 50 random shapes, warm 1.0-2.0x (221x371x985 2.01x, 214x481x677
+    1.65x, 280x500x758 1.52x, 230x328x1085 1.16x), after an f32 call
+    1.17-2.0x, cold level; 128^3 right after 0.80-0.82x. 300+ rows at N
+    450+ were level.
+    """
     return (
         m >= 64 and n >= 64 and k >= 64
         and (
@@ -2625,6 +2632,7 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
             or m * n * k >= (1 << 27)
             or (n >= 600 and 512 <= k <= 1024 and m * n * k >= (1 << 24))
             or (m >= 128 and n >= 450 and 1200 <= k <= 1600 and m * n * k >= (1 << 24))
+            or (m >= 150 and 300 <= n < 600 and 600 <= k <= 1400 and (m < 300 or n < 450) and m * n * k >= (1 << 24))
         )
         and m * k <= (1 << 24)
         and not (n < 240 and k > 300 and (m < (500 if n >= 160 and k >= 680 else 600) or n < 80))
