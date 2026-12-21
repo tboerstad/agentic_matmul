@@ -2873,8 +2873,11 @@ def _amx_bf16_gemm_geo_impl[
     # 224x736x2167 1.05x, 202x800x2167 and 256x750x2167 level; cold level.
     # Past the fit it lost (in one process 202x1000x2167 0.93x,
     # 240x1717x1559 0.91x), and under 160 rows too (warm 128x722x1907
-    # 0.89-0.94x, in review).
-    comptime if dtype == DType.bfloat16:
+    # 0.89-0.94x, in review). f16 on AMX-FP16 takes it too (Granite Rapids
+    # build, separate processes: warm 240x750x2167 1.13x, 202x700x2500
+    # 1.13x, 202x750x2167 1.10x, 160x750x2167 1.06x; after an f32 call
+    # 1.10-1.20x; cold level).
+    comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
         if (
             not rows_own_c and num_kblocks == 1 and group < per and m >= 160
             and ceildiv(per, group) == 2
