@@ -146,7 +146,10 @@ def check16(m: Int, n: Int, k: Int) raises:
         raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
     # The shapes `_f16_hilo_pre_ok` sends to the hi/lo sweep; the rest run
     # `matmul_dispatch` on the plain copy.
-    var on_route = m >= 16 and m * n * k >= (1 << 22) and not (
+    var on_route = (
+        (m >= 16 and m * n * k >= (1 << 22))
+        or (m >= 12 and n >= 1024 and m * n * k >= (1 << 24))
+    ) and not (
         n <= 200 and k <= 200 and m * n * k < (1 << 23)
     )
     var c2 = Matrix[H](m, n)
@@ -182,6 +185,7 @@ def main() raises:
         (1, 64, 64), (5, 33, 70), (16, 512, 512), (33, 47, 51), (69, 368, 1133),
         (100, 100, 3100), (128, 129, 4100), (300, 300, 300), (257, 500, 777),
         (512, 64, 6000), (64, 1000, 96), (24, 200, 4000), (128, 128, 128),
+        (13, 1100, 1300), (12, 1000, 1500),
     ]
     for s in shapes16:
         check16(s[0], s[1], s[2])
