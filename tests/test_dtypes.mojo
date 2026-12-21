@@ -294,6 +294,7 @@ def main() raises:
     check[DType.float32](40, 900, 1500, 1e-3)   # f32 prefetch_ncols, 3+ row blocks: first block keeps an aligned B copy
     check[DType.float32](18, 85, 7562, 1e-3)    # f32 K split, few rows: even 9-row blocks on a 3-vector tile (warm)
     check[DType.float32](16, 3012, 26, 1e-4)    # f32 ncols, 16 rows misaligned N: column sweep with C write prefetch
+    check[DType.float32](515, 332, 2991, 1e-3)  # f32 300+ rows, N 193-520, K 2000-4000: 2D grid over packed B
     check[DType.float32](210, 128, 130, 1e-4)   # f32 tiny band warm, N in 64 steps: 6x4 no-pack tile
     check[DType.float32](125, 256, 126, 1e-4)   # same
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
