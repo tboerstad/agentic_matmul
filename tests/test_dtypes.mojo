@@ -35,13 +35,12 @@ comptime F16_ACCURATE_TOL = 0.001
 
 
 def f16_amx_tol(k: Int) -> Float64:
-    """Tolerance for the f16 shapes the FAST AMX gate takes. The tile kernel
-    accumulates in f32 (max_rel near 0.0005), but on a part without AMX-FP16
-    these shapes run the native AVX-512 FP16 kernels under FAST, whose f16
-    running sum loses precision with K (0.013 at K=3071, 0.079 at K=8192 on
-    an Emerald Rapids box), so there the bound grows with K."""
-    if amx_usable[DType.float16]():
-        return 0.01
+    """FAST f16 tolerance for shapes that may or may not take the AMX tiles.
+    The tile kernel accumulates in f32 (max_rel near 0.0005), but off AMX-FP16
+    (no AMX-FP16 part, or a route the AMX gate leaves, such as thin N) the
+    native AVX-512 FP16 kernels under FAST keep an f16 running sum that loses
+    precision with K (0.013 at K=3071, 0.046 at 121x13x5003, 0.079 at K=8192),
+    so the bound grows with K whatever the target."""
     return 0.02 + 1e-5 * Float64(k)
 
 
