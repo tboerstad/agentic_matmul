@@ -418,6 +418,8 @@ def main() raises:
     check[DType.float16](2000, 8, 200, f16_amx_tol(200))   # N <= 16 widened 12x1, half vector
     check[DType.float16](101, 41, 39, f16_amx_tol(39))     # static bands, per-block A widen
     check[DType.float16](200, 65, 6000, f16_amx_tol(6000)) # widen K split, N 64-66: fused block (A widened per 32 K steps, tail dots fused)
+    check[DType.float16](18, 85, 7562, f16_amx_tol(7562))  # AMX-FP16: few-row tile K split, one slice per core (else the FMA K split)
+    check[DType.float16](40, 300, 5000, f16_amx_tol(5000))  # same, 33-63 rows, ragged N
     check[DType.float16](1000, 100, 300, f16_amx_tol(300)) # WIDEN B copy rows padded to whole vectors
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
