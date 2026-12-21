@@ -2598,7 +2598,11 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
     are 600+ rows over 80+ columns (in one process against the f16 route:
     2391x238x1758 1.75x, 800x150x800 1.79x, 4638x168x2716 1.66x, 2000x96x500
     1.58x, 3000x200x5000 1.55x, 1000x80x4000 1.36x, 600x100x1500 1.14x;
-    400x200x2000 0.85x, 500x230x400 0.80x, 3000x64x3000 level), and A past
+    400x200x2000 0.85x, 500x230x400 0.80x, 3000x64x3000 level). From 500
+    rows it also wins at N 160-239 from K 680 (24 random shapes, warm
+    1.17-1.60x: 587x214x966 1.60x, 509x193x851 1.56x, 590x212x2300 1.18x;
+    after an f32 call 1.15-1.58x; small calls right after 0.82-0.87x);
+    K 610-660 lost (540x200x640 0.80x, 573x197x650 0.78x). And A past
     2^24 elements (the split copy of A is 6 bytes per element). Cold calls
     under 2^27 lost (597x450x140 0.73x, 1151x211x109 0.81x).
 
@@ -2615,7 +2619,7 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
             or (n >= 600 and 512 <= k <= 1024 and m * n * k >= (1 << 24))
         )
         and m * k <= (1 << 24)
-        and not (n < 240 and k > 300 and (m < 600 or n < 80))
+        and not (n < 240 and k > 300 and (m < (500 if n >= 160 and k >= 680 else 600) or n < 80))
     )
 
 
