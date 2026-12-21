@@ -49,9 +49,16 @@ def _decode_fma_chunk[
             # Prefetch the same columns of the next KU-block of B rows: the KU
             # streams are n elements apart, too far for the HW prefetcher. May
             # reach past the end of B on the last block; prefetch is
-            # architecturally non-faulting, so that is safe.
+            # architecturally non-faulting, so that is safe. Into L2
+            # (prefetcht1): a B past half the L3 streams from L3 or DRAM, and
+            # pulling it into L1 read slower (Emerald Rapids, 4 cores, f64
+            # 1x11008x2048 1.19-1.25x, 1x6000x4096 1.23x, 1x14336x4096 1.13x,
+            # 1x8192x8192 1.18x; f32 1x14336x4096 1.10x; bf16 1x14336x8192
+            # 1.05x; level near half the L3, 1x4096x4096 f64 0.96-1.01x).
+            # The L3 hint (prefetcht2) lost there (0.74x) and the
+            # non-temporal one ran 0.4x.
             comptime if PF:
-                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+                prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](
                     b_col + (p + ku + KU) * n + j
                 )
             var a_broadcast = SIMD[cdtype, width](ai[p + ku].cast[cdtype]())
