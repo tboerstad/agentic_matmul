@@ -294,6 +294,8 @@ def main() raises:
     check[DType.float32](40, 900, 1500, 1e-3)   # f32 prefetch_ncols, 3+ row blocks: first block keeps an aligned B copy
     check[DType.float32](18, 85, 7562, 1e-3)    # f32 K split, few rows: even 9-row blocks on a 3-vector tile (warm)
     check[DType.float32](16, 3012, 26, 1e-4)    # f32 ncols, 16 rows misaligned N: column sweep with C write prefetch
+    check[DType.float32](210, 128, 130, 1e-4)   # f32 tiny band warm, N in 64 steps: 6x4 no-pack tile
+    check[DType.float32](125, 256, 126, 1e-4)   # same
     check[DType.float16](6, 701, 700, f16_amx_tol(700))
     check[DType.bfloat16](80, 31, 3001, 0.02)   # AMX: 3 row blocks split M, ragged panel masked pack
     check[DType.bfloat16](70, 47, 1000, 0.02)   # AMX: ragged second panel, odd K
@@ -507,6 +509,7 @@ def f16_routes[P: Precision]() raises:
     check[DType.float16, P](1327, 29, 661, T(0.01))  # 25-31 columns: widened 10x2 tile, M tail
     check[DType.float16, P](81, 61, 901, T(0.01))  # 33-128 columns on the thin-N fallback: widened 6x4
     check[DType.float16, P](1001, 201, 1003, T(f16_amx_tol(1003)))  # N 80-239 past K 300 from 600 rows: hi/lo on bf16 AMX
+    check[DType.float16, P](146, 544, 1536, T(f16_amx_tol(1536)))  # 128+ rows, N 450+, K 1200-1600: hi/lo on bf16 AMX (warm)
     check[DType.float16, P](55, 19, 7211, T(f16_amx_tol(7211)))  # 17-24 columns, deep K: widened zy tile
     check[DType.float16, P](2007, 19, 1106, T(f16_amx_tol(1106)))  # same past 600 rows
     check[DType.float16, P](101, 37, 3001, T(f16_amx_tol(3001)))  # 33-40 columns, deep K: widened zy 9x(2+half)
