@@ -471,3 +471,26 @@ mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route an
 mojo build -I . -o /tmp/tfj tests/test_fork_join.mojo && /tmp/tfj  # the spin pool (compiled code only)
 bash tests/test_fork_join_exit.sh        # no crash when main returns right after a threaded call
 ```
+
+### Build target on AMX parts
+
+The AMX and AVX-512 FP16/BF16 kernels are chosen at compile time from the
+build target, and on some cloud VMs Mojo's host detection misses them: on a
+4-core Xeon VM that reports CPU model 167, the default (native) target has
+AVX-512F but no AMX, no `avx512fp16` and no `avx512bf16`, although cpuid
+reports all of them. There, build with an explicit target:
+
+```bash
+mojo build --target-cpu sapphirerapids -I . ...  # AMX-BF16 (Sapphire/Emerald Rapids)
+mojo build --target-cpu graniterapids -I . ...   # AMX-BF16 and AMX-FP16 (Granite Rapids)
+```
+
+Pick `graniterapids` when cpuid leaf 7 subleaf 1 EAX bit 21 (AMX-FP16) is set,
+even if `/proc/cpuinfo` does not list `amx_fp16` (some kernels hide it). On
+that model-167 VM it is set: a `graniterapids` build runs f16 on the AMX-FP16
+tiles 4-7x faster than an `emeraldrapids` build (512^3 4.5 against 0.7
+TFLOPS), while bf16, f32 and f64 run the same on both. A quick check:
+
+```bash
+printf '#include <cpuid.h>\n#include <stdio.h>\nint main(){unsigned a,b,c,d;__cpuid_count(7,1,a,b,c,d);printf("amx_fp16=%%u\\n",(a>>21)&1);}' | gcc -x c - -o /tmp/amxfp16 && /tmp/amxfp16
+```
