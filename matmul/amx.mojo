@@ -2261,8 +2261,12 @@ def _amx_exact_2d[dtype: DType](
     512x256x512 1.13-1.15x, 640x128x512 1.12x. Not under 15 row blocks
     (384x128x256 0.92-1.11x, 320x128x512 0.95-1.26x, 256 rows 0.89-1.0x),
     from 704 rows (768x256x512 0.98x), past K 768 (512x128x1024 1.0x), at
-    12 j-tiles (448x384x512 0.90-1.0x, 384x384x768 0.95x)."""
-    comptime if dtype != DType.bfloat16:
+    12 j-tiles (448x384x512 0.90-1.0x, 384x384x768 0.95x). f16 on AMX-FP16
+    takes it too (Granite Rapids build, separate processes against the
+    column split: warm 512x128x512 1.28x, 640x256x256 1.23x, 512x256x256
+    1.21x, 576x256x400 1.16x, 400x384x256 1.09x, 512x512x200 1.07x; after
+    an f32 call 1.15-1.53x; cold level)."""
+    comptime if dtype != DType.bfloat16 and not (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
         return False
     if split_m or num_workers != 4:
         return False
@@ -2294,8 +2298,9 @@ def _amx_low_2d[dtype: DType](
     256x576x128 1.18x, 320x320x320 1.04x; 256-512 rows at N 320 otherwise
     level. Ungated, cold calls lost up to 6% (256x320x64 0.94x, 320x448x320
     0.95x, in one process), so a cold pool keeps the column split (cold
-    level, 0.98-1.03x)."""
-    comptime if dtype != DType.bfloat16:
+    level, 0.98-1.03x). f16 on AMX-FP16 the same (warm 320x320x64 1.22x,
+    416x320x200 1.12x, 320x320x128 and 256x576x128 level; cold level)."""
+    comptime if dtype != DType.bfloat16 and not (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
         return False
     if split_m or num_workers != 4 or mblocks < 8:
         return False
