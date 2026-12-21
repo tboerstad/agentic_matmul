@@ -2600,10 +2600,20 @@ def f16_hilo_ok(m: Int, n: Int, k: Int) -> Bool:
     1.58x, 3000x200x5000 1.55x, 1000x80x4000 1.36x, 600x100x1500 1.14x;
     400x200x2000 0.85x, 500x230x400 0.80x, 3000x64x3000 level), and A past
     2^24 elements (the split copy of A is 6 bytes per element). Cold calls
-    under 2^27 lost (597x450x140 0.73x, 1151x211x109 0.81x)."""
+    under 2^27 lost (597x450x140 0.73x, 1151x211x109 0.81x).
+
+    Under 400 rows and 2^27, from 2^24 with N from 600 and K 512-1024:
+    192x768x512 1.50x (after an f32 call 1.67x), 160x600x700 1.50x, 64x768x1024
+    1.5-2.0x, 64x1024x512 1.71x, 80x1024x1024 1.43x, 200x600x1000 1.27x,
+    128x1024x512 1.21-1.39x. With N under 600 or K past 1024 it lost there
+    (128x256x2048 0.74x, 96x512x2048 0.79x, 200x300x800 0.82x)."""
     return (
         m >= 64 and n >= 64 and k >= 64
-        and ((m >= 400 and m * n * k >= (1 << 22)) or m * n * k >= (1 << 27))
+        and (
+            (m >= 400 and m * n * k >= (1 << 22))
+            or m * n * k >= (1 << 27)
+            or (n >= 600 and 512 <= k <= 1024 and m * n * k >= (1 << 24))
+        )
         and m * k <= (1 << 24)
         and not (n < 240 and k > 300 and (m < 600 or n < 80))
     )
