@@ -1420,7 +1420,11 @@ def _amx_narrow_rows[
     `scratch` (upper pair at 0 and 256 floats, lower pair at 512 and 768)
     into the bf16 C rows at `crow` + r * `c_step`: the rows of
     `_amx_store_c_pair`, a few at a time (see the deferred block end in
-    `_amx_sweep_worker`)."""
+    `_amx_sweep_worker`). f16 on AMX-FP16 narrows the same rows with one
+    rounding f32 -> f16 cast, as `_amx_store_c_pair` does (bit-identical;
+    Granite Rapids build, separate processes: warm 768x768x640 1.26x,
+    640^3 1.14x, 1024x1024x512 1.09x, 384^3 1.05x; after an f32 call
+    0.97-1.23x; cold level)."""
     comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
         for r in range(r0, r1):
             var src = scratch + (r // 16) * 512 + (r % 16) * 16
@@ -1432,6 +1436,14 @@ def _amx_narrow_rows[
                     "llvm.x86.avx512bf16.cvtne2ps2bf16.512",
                     SIMD[DType.bfloat16, 32],
                 ](hi, lo).cast[dtype](),
+            )
+    elif dtype == DType.float16:
+        for r in range(r0, r1):
+            var src = scratch + (r // 16) * 512 + (r % 16) * 16
+            var lo = src.unsafe_load[width=16]()
+            var hi = (src + 256).unsafe_load[width=16]()
+            (crow + r * c_step).unsafe_store(
+                offset=0, val=lo.join(hi).cast[dtype]()
             )
 
 
@@ -3440,7 +3452,10 @@ def _amx_sweep_worker[
     share a part id). With KS the finished accumulator tiles are not
     narrowed into C: they are stored as f32 straight into the slice's
     partial at `ks_c`, rows `ks_stride` floats apart (see `_amx_ks_worker`)."""
-    comptime DEFER = DFR and NT and dtype == DType.bfloat16 and not CONVERT_A and not KS and _HAS_AVX512_BF16
+    comptime DEFER = DFR and NT and (
+        (dtype == DType.bfloat16 and _HAS_AVX512_BF16)
+        or (dtype == DType.float16 and _HAS_AMX_FP16_TARGET)
+    ) and not CONVERT_A and not KS
     # Balanced column ranges: no worker more than one j-tile ahead
     # (513x515x517 split 17 j-tiles 5/5/5/2 before, 4/4/4/5 now).
     var jt0 = 0 if split_m else (worker_id * num_j_tiles) // num_workers
@@ -4594,7 +4609,7 @@ def _amx_sweep[
                 # (see the block end in `_amx_sweep_worker`), so the other
                 # hinted-B shapes keep their code as it was.
                 var dfr = False
-                comptime if dtype == DType.bfloat16 and _HAS_AVX512_BF16:
+                comptime if (dtype == DType.bfloat16 and _HAS_AVX512_BF16) or (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
                     # Not under 9 K steps (`shallow_nt` in the geometry):
                     # there it lost cold calls (1500x1001x227 0.90x).
                     dfr = kc_len <= 704 and kc_len >= 32 * _AMX_NT_MIN_STEPS and (
