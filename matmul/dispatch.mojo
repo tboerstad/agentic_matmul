@@ -1864,6 +1864,17 @@ def matmul_dispatch[
             and (m < 400 or k > 2048)
             and num_physical_cores() * m * n * 4 <= (256 << 20)
         ):
+            # From 300 rows up to K 4000 the 2D grid over packed B (one
+            # pack per column panel, no partial sums) ran ahead of the K
+            # split on Emerald Rapids, 4 cores, 24 random shapes: 1.03-1.22x
+            # (1797x217x2771 1.22x, 1278x283x2374 1.20x, 1362x506x2215 1.17x,
+            # 475x345x2643 1.06x), after an f32 300^3 call 0.98-1.21x, cold
+            # 0.99-1.26x; 400-800 rows near K 4000 level (662x359x3826
+            # 0.97x). At K 6000 and under 300 rows it lost in-process
+            # (300x345x6000 0.88x, 200x200x2000 0.78x).
+            if m >= 300 and k <= 4000:
+                pack_b_only_2d[dtype, 6, 4 * NELTS, 2](c, a, b)
+                return
             # K groups on 4-step boundaries and the partial sums added in
             # the same fork: 200x300x1200 1.08x, 475x345x2643 1.05x.
             ksplit_packed_gemm[dtype, 6, 4, 1, KG=4, FUSE=True](c, a, b, 512)
