@@ -1732,8 +1732,16 @@ def _amx_k_step[
     from the worker's row copy), Emerald Rapids, bf16, in one binary under a
     flag, separate processes: 1 core 512^3 1.05x, 300^3 1.03x; 4 cores
     512^3 1.07-1.09x, 300^3 1.02-1.03x. In the pieces (A from the contiguous
-    L1 copy) it lost (2048^3 0.87-0.90x, 1024^3 0.92-1.0x), so they keep
-    the order above."""
+    L1 copy) it lost there (2048^3 0.87-0.90x, 1024^3 0.92-1.0x), but on
+    the 4-core Granite Rapids VM it wins (in one binary under a flag, 41
+    interleaved rounds, twice, 4 cores, medians: 2048^3 1.035-1.041x, f16
+    2048^3 1.033-1.036x, f16 3000x2000x1999 1.043x, 3000x2000x1999 1.025x,
+    2048x2048x2047 1.027x, 1024^3 1.021-1.023x, 4096x4096x2048 1.021x;
+    1000^3 and f16 1024^3 level), so the pieces' j-tiles that read the
+    L1 copy take it (`_amx_k_run_pf` too); the fused first j-tile keeps
+    the order above. 1-core microbenchmark, A in the L1, hinted B from a
+    1 MB L2-resident panel: 6.66 ns per product in the order above
+    against 6.11 B-first (6.10 with B from the L1)."""
     comptime if BFIRST and NT and not FUSE and not ANT:
         _tile_load_nt[6](b0, 64)
         _tile_load[4](a0, a_stride)
@@ -1872,20 +1880,24 @@ def _amx_k_run_pf[
                 row2 = row2 + stride_el
         var a = a0 + s * 1024
         var b = b0 + s * 512
-        _tile_load[4](a, 64)
-        _tile_load[5](a + 512, 64)
+        # B-first (see `_amx_k_step`): with `nt` every load is issued ahead
+        # of the products, the first hinted B panel before the A tiles.
         if nt:
             _tile_load_nt[6](b, 64)
+            _tile_load[4](a, 64)
+            _tile_load[5](a + 512, 64)
+            if two_wide:
+                _tile_load_nt[7](b + b_half, 64)
         else:
+            _tile_load[4](a, 64)
+            _tile_load[5](a + 512, 64)
             _tile_load[6](b, 64)
         _tile_dp[dtype, 0, 4, 6]()
         prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp)
         _tile_dp[dtype, 2, 5, 6]()
         prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 32)
         if two_wide:
-            if nt:
-                _tile_load_nt[7](b + b_half, 64)
-            else:
+            if not nt:
                 _tile_load[7](b + b_half, 64)
             _tile_dp[dtype, 1, 4, 7]()
             prefetch[PrefetchOptions().for_read().medium_locality().to_data_cache()](pp + 64)
@@ -3852,6 +3864,12 @@ def _amx_sweep_worker[
                                                     a_view.stride,
                                                     32,
                                                 )
+                                            elif not fuse and nt:
+                                                for s in range(s_lo, s_hi):
+                                                    _amx_k_step[NT=True, BFIRST=True](
+                                                        apc + s * 1024, 512, 64, bpg + s * 512,
+                                                        half, two_tall, two_wide, ablk,
+                                                    )
                                             elif not fuse:
                                                 _amx_k_run(
                                                     apc, 512, 64, 1024, bpg, half,
