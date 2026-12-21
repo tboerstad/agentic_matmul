@@ -76,6 +76,14 @@ plain call (prefill 96x11008x2048 1.59x, 512x4096x4096 1.21x, 32x4096x4096
 (334x384x6690, 1589x1174x5840: 0.89-0.90x). Without AMX it keeps a plain copy
 of B and calls `matmul_dispatch`.
 
+An f16 weight works the same way. On AMX-BF16 parts without AMX-FP16 (Sapphire and
+Emerald Rapids) `pack_b` packs the exact hi/lo bf16 split of B once, and
+`matmul_prepacked` runs the hi/lo tile sweep on it (bit-identical to the in-call
+split) from 16 rows: 1.05-2.3x `matmul_dispatch` on the 4-core Emerald Rapids VM
+(96x11008x2048 1.91x, 128x300x1000 2.34x, 24x4096x1024 2.06x, 256x2048x2048 1.61x,
+1024^3 1.05x). Fewer rows and small N and K stay on `matmul_dispatch`. On AMX-FP16
+builds an f16 `pack_b` only keeps a plain copy for now.
+
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and
 `6 x 2*NELTS`, `KU=4`) and direct L2/3 box gating (`matmul/dispatch.mojo`).
@@ -135,7 +143,7 @@ matmul/           the library (a Mojo package)
   gemv.mojo         decode_gemv (M = 1)
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
-  prepack.mojo      pack_b / matmul_prepacked: a bf16 B packed once for AMX
+  prepack.mojo      pack_b / matmul_prepacked: a bf16 or f16 B packed once for AMX
   matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on
   tile.mojo         Tile, a zero-cost window into a row-major buffer
   cpu_cache.mojo    memoized cpuid L2/L3 detection

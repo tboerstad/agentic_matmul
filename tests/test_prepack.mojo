@@ -8,7 +8,7 @@
 #   * a shape mismatch raises.
 # Run from the repo root: mojo run -I . tests/test_prepack.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
-from matmul.amx import amx_bf16_gemm, amx_bf16_ksplit_few, amx_few_rows_ks, amx_usable
+from matmul.amx import amx_f16_hilo_gemm, amx_bf16_gemm, amx_bf16_ksplit_few, amx_few_rows_ks, amx_usable
 from matmul.fork_join import pool_warm_peek
 from std.math import abs
 
@@ -111,6 +111,57 @@ def mismatch() raises:
         raise Error("matmul_prepacked accepted a K mismatch")
 
 
+def fill16(mut m: Matrix[DType.float16], seed: UInt64):
+    var h = seed
+    for i in range(m.rows):
+        for j in range(m.cols):
+            h = h * 6364136223846793005 + 1442695040888963407
+            m[i, j] = Scalar[DType.float16](Float32(Int((h >> 33) % 2001) - 1000) * 0.001)
+
+
+def check16(m: Int, n: Int, k: Int) raises:
+    # f16: against an f64 reference, and on the hi/lo route bit-identical
+    # to `amx_f16_hilo_gemm` with B split and packed in the call.
+    comptime H = DType.float16
+    var a = Matrix[H](m, k)
+    var b = Matrix[H](k, n)
+    fill16(a, UInt64(m * 13 + k))
+    fill16(b, UInt64(n * 7 + k))
+    var pb = pack_b(b)
+    var c = Matrix[H](m, n)
+    matmul_prepacked(c, a, pb)
+    var worst = Float64(0)
+    for i in range(m):
+        for j in range(n):
+            var r = Float64(0)
+            var mag = Float64(0)
+            for p in range(k):
+                var t = Float64(a[i, p]) * Float64(b[p, j])
+                r += t
+                mag += abs(t)
+            worst = max(worst, abs(Float64(c[i, j]) - r) / (mag + 1e-30))
+    if worst > 2e-3:
+        raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
+    # The shapes `_f16_hilo_pre_ok` sends to the hi/lo sweep; the rest run
+    # `matmul_dispatch` on the plain copy.
+    var on_route = m >= 16 and m * n * k >= (1 << 22) and not (
+        n <= 200 and k <= 200 and m * n * k < (1 << 23)
+    )
+    var c2 = Matrix[H](m, n)
+    if pb.hilo and on_route:
+        amx_f16_hilo_gemm(c2, a, b)
+    else:
+        matmul_dispatch(c2, a, b)
+    if True:
+        var diff = 0
+        for i in range(m):
+            for j in range(n):
+                if c[i, j] != c2[i, j]:
+                    diff += 1
+        if diff > 0:
+            raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from its plain route in " + String(diff) + " elements")
+
+
 def main() raises:
     print("AMX bf16:", amx_usable[D]())
     var shapes = [
@@ -124,4 +175,11 @@ def main() raises:
         check(s[0], s[1], s[2])
     reuse()
     mismatch()
+    var shapes16 = [
+        (1, 64, 64), (5, 33, 70), (16, 512, 512), (33, 47, 51), (69, 368, 1133),
+        (100, 100, 3100), (128, 129, 4100), (300, 300, 300), (257, 500, 777),
+        (512, 64, 6000), (64, 1000, 96), (24, 200, 4000), (128, 128, 128),
+    ]
+    for s in shapes16:
+        check16(s[0], s[1], s[2])
     print("all passed")

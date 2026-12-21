@@ -3176,7 +3176,7 @@ def _amx_bf16_gemm_geo_impl[
         # reads as a plain bf16 A; B split as it packs.
         var a3 = (sbase + a3_off).unsafe_bitcast[Scalar[TDT]]()
         _hilo_split_a(a_view, a3.unsafe_bitcast[BFloat16](), k, 32 * mblocks, num_workers)
-        _amx_sweep(
+        _amx_sweep[PRE=PRE](
             c_view,
             Tile(a3.as_imm(), m, k, k),
             b_view, a_view, ac_buf, bp_buf, kt_buf, mt_buf, sc_buf,
