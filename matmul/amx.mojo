@@ -94,7 +94,7 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size
-from matmul.fork_join import fork_join, pool_is_warm, amx_recent, amx_stamp
+from matmul.fork_join import fork_join, pool_is_warm, pool_warm_peek, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import SLOT_AMX_BF16, SLOT_AMX_FP16, static_slots
@@ -2507,10 +2507,10 @@ def _amx_chunk[
     chunks, 0 for a static split, -1 for a static split whose workers may
     take the L1 ring of `_amx_ring_steps`."""
     var ring_ok = False
-    comptime if dtype == DType.bfloat16:
+    comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
         ring_ok = num_workers == 1 or k * n * 2 <= (1 << 20) or big_b_warm
     var static_rows = False
-    comptime if dtype == DType.bfloat16:
+    comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and _HAS_AMX_FP16_TARGET):
         static_rows = ring_ok and (
             (mblocks == num_workers and (m % 32 != 0 or n >= 128))
             or (mblocks < num_workers and m % 32 != 0)
@@ -2891,6 +2891,17 @@ def _amx_bf16_gemm_geo_impl[
     # same call would find the pool warm because of the first.
     var big_b_warm = False
     var few_big = False
+    # f16 on AMX-FP16 takes the L1 ring past 1 MB of B too, at most 256
+    # rows and only while the pool is warm (a peek: the ask itself counts as
+    # activity). Granite Rapids build, 4 cores, separate processes against
+    # the f16 routes: warm 32x1536x1536 1.74-2.97x, 31x200x3000 1.50x,
+    # 30x700x3000 1.37-1.52x, 20x500x2000 1.48x, 16x1024x1024 1.39x,
+    # 48x1024x1024 1.30x; after an f32 call 0.96-1.74x. Asking from any
+    # row count with more than one worker, as bf16 does, lost 1024^3
+    # (0.89x); the other bf16 uses of a warm big B stay bf16-only.
+    comptime if dtype == DType.float16 and _HAS_AMX_FP16_TARGET:
+        if k * n * 2 > (1 << 20) and m <= 256 and m * n * k >= (1 << 23):
+            big_b_warm = pool_warm_peek()
     comptime if dtype == DType.bfloat16:
         var few_cand = m <= 256 and m * n * k >= (1 << 23)
         if k * n * 2 > (1 << 20) and (few_cand or num_workers > 1):
@@ -3486,7 +3497,7 @@ def _amx_sweep_worker[
     # (`_amx_ring_steps`); a ragged last j-tile still packs the usual way.
     var ring = False
     var tall = False
-    comptime if dtype == DType.bfloat16 and tdt == dtype and not CONVERT_A and not NT and not PIECES and not KS:
+    comptime if (dtype == DType.bfloat16 or dtype == DType.float16) and tdt == dtype and not CONVERT_A and not NT and not PIECES and not KS:
         # Not on a short K split by columns over C rows that are not whole
         # cache lines (32x300x500: 0.91-0.97x), where the straddled C lines
         # set the pace.
