@@ -6,6 +6,7 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
 from matmul.fork_join import fork_join, pool_is_warm
+from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
@@ -91,7 +92,9 @@ def _gemv_ksplit[
     Whole rows give each worker one long sequential stream, which runs about
     1.2x faster from L3 and up to 3x faster when B fits in the L2s. Past L3
     (B from DRAM) the column split with software prefetch is a little faster,
-    so the caller only takes this path while B fits in half of L3."""
+    so the caller only takes this path while B fits in L3. Between half of
+    L3 and L3 the K split read 1.03-1.58x on EMR (f64 decode 1x11008x2048
+    1.04, 1x16384x1900 1.58; f32 1x16384x3000 1.15)."""
     comptime CDT = compute_dtype[dtype, FAST]()
     comptime NELTS = simd_width_of[CDT]()
     var c_view = c.noalias_view()
@@ -101,7 +104,10 @@ def _gemv_ksplit[
     var k = a_view.cols
     # Partial rows start on a 64-byte line so no two workers share one.
     var npad = ceildiv(n, 16) * 16
-    var part = unsafe_alloc[Scalar[CDT]](npad * nw)
+    # Kept workspace, not a fresh allocation: 176 KB (f32) of new pages per
+    # call cost a page fault per 4 KB on every decode call.
+    var scratch = Scratch(npad * nw * size_of[Scalar[CDT]]())
+    var part = scratch.ptr.unsafe_bitcast[Scalar[CDT]]()
     var ai = a_view.row(0)
 
     def sweep(wid: Int) {imm b_view, mut part, imm ai, imm n, imm k, imm nw, imm npad}:
@@ -137,7 +143,7 @@ def _gemv_ksplit[
         vectorize[NELTS](j1 - j0, add)
 
     fork_join(reduce, nw)
-    part.unsafe_free()
+    scratch.release()
 
 
 def decode_gemv[
@@ -169,7 +175,7 @@ def decode_gemv[
     var k = a_view.cols
     var nw = num_physical_cores()
 
-    # Whole-row K split while B fits in half of L3 (see _gemv_ksplit), with
+    # Whole-row K split while B fits in L3 (see _gemv_ksplit), with
     # at least one KU block of rows per worker. Narrow 16-bit B (N = 256)
     # stays on the column split: each worker's columns already sit in its L2
     # there, and the second fork and the reduce cost more than the K split
@@ -184,7 +190,7 @@ def decode_gemv[
         and k >= KU * nw
         and n >= (512 if size_of[Scalar[dtype]]() < 4 else 128)
         and l3 > 0
-        and k * n * size_of[Scalar[dtype]]() * 2 <= l3
+        and k * n * size_of[Scalar[dtype]]() <= l3
         and (k * n < (1 << 19) or pool_is_warm())
     ):
         _gemv_ksplit[KU=KU, FAST=FAST](c, a, b, nw)
