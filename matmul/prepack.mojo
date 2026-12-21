@@ -204,7 +204,9 @@ def matmul_prepacked[
         return
     # One row: a GEMV over the packed tiles (`_gemv_prepacked`).
     comptime if dtype == _BF16 and CompilationTarget._has_feature["avx512bf16"]():
-        if m == 1:
+        # Cold (one call per 20 ms) under 8 MB of B the tile route's
+        # one-row sweep held up better (see `_gemv_prepacked`).
+        if m == 1 and (pb.kc_len * n * 2 >= (8 << 20) or pool_warm_peek()):
             _gemv_prepacked(c, a, pb)
             return
     # The few-row K split, on the same terms as in `matmul_dispatch`.
@@ -228,9 +230,12 @@ def _f16_hilo_pre_ok(m: Int, n: Int, k: Int) -> Bool:
     GEMV and few-row f16 routes: 1x4096x4096 0.31x, 4x11008x2048 0.54x,
     8x512x512 0.64x) and small N and K under 2^23 (the f16 FMA routes: 96^3
     0.36x, 128^3 0.44-0.57x, 192^3 0.78x), and under 16 rows or 2^22
-    (12x512x512 0.92x, 40x300x300 0.95x)."""
+    (12x512x512 0.92x, 40x300x300 0.95x). 12-15 rows from N 1024 and 2^24
+    took it too: 12x1024x2048 1.42x, 13x4096x1024 1.43x, 12x2048x2048 1.20x,
+    12x4096x4096 1.17x, 14x11008x2048 1.16x, 15x2000x3000 1.07x; below N
+    1024 they lost (12x1000x1500 0.78x, 14x700x2000 0.91x)."""
     return (
-        m >= 16 and m * n * k >= (1 << 22)
+        ((m >= 16 and m * n * k >= (1 << 22)) or (m >= 12 and n >= 1024 and m * n * k >= (1 << 24)))
         and not (n <= 200 and k <= 200 and m * n * k < (1 << 23))
     )
 
@@ -246,7 +251,9 @@ def _gemv_prepacked[dtype: DType](mut c: Matrix[dtype], a: Matrix[dtype], pb: Pa
     1x11008x2048 1.20x, 1x2048x2048 4.6x, 1x1024x1024 3.7x, 1x300x1000
     1.7x, 1x512x512 1.3x; cold 1x4096x4096 and 1x11008x2048 1.10x,
     1x2048x2048 2.05x, and under 2 MB of B 0.82-0.97x (1x1024x1024 0.82x,
-    1x300x1000 0.89x). Against `matmul_dispatch` warm 1.03-2.3x."""
+    1x300x1000 0.89x), so under 8 MB a cold call keeps the tile route
+    (`matmul_prepacked`; then 1.01-1.21x of this GEMV cold, level warm).
+    Against `matmul_dispatch` warm 1.03-2.3x."""
     var kp = pb.kc_len
     var k = pb.k
     var n = pb.n
