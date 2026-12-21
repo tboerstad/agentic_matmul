@@ -426,6 +426,7 @@ def main() raises:
     check[DType.float16](512, 256, 256, f16_amx_tol(256))  # AMX-FP16: exact two by two split (8 j-tiles, 16 row blocks)
     check[DType.float16](320, 320, 64, f16_amx_tol(64))    # AMX-FP16: two by two under the floor when the pool is warm
     check[DType.float16](202, 750, 2167, f16_amx_tol(2167))  # AMX-FP16: one pack group for all of a worker's j-tiles
+    check[DType.float16](333, 300, 500, f16_amx_tol(500))  # AMX-FP16: deferred block end, ragged rows and N tile
     check[DType.float16](1000, 100, 300, f16_amx_tol(300)) # WIDEN B copy rows padded to whole vectors
     check[DType.float16](200, 50, 60, f16_amx_tol(60))     # same, head rows
     check[DType.float16](13, 37, 61, f16_amx_tol(61))      # same, under 32 rows: widened A, f16 B
