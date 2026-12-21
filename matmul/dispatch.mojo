@@ -2221,7 +2221,17 @@ def matmul_dispatch[
             and (1 << 19) <= mnk_x < (1 << 22)
             and pool_is_warm()
         ):
-            nopack_jbe_gemm[dtype, 8, 3](c, a, b)
+            # N in whole 64-column steps (not 192) fits the 6 x 4-vector
+            # tile with no ragged column tile, where the 8 x 3 tile's
+            # 48-column steps leave one (Emerald Rapids, 4 cores, warm, 30
+            # random band shapes: 128^3 1.03-1.08x, 210x128x130 1.15x,
+            # 125x256x126 1.13x, 169x256x34 1.10x, 211x320x50 1.08x; after
+            # an f32 300^3 call 1.05-1.16x). Random N lost (48x145x195
+            # 0.87x, 52x146x250 0.89x), and N in 192 steps was level.
+            if n % 64 == 0 and n % 192 != 0:
+                nopack_gemm[dtype, 6, 4](c, a, b)
+            else:
+                nopack_jbe_gemm[dtype, 8, 3](c, a, b)
             return
 
     # f16 (ACCURATE) from 32 rows threads the widened M-split tile from 2^18
