@@ -5,6 +5,7 @@ from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from solver.mojo_rt.workspace import Workspace
 from std.collections import Array
+from std.memory import stack_allocation
 from std.sys import simd_width_of, size_of
 from std.sys.intrinsics import (
     PrefetchOptions,
@@ -653,7 +654,9 @@ def pack_a_panel[
 ):
     """Pack `rows` (<= MR) x `kc` of A into [k][MR] layout, casting `sdtype` -> `pdtype`."""
     if rows == MR:
-        comptime VEC = 8 if (
+        comptime VEC = (
+            16 if simd_width_of[pdtype]() >= 16 else 8
+        ) if (
             (sdtype == DType.float16 or sdtype == DType.bfloat16)
             and pdtype != sdtype
         ) else 4
@@ -703,6 +706,196 @@ def pack_a_panel[
                     )
                 else:
                     dst[unsafe_offset = p * MR + r] = Scalar[pdtype](0)
+
+
+@always_inline
+def _widen_a_stack_full[
+    cdtype: DType,
+    sd_c: DType,
+    sd_a: DType,
+    sd_b: DType,
+    MR: Int,
+    NV: Int,
+    NH: Int,
+    KU: Int,
+    co: MutOrigin,
+    ao: Origin,
+    bo: Origin,
+](
+    c: Pointer[Scalar[sd_c], co],
+    c_rs: Int,
+    a: Pointer[Scalar[sd_a], ao],
+    a_rs: Int,
+    b: Pointer[Scalar[sd_b], bo],
+    b_ks: Int,
+    kc: Int,
+    accumulate: Bool,
+):
+    """Full MR x NR micro-kernel widening A into a 32-step L1 stack buffer."""
+    comptime A_CHUNK = 32
+    comptime W = simd_width_of[cdtype]()
+    comptime HW = W // 2 if W >= 2 else 1
+    var a_buf = stack_allocation[MR * A_CHUNK, Scalar[cdtype], alignment=64]()
+    var acc = Array[SIMD[cdtype, W], max(1, MR * NV)](uninitialized=True)
+    comptime if NV > 0:
+        comptime for i in range(MR * NV):
+            acc[i] = SIMD[cdtype, W](0)
+    var acc_h = Array[SIMD[cdtype, HW], max(1, MR * NH)](uninitialized=True)
+    comptime if NH == 1:
+        comptime for i in range(MR):
+            acc_h[i] = SIMD[cdtype, HW](0)
+    var bv = Array[SIMD[cdtype, W], max(1, NV)](uninitialized=True)
+
+    var pc0 = 0
+    while pc0 < kc:
+        var kchunk = min(A_CHUNK, kc - pc0)
+        pack_a_panel[sd_a, cdtype, MR](
+            a.unsafe_offset(pc0), a_rs, a_buf, MR, kchunk
+        )
+        var b_base = b.unsafe_offset(pc0 * b_ks)
+        var p = 0
+        while p + KU <= kchunk:
+            comptime for u in range(KU):
+                _tile_k_step[cdtype, cdtype, sd_b, MR, NV, NH, 1, 0, 0](
+                    a_buf.unsafe_offset((p + u) * MR),
+                    1,
+                    b_base.unsafe_offset((p + u) * b_ks),
+                    b_ks,
+                    acc,
+                    acc_h,
+                    bv,
+                )
+            p += KU
+        while p < kchunk:
+            _tile_k_step[cdtype, cdtype, sd_b, MR, NV, NH, 1, 0, 0](
+                a_buf.unsafe_offset(p * MR),
+                1,
+                b_base.unsafe_offset(p * b_ks),
+                b_ks,
+                acc,
+                acc_h,
+                bv,
+            )
+            p += 1
+        pc0 += kchunk
+
+    _store_full_tile[cdtype, sd_c, MR, NV, NH, 1, True](
+        c, c_rs, acc, acc_h, accumulate
+    )
+
+
+@always_inline
+def _widen_a_stack_masked[
+    cdtype: DType,
+    sd_c: DType,
+    sd_a: DType,
+    sd_b: DType,
+    MR: Int,
+    R: Int,
+    V: Int,
+    KU: Int,
+    co: MutOrigin,
+    ao: Origin,
+    bo: Origin,
+](
+    c: Pointer[Scalar[sd_c], co],
+    c_rs: Int,
+    a: Pointer[Scalar[sd_a], ao],
+    a_rs: Int,
+    b: Pointer[Scalar[sd_b], bo],
+    b_ks: Int,
+    kc: Int,
+    cols: Int,
+    accumulate: Bool,
+):
+    """Edge micro-kernel widening A into a 32-step L1 stack buffer."""
+    comptime A_CHUNK = 32
+    comptime W = simd_width_of[cdtype]()
+    var a_buf = stack_allocation[MR * A_CHUNK, Scalar[cdtype], alignment=64]()
+    var lane = _lane_iota[W]()
+    var masks = Array[SIMD[DType.bool, W], V](uninitialized=True)
+    comptime for v in range(V):
+        masks[v] = lane.lt(SIMD[DType.int32, W](Int32(cols - v * W)))
+    var acc = Array[SIMD[cdtype, W], R * V](uninitialized=True)
+    comptime for i in range(R * V):
+        acc[i] = SIMD[cdtype, W](0)
+
+    var pc0 = 0
+    while pc0 < kc:
+        var kchunk = min(A_CHUNK, kc - pc0)
+        pack_a_panel[sd_a, cdtype, MR](
+            a.unsafe_offset(pc0), a_rs, a_buf, R, kchunk
+        )
+        var b_base = b.unsafe_offset(pc0 * b_ks)
+        var p = 0
+        while p + KU <= kchunk:
+            comptime for u in range(KU):
+                _masked_k_step[cdtype, cdtype, sd_b, R, V](
+                    a_buf.unsafe_offset((p + u) * MR),
+                    1,
+                    b_base.unsafe_offset((p + u) * b_ks),
+                    masks,
+                    acc,
+                )
+            p += KU
+        while p < kchunk:
+            _masked_k_step[cdtype, cdtype, sd_b, R, V](
+                a_buf.unsafe_offset(p * MR),
+                1,
+                b_base.unsafe_offset(p * b_ks),
+                masks,
+                acc,
+            )
+            p += 1
+        pc0 += kchunk
+
+    comptime for r in range(R):
+        _store_row_vecs[cdtype, sd_c, V](
+            c.unsafe_offset(r * c_rs), acc, r * V, cols, accumulate, lane
+        )
+
+
+def tile_widen_a_stack[
+    cdtype: DType,
+    sd_c: DType,
+    sd_a: DType,
+    sd_b: DType,
+    MR: Int,
+    NV: Int,
+    NH: Int,
+    KU: Int,
+    co: MutOrigin,
+    ao: Origin,
+    bo: Origin,
+](
+    rows: Int,
+    cols: Int,
+    c: Pointer[Scalar[sd_c], co],
+    c_rs: Int,
+    a: Pointer[Scalar[sd_a], ao],
+    a_rs: Int,
+    b: Pointer[Scalar[sd_b], bo],
+    b_ks: Int,
+    kc: Int,
+    accumulate: Bool,
+):
+    """Widened-A micro-kernel keeping a 32-step A chunk in L1 stack memory."""
+    comptime W = simd_width_of[cdtype]()
+    comptime NR = NV * W + NH * (W // 2)
+    comptime MAX_NV = NV + NH
+    if rows == MR and cols == NR:
+        _widen_a_stack_full[cdtype, sd_c, sd_a, sd_b, MR, NV, NH, KU](
+            c, c_rs, a, a_rs, b, b_ks, kc, accumulate
+        )
+        return
+    var nv = (cols + W - 1) // W
+    comptime for r in range(1, MR + 1):
+        if rows == r:
+            comptime for v in range(1, MAX_NV + 1):
+                if nv == v:
+                    _widen_a_stack_masked[
+                        cdtype, sd_c, sd_a, sd_b, MR, r, v, KU
+                    ](c, c_rs, a, a_rs, b, b_ks, kc, cols, accumulate)
 
 
 @always_inline

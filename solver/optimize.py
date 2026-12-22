@@ -502,9 +502,10 @@ def _gen_simd_candidates(
             # 3) M-parallel / serial nopack & pack_b_all_msplit (mc_kc_nc).
             if not grid_2d and pn == 1 and pk == 1:
                 base_np = [k]
+                eff_l2_pm = hw.l2.effective_capacity_bytes(pm, hw.cores)
                 if k > 1024:
                     base_np.extend(
-                        (min(k, max(256, (hw.l2.capacity_bytes // 2) // max(1, n * cdt.bytes))), 1024)
+                        (min(k, max(256, (eff_l2_pm // 2) // max(1, n * cdt.bytes))), 1024)
                     )
                 kcs_np = _inplace_kc_candidates(hw, k, row_bytes, ku, base_np)
                 pb_pairs = [("none", "none"), ("none", "shared_all")] + (

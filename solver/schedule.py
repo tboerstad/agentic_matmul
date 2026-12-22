@@ -159,7 +159,7 @@ class Schedule:
         """True when narrowed storage C requires an f32 accumulation staging buffer."""
         if self.engine == "amx" or prob.storage_dtype == self.compute_dtype:
             return False
-        if self.stage_c_f32 or self.pk > 1 or self.pack_a == "widen_shared":
+        if self.stage_c_f32 or self.pk > 1:
             return True
         if prob.m == 1 and self.mr == 1 and self.loop_order == "kc_mc_nc":
             return True

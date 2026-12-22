@@ -978,14 +978,14 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
     shared_b = sched.pack_b in ("shared_all", "widen_shared")
     pw_b = sched.pack_b == "widen_per_worker"
     k_outer = pw_b or (sched.loop_order == "kc_mc_nc")
-    needs_pw = pw_a or pw_b
+    needs_pw = pw_b
     needs_phase0 = shared_a or shared_b
     stage_c = _needs_c_stage(prob, sched)
     needs_phase = needs_phase0 or stage_c
     ct_str = cdt if stage_c else sdt
-    sd_a_t = cdt if (shared_a or pw_a) else sdt
+    sd_a_t = cdt if shared_a else sdt
     sd_b_t = cdt if (shared_b or pw_b) else sdt
-    step_k = "kc_eff" if (k_outer or needs_pw) else "KC"
+    step_k = "kc_eff" if (k_outer or pw_b) else "KC"
 
     lines = _emit_simd_prologue(prob, sched, fn_name, ct_str=ct_str)
     lines += [
@@ -994,7 +994,7 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
     ]
     if shared_b or pw_b:
         lines.append("    var npan = (n + NR - 1) // NR")
-    if k_outer or needs_pw:
+    if k_outer or pw_b:
         lines.append("    var kc_eff = min(KC, k)")
 
     layout = _ScratchLayout()
@@ -1006,9 +1006,8 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
         layout.add_elems("bp_all", "bp_all_elems")
     if needs_pw:
         lines += [
-            f"    var ap_w = {_align64_elems('MR * kc_eff')}" if pw_a else "    var ap_w = 0",
-            f"    var bp_w = {_align64_elems('npan * kc_eff * NR')}" if pw_b else "    var bp_w = 0",
-            "    var per_w = ap_w + bp_w",
+            f"    var bp_w = {_align64_elems('npan * kc_eff * NR')}",
+            "    var per_w = bp_w",
         ]
         layout.add_elems("work_buf", "nw * per_w")
     lines.extend(layout.emit(stage_c=stage_c, need_phase=needs_phase, has_work=(needs_phase0 or needs_pw)))
@@ -1024,14 +1023,12 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
     if needs_phase:
         captures.append("imm phase")
     captures.extend(["imm m", "imm n", "imm k", "imm n_mp", "imm nw"])
-    if k_outer or needs_pw:
+    if k_outer or pw_b:
         captures.append("imm kc_eff")
     if shared_b or pw_b:
         captures.append("imm npan")
     if needs_pw:
         captures.append("imm per_w")
-        if pw_a and pw_b:
-            captures.append("imm bp_w")
 
     lines.append(f"    def run_phase(wid: Int) {{{', '.join(captures)}}}:")
     compute_phase = 1 if needs_phase0 else 0
@@ -1061,28 +1058,38 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
     a_src_base = "ap_all" if shared_a else "a_ptr"
 
     def _emit_row_panel_b(indent: str) -> list[str]:
-        a_expr = "ap" if pw_a else f"{a_src_base}.unsafe_offset(i0 * k + pc)"
-        a_arg = f"{a_expr}, 1, MR" if pw_a else f"{a_expr}, k, 1"
+        a_expr = f"{a_src_base}.unsafe_offset(i0 * k + pc)"
+        a_arg = f"{a_expr}, k, 1"
         block: list[str] = []
-        if pw_a:
-            block.append(f"{indent}pack_a_panel[SDT, CDT, MR]({a_src_base}.unsafe_offset(i0 * k + pc), k, ap, rows, kcur)")
         if shared_b or pw_b:
             bpan_expr = "bp_all.unsafe_offset(jp * k * NR + pc * NR)" if shared_b else "bp.unsafe_offset(jp * kcur * NR)"
+            if pw_a:
+                call_lines = [
+                    f"{indent}    tile_widen_a_stack[CDT, CT, SDT, {sd_b_t}, MR, NV, NH, KU](rows, cols, dst, n, {a_expr}, k, bpan, NR, kcur, acc)",
+                ]
+            else:
+                call_lines = _emit_tile_call(indent + "    ", "CT", sd_a_t, sd_b_t, "dst", a_arg, "bpan", "NR")
             block += [
                 f"{indent}for jp in range(npan):",
                 f"{indent}    var cols = min(NR, n - jp * NR)",
                 f"{indent}    var bpan = {bpan_expr}",
                 f"{indent}    var dst = c_work.unsafe_offset(i0 * n + jp * NR)",
-                *_emit_tile_call(indent + "    ", "CT", sd_a_t, sd_b_t, "dst", a_arg, "bpan", "NR"),
+                *call_lines,
             ]
         else:
+            if pw_a:
+                call_lines = [
+                    f"{indent}    tile_widen_a_stack[CDT, CT, SDT, {sd_b_t}, MR, NV, NH, KU](rows, cols, dst, n, {a_expr}, k, bp, n, kcur, acc)",
+                ]
+            else:
+                call_lines = _emit_tile_call(indent + "    ", "CT", sd_a_t, sd_b_t, "dst", a_arg, "bp", "n", packed_b=False)
             block += [
                 f"{indent}var j = 0",
                 f"{indent}while j < n:",
                 f"{indent}    var cols = min(NR, n - j)",
                 f"{indent}    var dst = c_work.unsafe_offset(i0 * n + j)",
                 f"{indent}    var bp = b_ptr.unsafe_offset(pc * n + j)",
-                *_emit_tile_call(indent + "    ", "CT", sd_a_t, sd_b_t, "dst", a_arg, "bp", "n", packed_b=False),
+                *call_lines,
                 f"{indent}    j += NR",
             ]
         return block
@@ -1090,8 +1097,6 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
     if k_outer:
         if pw_b:
             lines.append("        var bp = work_buf.unsafe_offset(wid * per_w)")
-            if pw_a:
-                lines.append("        var ap = bp.unsafe_offset(bp_w)")
         lines += [
             "        var pc = 0",
             "        while pc < k:",
@@ -1105,8 +1110,6 @@ def _emit_mc_kc_nc(prob: Problem, sched: Schedule, fn_name: str) -> str:
             f"            pc += {step_k}",
         ]
     else:
-        if pw_a:
-            lines.append("        var ap = work_buf.unsafe_offset(wid * per_w)")
         lines += [
             "        for ip in range(ip0, ip1):",
             "            var i0 = ip * MR",
@@ -1324,6 +1327,7 @@ def emit_module_header(*, include_bench: bool = True, include_amx: bool = True) 
         "tile_mul",
         "tile_mul_pf",
         "tile_rows",
+        "tile_widen_a_stack",
     ]
     lines += [
         "from solver.mojo_rt import (",

@@ -147,6 +147,7 @@ def calibrate_machine(
             write_allocate_factor=1.5,
             prefetch_streams=24 if is_avx512 else 16,
             knee_frac=_med([float(r["l1"].get("knee_frac", 0.0)) for r in raws]),
+            shared_threads=max(1, int(l1_raw.get("shared_threads", 1))),
         ),
         l2=CacheLevel(
             name="L2",
@@ -160,6 +161,7 @@ def calibrate_machine(
             write_allocate_factor=1.5,
             prefetch_streams=24 if is_avx512 else 16,
             knee_frac=_med([float(r["l2"].get("knee_frac", 0.0)) for r in raws]),
+            shared_threads=max(1, int(l2_raw.get("shared_threads", 1))),
         ),
         l3=CacheLevel(
             name="L3",

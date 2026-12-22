@@ -57,6 +57,8 @@ class CacheLevel:
     hop_line_cycles_1t: float = 0.0
     # Calibrated capacity knee fraction where misses begin (0.0 = use associativity default).
     knee_frac: float = 0.0
+    # Number of logical CPUs sharing this private cache instance (e.g. 2 for SMT).
+    shared_threads: int = 1
 
     def effective_bw_bpc(self, active_cores: int) -> float:
         """Per-worker effective bandwidth in bytes per core cycle."""
@@ -64,6 +66,17 @@ class CacheLevel:
         if not self.shared:
             return self.bw_per_core_bpc
         return min(self.bw_per_core_bpc, self.bw_agg_bpc / float(n))
+
+    def effective_capacity_bytes(self, active_cores: int, total_cores: int) -> int:
+        """Per-worker share of this cache instance when SMT threads share it."""
+        if self.shared_threads <= 1 or self.shared or active_cores <= 1:
+            return self.capacity_bytes
+        tot = max(1, total_cores)
+        per_cluster = min(
+            self.shared_threads,
+            max(1, (active_cores * self.shared_threads + tot - 1) // tot),
+        )
+        return max(self.line_bytes, self.capacity_bytes // per_cluster)
 
     @property
     def num_sets(self) -> int:
