@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,12 +47,78 @@ typedef struct {
     int size_bytes;
     int assoc;
     int line_bytes;
+    int shared_threads;
 } cache_info_t;
+
+static int count_shared_cpus_in_mask(const char *list_str, const cpu_set_t *allowed) {
+    int count = 0;
+    const char *p = list_str;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long lo = strtol(p, &end, 10);
+        if (end == p || lo < 0) break;
+        long hi = lo;
+        p = end;
+        if (*p == '-') {
+            p++;
+            hi = strtol(p, &end, 10);
+            if (end == p || hi < lo) break;
+            p = end;
+        }
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; c++) {
+            if (!allowed || CPU_ISSET((int)c, allowed)) count++;
+        }
+    }
+    return count > 0 ? count : 1;
+}
+
+static int detect_cache_sharing(int target_level, const cpu_set_t *allowed) {
+    int max_shared = 1;
+    int cpu_limit = allowed ? CPU_SETSIZE : 1;
+    for (int cpu = 0; cpu < cpu_limit; cpu++) {
+        if (allowed && !CPU_ISSET(cpu, allowed)) continue;
+        for (int idx = 0; idx < 16; idx++) {
+            char path[160];
+            char buf[256];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, idx);
+            FILE *f = fopen(path, "r");
+            if (!f) break;
+            int lvl = 0;
+            int ok = (fscanf(f, "%d", &lvl) == 1);
+            fclose(f);
+            if (!ok || lvl != target_level) continue;
+
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/type", cpu, idx);
+            f = fopen(path, "r");
+            if (!f) continue;
+            ok = (fgets(buf, sizeof(buf), f) != NULL);
+            fclose(f);
+            if (!ok) continue;
+            if (strncmp(buf, "Data", 4) != 0 && strncmp(buf, "Unified", 7) != 0) continue;
+
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpu, idx);
+            f = fopen(path, "r");
+            if (!f) continue;
+            ok = (fgets(buf, sizeof(buf), f) != NULL);
+            fclose(f);
+            if (!ok) continue;
+            int count = count_shared_cpus_in_mask(buf, allowed);
+            if (count > max_shared) max_shared = count;
+            break;
+        }
+    }
+    return max_shared;
+}
 
 static void detect_caches(cache_info_t *l1, cache_info_t *l2, cache_info_t *l3) {
     memset(l1, 0, sizeof(*l1));
     memset(l2, 0, sizeof(*l2));
     memset(l3, 0, sizeof(*l3));
+    l1->shared_threads = 1;
+    l2->shared_threads = 1;
+    l3->shared_threads = 1;
 
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     __cpuid(0, eax, ebx, ecx, edx);
@@ -467,19 +534,31 @@ static double chase_pages(int num_pages, int stride_bytes, long steps) {
 }
 
 typedef struct {
-    atomic_int gen;
-    atomic_int done;
-    atomic_int stop;
+    _Alignas(64) atomic_uint_fast64_t claim;
+    _Alignas(64) volatile uint64_t desc[8];
+    _Alignas(64) atomic_int done;
+    _Alignas(64) atomic_int stop;
     int nhelpers;
+    _Alignas(64) volatile uint64_t slot[MAX_THREADS][8];
 } spin_pool_t;
 
+typedef struct {
+    spin_pool_t *pool;
+    int id;
+} spin_helper_arg_t;
+
 static void *spin_helper(void *arg) {
-    spin_pool_t *p = (spin_pool_t *)arg;
-    int seen = 0;
+    spin_helper_arg_t *ha = (spin_helper_arg_t *)arg;
+    spin_pool_t *p = ha->pool;
+    int id = ha->id;
+    uint64_t seen = 0;
     while (!atomic_load_explicit(&p->stop, memory_order_acquire)) {
-        int g = atomic_load_explicit(&p->gen, memory_order_acquire);
+        uint64_t c = atomic_load_explicit(&p->claim, memory_order_acquire);
+        uint64_t g = c >> 16;
         if (g != seen) {
             seen = g;
+            atomic_fetch_sub_explicit(&p->claim, 1, memory_order_acq_rel);
+            p->slot[id][0] += p->desc[0];
             atomic_fetch_add_explicit(&p->done, 1, memory_order_acq_rel);
         } else {
             _mm_pause();
@@ -499,20 +578,26 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
         *cold_ns = 0.0;
         return;
     }
-    // Warm spin-pool ping-pong.
+    // Warm spin-pool ping-pong with separate cache lines for claim, descriptor,
+    // and done counter, plus a distinct 64-byte slot per helper.
     spin_pool_t pool;
-    atomic_init(&pool.gen, 0);
+    memset(&pool, 0, sizeof(pool));
+    atomic_init(&pool.claim, 0);
     atomic_init(&pool.done, 0);
     atomic_init(&pool.stop, 0);
     pool.nhelpers = nthreads - 1;
     pthread_t th[MAX_THREADS];
+    spin_helper_arg_t args[MAX_THREADS];
     for (int i = 0; i < pool.nhelpers; i++) {
-        pthread_create(&th[i], NULL, spin_helper, &pool);
+        args[i].pool = &pool;
+        args[i].id = i;
+        pthread_create(&th[i], NULL, spin_helper, &args[i]);
     }
-    // Measure 5 short bursts separated by brief sleeps so one hypervisor
-    // preemption event does not poison every warm barrier sample.
-    int gen_seq = 0;
-    double best_warm = 1e18;
+    // Measure 5 short bursts separated by brief sleeps and take the median
+    // of burst medians for a representative warm barrier cost.
+    uint64_t gen_seq = 0;
+    int target_done = 0;
+    double burst_meds[5];
     for (int b = 0; b < 5; b++) {
         if (b > 0) {
             struct timespec ts = {0, 200000};
@@ -520,28 +605,34 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
         }
         for (int r = 0; r < 8; r++) {
             gen_seq++;
-            atomic_store_explicit(&pool.done, 0, memory_order_release);
-            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
-            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+            target_done += pool.nhelpers;
+            pool.desc[0] = gen_seq;
+            atomic_store_explicit(
+                &pool.claim, (gen_seq << 16) | (uint64_t)pool.nhelpers, memory_order_release
+            );
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < target_done) _mm_pause();
         }
         double wsamples[25];
         for (int r = 0; r < 25; r++) {
             double t0 = now_ns();
             gen_seq++;
-            atomic_store_explicit(&pool.done, 0, memory_order_release);
-            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
-            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+            target_done += pool.nhelpers;
+            pool.desc[0] = gen_seq;
+            atomic_store_explicit(
+                &pool.claim, (gen_seq << 16) | (uint64_t)pool.nhelpers, memory_order_release
+            );
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < target_done) _mm_pause();
             double t1 = now_ns();
             wsamples[r] = t1 - t0;
         }
         qsort(wsamples, 25, sizeof(double), cmp_double);
-        if (wsamples[6] < best_warm) {
-            best_warm = wsamples[6];
-        }
+        burst_meds[b] = wsamples[12];
     }
     atomic_store_explicit(&pool.stop, 1, memory_order_release);
     for (int i = 0; i < pool.nhelpers; i++) pthread_join(th[i], NULL);
-    *warm_ns = best_warm;
+    for (int i = 0; i < pool.nhelpers; i++) g_ptr_sink ^= pool.slot[i][0];
+    qsort(burst_meds, 5, sizeof(double), cmp_double);
+    *warm_ns = burst_meds[2];
 
     // Cold pthread create + join.
     double csamples[15];
@@ -1191,13 +1282,16 @@ int main(void) {
     // cpuset) can leave it fewer than the machine has online.
     int nthreads = (int)sysconf(_SC_NPROCESSORS_ONLN);
     cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0)
+    int has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0);
+    if (has_allowed)
         nthreads = CPU_COUNT(&allowed);
     if (nthreads < 1) nthreads = 1;
     if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
 
     cache_info_t l1, l2, l3;
     detect_caches(&l1, &l2, &l3);
+    l1.shared_threads = detect_cache_sharing(1, has_allowed ? &allowed : NULL);
+    l2.shared_threads = detect_cache_sharing(2, has_allowed ? &allowed : NULL);
 
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     char cpu_vendor[13];
@@ -1348,10 +1442,10 @@ int main(void) {
     printf("  \"has_avx512_fp16\": %s,\n", has_avx512fp16 ? "true" : "false");
     printf("  \"has_amx_bf16\": %s,\n", (has_amx_tile && has_amx_bf16) ? "true" : "false");
     printf("  \"has_amx_fp16\": %s,\n", (has_amx_tile && has_amx_fp16) ? "true" : "false");
-    printf("  \"l1\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc\": %.4f, \"gbs\": %.2f, \"knee_frac\": %.3f},\n",
-           l1.size_bytes, l1.assoc, l1.line_bytes, l1_bpc, l1_gbs, l1_knee);
-    printf("  \"l2\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f, \"knee_frac\": %.3f},\n",
-           l2.size_bytes, l2.assoc, l2.line_bytes, l2_1t_bpc, l2_all_bpc, l2_all_gbs, l2_knee);
+    printf("  \"l1\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc\": %.4f, \"gbs\": %.2f, \"knee_frac\": %.3f, \"shared_threads\": %d},\n",
+           l1.size_bytes, l1.assoc, l1.line_bytes, l1_bpc, l1_gbs, l1_knee, l1.shared_threads);
+    printf("  \"l2\": {\"bytes\": %d, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f, \"knee_frac\": %.3f, \"shared_threads\": %d},\n",
+           l2.size_bytes, l2.assoc, l2.line_bytes, l2_1t_bpc, l2_all_bpc, l2_all_gbs, l2_knee, l2.shared_threads);
     printf("  \"l3\": {\"bytes\": %d, \"eff_bytes\": %.0f, \"assoc\": %d, \"line\": %d, \"bpc_1t\": %.4f, \"bpc_all\": %.4f, \"gbs_all\": %.2f},\n",
            l3.size_bytes, l3_usable, l3.assoc, l3.line_bytes, l3_1t_bpc, l3_all_bpc, l3_all_gbs);
     printf("  \"footprint_sweep_mb_gbs\": [");

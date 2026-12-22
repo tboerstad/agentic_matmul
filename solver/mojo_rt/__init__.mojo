@@ -22,5 +22,6 @@ from solver.mojo_rt.tile import (
     tile_mul,
     tile_mul_pf,
     tile_rows,
+    tile_widen_a_stack,
 )
 from solver.mojo_rt.workspace import Workspace
