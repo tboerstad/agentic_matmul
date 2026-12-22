@@ -681,7 +681,7 @@ def _square_ish[
         ):
             pack_b_only_2d[dtype, 6, 4 * NELTS, 2, FAST=FAST](c, a, b)
         else:
-            _prefill_kc[dtype, 4 * NELTS, False, False, FAST=FAST](c, a, b, min(k, 2048))
+            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN, FAST=FAST](c, a, b, min(k, 2048))
 
 
 @always_inline
@@ -1029,7 +1029,7 @@ def _tall_k[
             # KC=512 single L1-resident k-panel, finer TILE_N.
             _prefill[dtype, 512, 4 * NELTS, True, FAST=FAST](c, a, b)
         else:
-            _prefill_kc[dtype, 4 * NELTS, False, False, FAST=FAST](
+            _prefill_kc[dtype, 4 * NELTS, WIDEN, WIDEN, FAST=FAST](
                 c, a, b, _l2_resident_kc[dtype, FAST=FAST](4 * NELTS, k)
             )
 
@@ -1437,6 +1437,24 @@ def matmul_dispatch[
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
             amx_bf16_gemm(c, a, b)
             return
+    # On non-AMX AVX-512, bfloat16 small boxes with f32 B fitting half L2
+    # (1 MiB up to 384 columns, 512 KiB past 384 columns) reuse widened
+    # inputs through nopack_gemm, matching the f16 route.
+    comptime if dtype == DType.bfloat16 and not _IS_16_REG:
+        var l2_w = l2_cache_size()
+        var b_w_cap = min(
+            (1 << 20) if n <= 384 else (1 << 19),
+            l2_w // 2 if l2_w > 0 else (1 << 20),
+        )
+        if (
+            not amx_bf16_usable()
+            and m * n * k >= (1 << 19)
+            and m >= 128
+            and n >= 96
+            and k * n * 4 <= b_w_cap
+        ):
+            nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
+            return
     # f16 without AMX-FP16 on the bf16 tiles, exactly: each f16 splits into
     # two bf16 parts and the sweep runs three bf16 products over K
     # (`amx_f16_hilo_gemm`).
@@ -1739,7 +1757,12 @@ def matmul_dispatch[
             ):
                 nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
                 return
-            if m >= 128 and n >= 96 and k * n * 4 <= (1 << 20):
+            var l2_w = l2_cache_size()
+            var b_w_cap = min(
+                (1 << 20) if n <= 384 else (1 << 19),
+                l2_w // 2 if l2_w > 0 else (1 << 20),
+            )
+            if m >= 128 and n >= 96 and k * n * 4 <= b_w_cap:
                 nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                 return
             # Thin N (32-95 columns) over 200+ rows: the same M split with
@@ -2148,9 +2171,12 @@ def matmul_dispatch[
         # 11008x4096 was level. K needs a 64-deep slice for every core, or
         # the split runs on 1-2 workers (f32 3x65536x64 0.27x).
         var b_bytes = k * n * size_of[Scalar[dtype]]()
+        var c_bytes = m * n * size_of[Scalar[dtype]]()
+        var l2_few = l2_cache_size()
+        var b_cap = (1 << 28) if c_bytes <= max(1 << 19, l2_few // 2) else (1 << 27)
         if (
             2 <= m <= 4
-            and (1 << 22) < b_bytes <= (1 << 27)
+            and (1 << 22) < b_bytes <= b_cap
             and ceildiv(k, 64) >= num_physical_cores()
         ):
             ksplit_gemm[dtype, 6, 4](c, a, b)
