@@ -1438,17 +1438,14 @@ def matmul_dispatch[
             amx_bf16_gemm(c, a, b)
             return
     # On non-AMX AVX-512, bfloat16 small boxes with f32 B fitting half L2
-    # (1 MiB up to 384 columns, 512 KiB past 384 columns) reuse widened
-    # inputs through nopack_gemm, matching the f16 route.
+    # (at most 1 MiB) reuse widened inputs through nopack_gemm, matching the
+    # f16 route. From 2^22 MACs: 128x128x128 read 0.84x here.
     comptime if dtype == DType.bfloat16 and not _IS_16_REG:
         var l2_w = l2_cache_size()
-        var b_w_cap = min(
-            (1 << 20) if n <= 384 else (1 << 19),
-            l2_w // 2 if l2_w > 0 else (1 << 20),
-        )
+        var b_w_cap = min(1 << 20, l2_w // 2) if l2_w > 0 else (1 << 20)
         if (
             not amx_bf16_usable()
-            and m * n * k >= (1 << 19)
+            and m * n * k >= (1 << 22)
             and m >= 128
             and n >= 96
             and k * n * 4 <= b_w_cap
@@ -1758,10 +1755,7 @@ def matmul_dispatch[
                 nopack_ncols_gemm[dtype, 8, 3, WIDEN=True](c, a, b)
                 return
             var l2_w = l2_cache_size()
-            var b_w_cap = min(
-                (1 << 20) if n <= 384 else (1 << 19),
-                l2_w // 2 if l2_w > 0 else (1 << 20),
-            )
+            var b_w_cap = min(1 << 20, l2_w // 2) if l2_w > 0 else (1 << 20)
             if m >= 128 and n >= 96 and k * n * 4 <= b_w_cap:
                 nopack_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
                 return

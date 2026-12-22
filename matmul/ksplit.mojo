@@ -138,8 +138,14 @@ def _ksplit_slice[
     if l2 > 0 and 2 * bytes > l2:
         if a.rows <= MR:
             # Keep partial C in L2 and walk B in short contiguous row strips so
-            # large-B few-row calls stream sequentially across N.
-            if a.rows * b.cols * elem <= l2 // 2:
+            # large-B few-row calls stream sequentially across N. Narrow or
+            # ragged N keeps the whole-K sweep: masked tail columns cost
+            # more once per strip (4 rows, Emerald Rapids: f32 33 columns
+            # 0.23x, 129 0.64x, 383 0.91x; 1027 columns 1.10x), and one to
+            # three tail columns would sum their dot products per strip.
+            var tail = b.cols % NELTS
+            var strips = (tail == 0 and b.cols >= 128) or (tail > 3 and b.cols >= 1000)
+            if strips and a.rows * b.cols * elem <= l2 // 2:
                 var kp = 16 if elem == 4 else 8
                 for p0 in range(0, b.rows, kp):
                     var kw = min(kp, b.rows - p0)
