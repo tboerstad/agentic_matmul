@@ -150,10 +150,11 @@ matmul/           the library (a Mojo package)
   workspace.mojo    Scratch, reusable 64-byte aligned pack workspace
   sol.mojo          speed-of-light self-measurement (Mojo port of sol/)
 bench/            benchmarks (focus.mojo, sweep.mojo, linalg_baseline.mojo, sota.py)
-tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf, test_prepack)
+tests/            correctness suites (test_basic, test_dispatch, test_dtypes, test_nan_inf, test_prepack, test_solver)
 examples/         demo.mojo, the post-setup smoke test
-docs/             DESIGN.md, SOL.md, COMPARISON.md
+docs/             DESIGN.md, SOL.md, COMPARISON.md, SOLVER_MODEL.md, SOL_FRAMEWORK.md
 sol/              C speed-of-light tools (FMA peak + memory bandwidth)
+solver/           solver-ready GEMM hardware model, SOL bounds, Z3 proofs, optimizer, C probe
 ```
 
 ## Kernels
@@ -478,6 +479,12 @@ mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-rout
 mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route and dtype, f16 overflow check
 mojo build -I . -o /tmp/tfj tests/test_fork_join.mojo && /tmp/tfj  # the spin pool (compiled code only)
 bash tests/test_fork_join_exit.sh        # no crash when main returns right after a threaded call
+python -m solver calibrate --out /tmp/hw.json                               # probe this host into HardwareSpec JSON
+python -m solver solve --machine granite_rapids_4c --shape 96x11008x2048    # optimize and Z3-verify schedule
+python -m solver verify --machine granite_rapids_4c                         # Z3 register-tile optimization and SOL runtime checks
+python -m solver crossovers                                                 # verify 24 empirical A/B hardware crossovers
+python -m solver compare-doc                                                # zero-fit comparison vs docs/SOL.md
+pytest -v tests/test_solver.py                                              # test solver model, verifier, and probe
 ```
 
 ### Build target on AMX parts
