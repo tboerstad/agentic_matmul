@@ -75,43 +75,41 @@ static int count_shared_cpus_in_mask(const char *list_str, const cpu_set_t *allo
 }
 
 static int detect_cache_sharing(int target_level, const cpu_set_t *allowed) {
-    int first_cpu = 0;
-    if (allowed) {
-        for (int c = 0; c < CPU_SETSIZE; c++) {
-            if (CPU_ISSET(c, allowed)) {
-                first_cpu = c;
-                break;
-            }
+    int max_shared = 1;
+    int cpu_limit = allowed ? CPU_SETSIZE : 1;
+    for (int cpu = 0; cpu < cpu_limit; cpu++) {
+        if (allowed && !CPU_ISSET(cpu, allowed)) continue;
+        for (int idx = 0; idx < 16; idx++) {
+            char path[160];
+            char buf[256];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, idx);
+            FILE *f = fopen(path, "r");
+            if (!f) break;
+            int lvl = 0;
+            int ok = (fscanf(f, "%d", &lvl) == 1);
+            fclose(f);
+            if (!ok || lvl != target_level) continue;
+
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/type", cpu, idx);
+            f = fopen(path, "r");
+            if (!f) continue;
+            ok = (fgets(buf, sizeof(buf), f) != NULL);
+            fclose(f);
+            if (!ok) continue;
+            if (strncmp(buf, "Data", 4) != 0 && strncmp(buf, "Unified", 7) != 0) continue;
+
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpu, idx);
+            f = fopen(path, "r");
+            if (!f) continue;
+            ok = (fgets(buf, sizeof(buf), f) != NULL);
+            fclose(f);
+            if (!ok) continue;
+            int count = count_shared_cpus_in_mask(buf, allowed);
+            if (count > max_shared) max_shared = count;
+            break;
         }
     }
-    for (int idx = 0; idx < 16; idx++) {
-        char path[160];
-        char buf[256];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", first_cpu, idx);
-        FILE *f = fopen(path, "r");
-        if (!f) break;
-        int lvl = 0;
-        int ok = (fscanf(f, "%d", &lvl) == 1);
-        fclose(f);
-        if (!ok || lvl != target_level) continue;
-
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/type", first_cpu, idx);
-        f = fopen(path, "r");
-        if (!f) continue;
-        ok = (fgets(buf, sizeof(buf), f) != NULL);
-        fclose(f);
-        if (!ok) continue;
-        if (strncmp(buf, "Data", 4) != 0 && strncmp(buf, "Unified", 7) != 0) continue;
-
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", first_cpu, idx);
-        f = fopen(path, "r");
-        if (!f) continue;
-        ok = (fgets(buf, sizeof(buf), f) != NULL);
-        fclose(f);
-        if (!ok) continue;
-        return count_shared_cpus_in_mask(buf, allowed);
-    }
-    return 1;
+    return max_shared;
 }
 
 static void detect_caches(cache_info_t *l1, cache_info_t *l2, cache_info_t *l3) {
@@ -536,9 +534,10 @@ static double chase_pages(int num_pages, int stride_bytes, long steps) {
 }
 
 typedef struct {
-    atomic_int gen;
-    atomic_int done;
-    atomic_int stop;
+    _Alignas(64) atomic_uint_fast64_t claim;
+    _Alignas(64) volatile uint64_t desc[8];
+    _Alignas(64) atomic_int done;
+    _Alignas(64) atomic_int stop;
     int nhelpers;
     _Alignas(64) volatile uint64_t slot[MAX_THREADS][8];
 } spin_pool_t;
@@ -552,12 +551,14 @@ static void *spin_helper(void *arg) {
     spin_helper_arg_t *ha = (spin_helper_arg_t *)arg;
     spin_pool_t *p = ha->pool;
     int id = ha->id;
-    int seen = 0;
+    uint64_t seen = 0;
     while (!atomic_load_explicit(&p->stop, memory_order_acquire)) {
-        int g = atomic_load_explicit(&p->gen, memory_order_acquire);
+        uint64_t c = atomic_load_explicit(&p->claim, memory_order_acquire);
+        uint64_t g = c >> 16;
         if (g != seen) {
             seen = g;
-            p->slot[id][0] += 1;
+            atomic_fetch_sub_explicit(&p->claim, 1, memory_order_acq_rel);
+            p->slot[id][0] += p->desc[0];
             atomic_fetch_add_explicit(&p->done, 1, memory_order_acq_rel);
         } else {
             _mm_pause();
@@ -577,10 +578,11 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
         *cold_ns = 0.0;
         return;
     }
-    // Warm spin-pool ping-pong with a distinct 64-byte touch slot per helper.
+    // Warm spin-pool ping-pong with separate cache lines for claim, descriptor,
+    // and done counter, plus a distinct 64-byte slot per helper.
     spin_pool_t pool;
     memset(&pool, 0, sizeof(pool));
-    atomic_init(&pool.gen, 0);
+    atomic_init(&pool.claim, 0);
     atomic_init(&pool.done, 0);
     atomic_init(&pool.stop, 0);
     pool.nhelpers = nthreads - 1;
@@ -593,7 +595,8 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
     }
     // Measure 5 short bursts separated by brief sleeps and take the median
     // of burst medians for a representative warm barrier cost.
-    int gen_seq = 0;
+    uint64_t gen_seq = 0;
+    int target_done = 0;
     double burst_meds[5];
     for (int b = 0; b < 5; b++) {
         if (b > 0) {
@@ -602,17 +605,23 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
         }
         for (int r = 0; r < 8; r++) {
             gen_seq++;
-            atomic_store_explicit(&pool.done, 0, memory_order_release);
-            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
-            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+            target_done += pool.nhelpers;
+            pool.desc[0] = gen_seq;
+            atomic_store_explicit(
+                &pool.claim, (gen_seq << 16) | (uint64_t)pool.nhelpers, memory_order_release
+            );
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < target_done) _mm_pause();
         }
         double wsamples[25];
         for (int r = 0; r < 25; r++) {
             double t0 = now_ns();
             gen_seq++;
-            atomic_store_explicit(&pool.done, 0, memory_order_release);
-            atomic_store_explicit(&pool.gen, gen_seq, memory_order_release);
-            while (atomic_load_explicit(&pool.done, memory_order_acquire) < pool.nhelpers) _mm_pause();
+            target_done += pool.nhelpers;
+            pool.desc[0] = gen_seq;
+            atomic_store_explicit(
+                &pool.claim, (gen_seq << 16) | (uint64_t)pool.nhelpers, memory_order_release
+            );
+            while (atomic_load_explicit(&pool.done, memory_order_acquire) < target_done) _mm_pause();
             double t1 = now_ns();
             wsamples[r] = t1 - t0;
         }
@@ -621,6 +630,7 @@ static void measure_sync(int nthreads, double *warm_ns, double *cold_ns) {
     }
     atomic_store_explicit(&pool.stop, 1, memory_order_release);
     for (int i = 0; i < pool.nhelpers; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < pool.nhelpers; i++) g_ptr_sink ^= pool.slot[i][0];
     qsort(burst_meds, 5, sizeof(double), cmp_double);
     *warm_ns = burst_meds[2];
 
@@ -1272,15 +1282,16 @@ int main(void) {
     // cpuset) can leave it fewer than the machine has online.
     int nthreads = (int)sysconf(_SC_NPROCESSORS_ONLN);
     cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0)
+    int has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0);
+    if (has_allowed)
         nthreads = CPU_COUNT(&allowed);
     if (nthreads < 1) nthreads = 1;
     if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
 
     cache_info_t l1, l2, l3;
     detect_caches(&l1, &l2, &l3);
-    l1.shared_threads = detect_cache_sharing(1, &allowed);
-    l2.shared_threads = detect_cache_sharing(2, &allowed);
+    l1.shared_threads = detect_cache_sharing(1, has_allowed ? &allowed : NULL);
+    l2.shared_threads = detect_cache_sharing(2, has_allowed ? &allowed : NULL);
 
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     char cpu_vendor[13];

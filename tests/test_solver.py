@@ -2306,6 +2306,11 @@ def test_a_rows_thrash_thin_n24_f32() -> None:
     assert c_12x.feasible and c_6x.feasible
     assert c_12x.gflops >= 0.9 * c_6x.gflops
 
+    s_12x_pb = replace(s_12x, pack_b="shared_all")
+    c_12x_pb = evaluate(gnr, prob, s_12x_pb)
+    assert c_12x_pb.feasible
+    assert c_12x.total_ns < c_12x_pb.total_ns
+
 
 def test_f64_up_m512_prefers_pk1_over_pk4() -> None:
     """512x11008x2048 f64 prefers pk=1 packed_gemm over pk=4 partial-C DRAM spilling."""
@@ -2444,6 +2449,26 @@ def test_mc_kc_nc_widen_per_worker_stack_mojo_execution(tmp_path: Path) -> None:
                 pack_a="widen_per_worker", pack_b="widen_per_worker",
             ),
         ),
+        (
+            "wstack_f16_unpacked_b",
+            gnr,
+            Problem(131, 67, 99, DType.F16),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=4, ku=2,
+                kc=99, mc=6, nc=67, loop_order="mc_kc_nc", pm=4, pn=1, pk=1,
+                pack_a="widen_per_worker", pack_b="none",
+            ),
+        ),
+        (
+            "wstack_f16_nh1",
+            gnr,
+            Problem(131, 24, 99, DType.F16),
+            Schedule(
+                engine="simd", compute_dtype=DType.F32, mr=12, nr_full_vecs=1, nr_half_vecs=1, ku=1,
+                kc=99, mc=12, nc=24, loop_order="mc_kc_nc", pm=4, pn=1, pk=1,
+                pack_a="widen_per_worker", pack_b="widen_per_worker",
+            ),
+        ),
     ]
     for label, hw, prob, sched in cases:
         assert can_emit(hw, prob, sched), label
@@ -2451,3 +2476,60 @@ def test_mc_kc_nc_widen_per_worker_stack_mojo_execution(tmp_path: Path) -> None:
     for label, _, _, _ in cases:
         assert f"PASS {label}" in stdout
     assert "FAIL" not in stdout
+
+
+def test_smt_in_l2_warm_and_sync_barriers() -> None:
+    """Verify SMT L2-warm path, nc_kc_mc inline narrowing barrier count, and mc_kc_nc A coherency."""
+    from dataclasses import replace
+
+    from solver.cost_model import _eval_sync_ns, evaluate
+
+    gnr = granite_rapids_4c()
+    gnr_smt = replace(
+        gnr,
+        l1=replace(gnr.l1, shared_threads=2),
+        l2=replace(gnr.l2, shared_threads=2),
+    )
+
+    p_small = Problem(64, 64, 64, DType.F32)
+    s_small = Schedule(
+        engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=4, ku=2,
+        kc=64, mc=6, nc=64, loop_order="mc_kc_nc", pm=4, pn=1, pk=1,
+        pack_a="none", pack_b="none",
+    )
+    c_warm = evaluate(gnr_smt, p_small, s_small, warm_inputs=True)
+    c_cold = evaluate(gnr_smt, p_small, s_small, warm_inputs=False)
+    assert c_warm.q_l3_bytes < 0.25 * c_cold.q_l3_bytes
+
+    p_bf16 = Problem(512, 128, 512, DType.BF16)
+    s_nc_staged = Schedule(
+        engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=4, ku=2,
+        kc=256, mc=512, nc=64, loop_order="nc_kc_mc", pm=1, pn=4, pk=1,
+        pack_a="none", pack_b="per_worker_panel",
+    )
+    s_mc_staged = Schedule(
+        engine="simd", compute_dtype=DType.F32, mr=6, nr_full_vecs=4, ku=2,
+        kc=256, mc=6, nc=128, loop_order="mc_kc_nc", pm=4, pn=1, pk=1,
+        pack_a="widen_per_worker", pack_b="widen_per_worker",
+    )
+    s_mc_single_ws = replace(
+        s_mc_staged, kc=512, pack_a="widen_shared", pack_b="widen_shared"
+    )
+    assert s_nc_staged.needs_c_stage(p_bf16)
+    assert s_mc_staged.needs_c_stage(p_bf16)
+    assert not s_mc_single_ws.needs_c_stage(p_bf16)
+    assert _eval_sync_ns(gnr_smt, p_bf16, s_nc_staged, 4) == gnr_smt.sync.fork_warm_ns
+    assert _eval_sync_ns(gnr_smt, p_bf16, s_mc_staged, 4) == (
+        gnr_smt.sync.fork_warm_ns + gnr_smt.sync.phase_barrier_ns
+    )
+    assert _eval_sync_ns(gnr_smt, p_bf16, s_mc_single_ws, 4) == (
+        gnr_smt.sync.fork_warm_ns + gnr_smt.sync.phase_barrier_ns
+    )
+
+    s_mc_ws_a = replace(
+        s_mc_staged, kc=512, pack_a="widen_shared", pack_b="widen_per_worker"
+    )
+    c_coh_fast = evaluate(replace(gnr_smt, coherency_handoff_bpc=20.0), p_bf16, s_mc_ws_a)
+    c_coh_slow = evaluate(replace(gnr_smt, coherency_handoff_bpc=2.0), p_bf16, s_mc_ws_a)
+    assert c_coh_fast.total_ns == c_coh_slow.total_ns
+
