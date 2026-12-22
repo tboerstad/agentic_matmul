@@ -135,26 +135,47 @@ def _ksplit_slice[
     comptime VW = NR_VECS * NELTS
     var l2 = l2_cache_size()
     var bytes = b.rows * b.cols * elem
-    if a.rows > MR and l2 > 0 and 2 * bytes > l2:
-        var cw = max(VW, (l2 // (2 * b.rows * elem)) // VW * VW)
-        var nc = ceildiv(b.cols, cw)
-        var kp = max(64, (l2 // (2 * b.cols * elem)) // 64 * 64)
-        var np = ceildiv(b.rows, kp)
-        # Not with one to three tail columns past a vector: their dot
-        # products would be summed per piece (other bits), and f32
-        # 300x49x20000 read 0.88x in pieces.
-        var tail = b.cols % NELTS
-        var dots = b.cols > NELTS and 1 <= tail <= 3
-        if (nc == 1 and not dots) or (np - 1) * 2 * b.cols < (nc - 1) * b.rows:
-            for p0 in range(0, b.rows, kp):
-                var kw = min(kp, b.rows - p0)
-                var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
-                var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
-                if p0 == 0:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk, ev)
-                else:
-                    _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk, ev)
-            return
+    if l2 > 0 and 2 * bytes > l2:
+        if a.rows <= MR:
+            # Keep partial C in L2 and walk B in short contiguous row strips so
+            # large-B few-row calls stream sequentially across N. Narrow or
+            # ragged N keeps the whole-K sweep: masked tail columns cost
+            # more once per strip (4 rows, Emerald Rapids: f32 33 columns
+            # 0.23x, 129 0.64x, 383 0.91x; 1027 columns 1.10x), and one to
+            # three tail columns would sum their dot products per strip.
+            var tail = b.cols % NELTS
+            var strips = (tail == 0 and b.cols >= 128) or (tail > 3 and b.cols >= 1000)
+            if strips and a.rows * b.cols * elem <= l2 // 2:
+                var kp = 16 if elem == 4 else 8
+                for p0 in range(0, b.rows, kp):
+                    var kw = min(kp, b.rows - p0)
+                    var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
+                    var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
+                    if p0 == 0:
+                        _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk, ev)
+                    else:
+                        _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk, ev)
+                return
+        else:
+            var cw = max(VW, (l2 // (2 * b.rows * elem)) // VW * VW)
+            var nc = ceildiv(b.cols, cw)
+            var kp = max(64, (l2 // (2 * b.cols * elem)) // 64 * 64)
+            var np = ceildiv(b.rows, kp)
+            # Not with one to three tail columns past a vector: their dot
+            # products would be summed per piece (other bits), and f32
+            # 300x49x20000 read 0.88x in pieces.
+            var tail = b.cols % NELTS
+            var dots = b.cols > NELTS and 1 <= tail <= 3
+            if (nc == 1 and not dots) or (np - 1) * 2 * b.cols < (nc - 1) * b.rows:
+                for p0 in range(0, b.rows, kp):
+                    var kw = min(kp, b.rows - p0)
+                    var ap = Tile[dtype, a_org](a.ptr + p0, a.rows, kw, a.stride)
+                    var bq = Tile[dtype, b_org](b.addr(p0, 0), kw, b.cols, b.stride)
+                    if p0 == 0:
+                        _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, ap, bq, bpk, ev)
+                    else:
+                        _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS, ACC=True](c, ap, bq, bpk, ev)
+                return
     _ksplit_piece[dtype, cdtype, MR, NR_VECS, NELTS](c, a, b, bpk, ev)
 
 
