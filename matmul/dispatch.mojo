@@ -1294,8 +1294,8 @@ def matmul_dispatch[
     # counting N in whole vectors, one core runs them. Past that a warm pool
     # splits the rows: from 16 rows up to 2^19, where a cold pool stays on
     # one core, and from 32 rows a little further (3 * 2^18, f64 3 * 2^19).
-    # Emerald Rapids, separate processes, random shapes: one core median 1.13x
-    # in f32 and 1.08x in f64, 4 cores 1.05-1.2x in a loop, right after an f32
+    # Emerald Rapids, separate processes, random shapes: one core median 1.12x
+    # in f32 and 1.08x in f64, 4 cores 1.09-1.19x in a loop, right after an f32
     # 300^3 call and on a cold pool. Bigger products gain from the work
     # stealing below (53x200x95 0.91x after that call), and so does a very
     # narrow N, hence the padded count (279x4x497 0.75x), and a K past 256

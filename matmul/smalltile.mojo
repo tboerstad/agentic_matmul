@@ -37,7 +37,9 @@ def _even_sweep[
     """C = A * B in even column tiles of at most VMAX vectors, each walked down
     even row blocks of at most RMAX rows. Under PF the last row block of a tile
     prefetches the next tile's columns of B, a strided read that the hardware
-    doesn't follow once B is past the L1."""
+    doesn't follow once B is past the L1. It does so while two tiles' worth of B
+    fits in 48 KB. On a deeper K the prefetched lines push out the ones in use
+    (f32 11x221x200 0.95x)."""
     comptime W = simd_width_of[dtype]()
     var blocks = ceildiv(m, RMAX)
     var rows = m // blocks
@@ -56,7 +58,7 @@ def _even_sweep[
                 var i = 0
                 for x in range(blocks):
                     var r = rows + (1 if x < more_rows else 0)
-                    if PF and x == blocks - 1:
+                    if PF and x == blocks - 1 and k * tv <= 384:
                         walk_block[dtype, RMAX, v, PREFETCH=PF](
                             c + (i * ldc + j), ldc, a + i * lda, lda, b + j,
                             ldb, k, r, tail, tv * W,
@@ -81,7 +83,9 @@ def _best_sweep[
 ):
     """`_even_sweep` on the tile shape that suits the call: 14x2 for up to two
     vectors of columns, 6x4 for exactly four (9x3 would run them as 2 + 2), for
-    up to 6 rows and for a short K, and 9x3 with its prefetch for the rest.
+    a short K and for up to 6 or 10-12 rows (9x3 would cut 10-12 rows into two
+    blocks as well, but of 15-18 accumulators where 6x4 has 20-24: f32
+    11x221x401 1.11x), and 9x3 for the rest.
 
     Measured in one process on 22 shapes of 13-100 rows per dtype: the
     prefetch and 9x3 together ran up to 1.11x over 6x4 where B is past the L1
@@ -91,8 +95,10 @@ def _best_sweep[
     var vecs = ceildiv(n, simd_width_of[dtype]())
     if m > 9 and vecs <= 2:
         _even_sweep[dtype, 14, 2](c, ldc, a, lda, b, ldb, m, n, k)
-    elif m <= 6 or (k < 24 and vecs > 2) or (m > 9 and vecs == 4):
-        _even_sweep[dtype, 6, 4](c, ldc, a, lda, b, ldb, m, n, k)
+    elif (
+        m <= 6 or (k < 24 and vecs > 2) or (m > 9 and (m <= 12 or vecs == 4))
+    ):
+        _even_sweep[dtype, 6, 4, PF=True](c, ldc, a, lda, b, ldb, m, n, k)
     else:
         _even_sweep[dtype, 9, 3, PF=True](c, ldc, a, lda, b, ldb, m, n, k)
 
@@ -115,10 +121,21 @@ def small_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         if k < 6 or c_bytes > (512 << 10) or (k < 12 and c_bytes > (32 << 10)):
             return False
     if m >= 9:
-        return True
+        # 10-12 rows of f32 on a deep K read each tile's B from the L2, where
+        # the 2-vector tile stays closer to the L1 (10x221x401 and
+        # 12x221x256 0.89x).
+        return not (
+            dtype == DType.float32 and 10 <= m <= 12 and k >= 256 and n > 64
+        )
     if m > 6:
         return k >= 8
-    return k >= 12 and k * n * ELEM <= (128 << 10)
+    # One block of up to 6 rows on a single vector is one tile on either kernel,
+    # and this one is entered 10-15 ns later (f64 4x5x73 0.94x).
+    return (
+        k >= 12
+        and k * n * ELEM <= (128 << 10)
+        and n > simd_width_of[dtype]()
+    )
 
 
 @always_inline
