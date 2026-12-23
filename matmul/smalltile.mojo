@@ -175,10 +175,21 @@ def _band_start(w: Int, total: Int, nw: Int, extra: Int) -> Int:
     return extra + w * (total - extra) // nw
 
 
+@always_inline
+def _band_workers[dtype: DType](blocks: Int, m: Int, n: Int, k: Int) -> Int:
+    """Workers for a split into `blocks` pieces: at most one per piece, and at
+    least 2^15 multiply-adds each (2^14 in f64, N counted in whole vectors),
+    the share the dispatch gate gives a core where it was tuned, on 4 cores."""
+    comptime W = simd_width_of[dtype]()
+    comptime SHARE = 1 << (15 if size_of[Scalar[dtype]]() == 4 else 14)
+    var work = m * ceildiv(n, W) * W * k
+    return max(1, min(num_physical_cores(), min(blocks, work // SHARE)))
+
+
 def small_rows_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B with one static band of rows per core."""
+    """C = A * B with one static band of rows per worker."""
     comptime HEAD = _HEAD_FLOPS * 4 // size_of[Scalar[dtype]]()
     var cp = _ptr(c)
     var ap = _ptr(a)
@@ -186,7 +197,7 @@ def small_rows_gemm[
     var m = a.rows
     var n = c.cols
     var k = a.cols
-    var nw = num_physical_cores()
+    var nw = _band_workers[dtype](m // 4, m, n, k)
     var extra = min(HEAD * (nw - 1) // (2 * n * k * nw), m // 4)
 
     def worker(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm extra}:
@@ -203,7 +214,8 @@ def small_rows_gemm[
 def small_cols_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B with one static band of whole vectors of columns per core."""
+    """C = A * B with one static band of whole vectors of columns per
+    worker."""
     comptime HEAD = _HEAD_FLOPS * 4 // size_of[Scalar[dtype]]()
     comptime W = simd_width_of[dtype]()
     var cp = _ptr(c)
@@ -212,8 +224,8 @@ def small_cols_gemm[
     var m = a.rows
     var n = c.cols
     var k = a.cols
-    var nw = num_physical_cores()
     var vecs = ceildiv(n, W)
+    var nw = _band_workers[dtype](ceildiv(vecs, 2), m, n, k)
     var extra = min(HEAD * (nw - 1) // (2 * m * W * k * nw), vecs // 4)
 
     def worker(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm vecs, imm extra}:
