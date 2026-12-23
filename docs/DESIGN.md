@@ -2464,3 +2464,34 @@ until B is far past the L2 (32x797x2834 0.88x). Up to a B the
 cores' L2s hold together, each core keeps its slice in its own L2 and the
 column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.
+
+## Small f32 and f64 products: even tiles, picked per call
+
+The serial 6 x 2-vector kernel and the no-pack splits run one tile shape and
+leave a short last row block and a narrow last column tile. 10 rows run as 6 +
+4 and the 4-row block does 8 FMAs per K step where 24 fit in flight. matmul/
+smalltile.mojo cuts M into even row blocks and N into even column tiles, and
+picks the tile from the shape: 14 x 2 for up to two vectors of columns, 6 x 4
+for four, for up to 6 or 10-12 rows and for a short K, 9 x 3 for the rest. The
+last row block of a tile prefetches the next tile's columns of B while two
+tiles' worth fits in 48 KB, worth up to 9% once B is past the L1 (f64
+10x269x42). The two tall tiles work because of the pointer-walking tile of matmul/walktile.mojo.
+Addressed as row * stride they spill, which is why they lost in earlier trials.
+
+Emerald Rapids VM, separate processes against main in random order, 50 random
+shapes of 2^8 to 2^20.5 multiply-adds, plus an A/A copy of main (0.97-1.03):
+
+| | f32 | f64 |
+|---|---|---|
+| 1 core, in a loop | median 1.12x, best 1.6x | median 1.08x, best 1.5x |
+| 4 cores, in a loop | median 1.19x, best 1.6x | median 1.09x, best 1.8x |
+| 4 cores, right after an f32 300^3 | median 1.16x | median 1.09x |
+| 4 cores, 2 ms idle before each call | median 1.14x | median 1.15x |
+
+Right after a big call the static row split is bimodal: f32 38x29x174 read 0.77x
+in one run and 1.12x in the next, its neighbours 0.8-1.56x.
+
+What did not work: sweeping one row block across all of N for a short K (0.8-1.0x
+of the column walk except on a 2 MB C), and picking the tile with a cost model.
+Its divisions took 60-90 ns of each call, and it chose 14 x 2 on a wide N, where
+that tile won by at most 4% and lost up to 18% to 6 x 4.

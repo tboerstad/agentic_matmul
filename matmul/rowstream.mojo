@@ -60,10 +60,14 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     24x3882x4354 1.45x; 28x616x4196 0.95x, 32x797x2834 0.88x)."""
     if m < 2 or m > 32:
         return False
+    # A small B leaves before the L2 lookup, whose cache line a tiny call on
+    # cold caches would wait for.
+    var b_bytes = k * n * size_of[Scalar[dtype]]()
+    if b_bytes < (1 << 19):
+        return False
     var l2 = l2_cache_size()
     if l2 <= 0:
         return False
-    var b_bytes = k * n * size_of[Scalar[dtype]]()
     # Every shape below needs at least this much B.
     if b_bytes < 2 * l2:
         return False

@@ -41,6 +41,7 @@ from matmul.packed import (
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.rowstream import row_stream_gemm, row_stream_ok
+from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.static_slots import SLOT_CORES, static_slots
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -1141,6 +1142,14 @@ def _bf16_fma_rows_ok() -> Bool:
     return v > 2
 
 
+@always_inline
+def _core_count() -> Int:
+    """`num_physical_cores()` from its static slot, for calls short enough
+    to notice the runtime query."""
+    var v = static_slots()[SLOT_CORES]
+    return v - 1 if v != 0 else _cores_slow()
+
+
 @no_inline
 def _cores_slow() -> Int:
     """Asks the runtime for the physical core count and keeps it in its
@@ -1280,17 +1289,65 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
-    # 2-32 rows of f32 or f64 over a B past the L2: the call runs at the speed
-    # B streams in, and reading B in row order brought it in 1.1-3x faster
-    # than the column panels of the routes below (matmul/rowstream.mojo).
+    # Small f32 and f64 products on even row blocks and column tiles
+    # (matmul/smalltile.mojo). Below about 2^17 multiply-adds (2^16 in f64),
+    # counting N in whole vectors, one core runs them. Past that a warm pool
+    # splits the rows: from 16 rows up to 2^19, where a cold pool stays on
+    # one core, and from 32 rows a little further (3 * 2^18, f64 3 * 2^19).
+    # Emerald Rapids, separate processes, random shapes: one core median 1.12x
+    # in f32 and 1.08x in f64, 4 cores 1.09-1.19x in a loop, right after an f32
+    # 300^3 call and on a cold pool. Bigger products gain from the work
+    # stealing below (53x200x95 0.91x after that call), and so does a very
+    # narrow N, hence the padded count (279x4x497 0.75x), and a K past 256
+    # (f64 120x37x268 0.91x).
+    # 17-24 and 33-48 columns in f32 (9-12 and 17-20 in f64) keep their
+    # half-vector tiles once threaded (203x44x31 0.83x, 499x39x120 0.86x).
     # Under FAST the f32 shapes that run on AMX tiles stay there.
     comptime if (
         (dtype == DType.float32 or dtype == DType.float64)
         and CompilationTarget.has_avx512f()
     ):
+        comptime F64 = 1 if dtype == DType.float64 else 0
+        var mnk_s = m * n * k
         var on_amx = False
         comptime if precision == Precision.FAST and dtype == DType.float32:
-            on_amx = amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
+            on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
+        if not on_amx and mnk_s < (1 << 15) and m >= 2:
+            # Straight to a serial kernel: the walk down this cascade cost
+            # 70-100 ns on calls of a few hundred.
+            if small_sweep_ok[dtype](m, n, k):
+                small_gemm(c, a, b)
+            else:
+                serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            return
+        if not on_amx and mnk_s < (3 << 19) and small_sweep_ok[dtype](m, n, k):
+            var padded = m * ceildiv(n, NELTS) * NELTS * k
+            var half_tile = (
+                (8 < n <= 12) or (16 < n <= 20) if dtype == DType.float64
+                else (16 < n <= 24) or (32 < n <= 48)
+            )
+            if padded < (1 << (17 - F64)):
+                small_gemm(c, a, b)
+                return
+            if _core_count() == 1:
+                if mnk_s < (1 << 19) or (not half_tile and mnk_s < (1 << 20)):
+                    small_gemm(c, a, b)
+                    return
+            elif not half_tile and m >= 16 and k >= 8 and padded < (3 << (18 + F64)):
+                if mnk_s < (1 << 19):
+                    if pool_is_warm():
+                        small_rows_gemm(c, a, b)
+                    else:
+                        small_gemm(c, a, b)
+                    return
+                if m >= 32 and k <= 256 and pool_warm_peek():
+                    small_rows_gemm(c, a, b)
+                    return
+
+        # 2-32 rows of f32 or f64 over a B past the L2: the call runs at the
+        # speed B streams in, and reading B in row order brought it in 1.1-3x
+        # faster than the column panels of the routes below
+        # (matmul/rowstream.mojo).
         if not on_amx and row_stream_ok[dtype](m, n, k):
             row_stream_gemm(c, a, b)
             return
@@ -2245,6 +2302,16 @@ def matmul_dispatch[
             ):
                 nopack_ncols_gemm[dtype, 8, 3, FAST=FAST](c, a, b)
                 return
+            # 7-15 rows from 7 vectors of columns that the split above leaves
+            # out: f32 7x158x216 and 10x247x144 1.8x, f64 12x124x108 1.7x. f32
+            # 12x124x108 lost (0.77x), so it starts at 3 * 2^16 (f64 3 * 2^15).
+            comptime if CompilationTarget.has_avx512f() and not WIDEN:
+                if (
+                    7 <= m < 16 and n >= 7 * NELTS and mnk >= (3 << (16 - SH))
+                    and small_sweep_ok[dtype](m, n, k)
+                ):
+                    small_cols_gemm(c, a, b)
+                    return
             if m >= 16 and mnk >= (3 << (17 - SH)):
                 nopack_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
                 return
@@ -2371,6 +2438,13 @@ def matmul_dispatch[
             else:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
         else:
+            comptime if (
+                (dtype == DType.float32 or dtype == DType.float64)
+                and CompilationTarget.has_avx512f()
+            ):
+                if small_sweep_ok[dtype](m, n, k):
+                    small_gemm(c, a, b)
+                    return
             serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
     elif m == 1:
         decode_gemv[FAST=FAST](c, a, b)
