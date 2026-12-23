@@ -2464,3 +2464,27 @@ until B is far past the L2 (32x797x2834 0.88x). Up to a B the
 cores' L2s hold together, each core keeps its slice in its own L2 and the
 column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.
+
+## Small f32 and f64 products: even tiles, picked per call
+
+The serial 6 x 2-vector kernel and the no-pack splits run one tile shape and
+leave a short last row block and a narrow last column tile. 10 rows run as 6 +
+4 and the 4-row block does 8 FMAs per K step where 24 fit in flight. matmul/
+smalltile.mojo cuts M into even row blocks and N into even column tiles, and
+picks 6 x 4, 9 x 3 or 14 x 2 by a count of cycles (`_sweep_cost`). The two tall
+tiles work because of the pointer-walking tile of matmul/walktile.mojo.
+Addressed as row * stride they spill, which is why they lost in earlier trials.
+
+Emerald Rapids VM, separate processes against main in random order, random
+shapes of 2^6 to 2^21 multiply-adds, plus an A/A copy of main:
+
+| | f32 | f64 |
+|---|---|---|
+| 1 core, in a loop | median 1.13x, best 1.5x | median 1.08x, best 1.5x |
+| 4 cores, in a loop | median 1.11x | median 1.05x |
+| 4 cores, right after an f32 300^3 | median 1.10x | median 1.13x |
+| 4 cores, 2 ms idle before each call | median 1.22x | median 1.12x |
+
+What did not work: sweeping one row block across all of N for a short K (0.8-1.0x
+of the column walk except on a 2 MB C), and the cost model on calls of up to 9
+rows, where its divisions cost 30-40 ns of a 90 ns call.
