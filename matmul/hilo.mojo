@@ -27,6 +27,11 @@ split instead:
     (`_grid`), since splitting costs about as much per tile as three to
     four tile products and is repeated by every worker that shares the
     rows or the columns.
+  * A worker that is done with its rows takes over blocks from the others on
+    its columns. On a shared VM a core can run at half speed for seconds
+    (another tenant on its sibling thread), and fixed ranges then wait for it:
+    in such a phase 597x450x140 read 0.78x of the f16 routes before this
+    kernel with fixed ranges and 1.16x with this.
 
 A pair of parts sharing Ah cannot treat inf and NaN: inf * lo with lo = 0 is
 NaN. The split keeps the largest exponent it saw, and when an operand holds
@@ -48,6 +53,7 @@ from matmul.fork_join import amx_stamp, fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
+from std.atomic import Atomic
 from std.math import ceildiv
 from std.memory import bitcast
 from std.sys import CompilationTarget, num_physical_cores
@@ -317,6 +323,27 @@ struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
 
 
 @always_inline
+def _claim(
+    ctr: Pointer[Int64, MutUntrackedOrigin], wi: Int, gm: Int, gn: Int,
+    wj: Int, mb: Int, steal: Bool,
+) -> Int:
+    """The next 32-row block for the worker in grid row `wi`: one of its own
+    range, then, when `steal`, one left in the range of another worker on
+    the same columns. -1 when none is left. Each worker's range has its own
+    counter line (8 words) at `ctr`."""
+    for d in range(gm if steal else 1):
+        var v = (wi + d) % gm
+        var cell = ctr + 8 * (v * gn + wj)
+        var end = ((v + 1) * mb) // gm
+        if Int(cell[0]) >= end:
+            continue
+        var got = Int(cell.unsafe_bitcast[Atomic[Int64]]()[].fetch_add(1))
+        if got < end:
+            return got
+    return -1
+
+
+@always_inline
 def _kernel[
     R: Int, N: Int, NT: Bool, a_org: ImmOrigin, b_org: ImmOrigin, s_org: MutOrigin,
     sc_org: MutOrigin, sa_org: ImmOrigin, sb_org: ImmOrigin,
@@ -425,13 +452,22 @@ def _worker[
     a_org: ImmOrigin, b_org: ImmOrigin, c_org: MutOrigin
 ](
     c: Tile[_F16, c_org], a: Tile[_F16, a_org], b: Tile[_F16, b_org],
-    i0: Int, i1: Int, j0: Int, j1: Int, steps_b: Int, steps_a: Int, group: Int,
+    wi: Int, gm: Int, wj: Int, gn: Int, steps_b: Int, steps_a: Int, group: Int,
     buf: Pointer[UInt8, MutUntrackedOrigin], cu: Int, au: Int, bside: Bool,
+    ctrs: Pointer[Int64, MutUntrackedOrigin],
 ) -> Bool:
-    """C[i0:i1, j0:j1] = A[i0:i1] * B[:, j0:j1]. Returns whether every
-    operand value it split was finite."""
-    if i0 >= i1 or j0 >= j1:
+    """The work of grid cell (wi, wj): its columns of C, for its own rows and
+    those it takes over from the other workers of its column range. Returns
+    whether every operand value it split was finite."""
+    var m = a.rows
+    var mb = ceildiv(m, 32)
+    var nb = ceildiv(b.cols, 32)
+    var i0 = 32 * ((wi * mb) // gm)
+    var j0 = 32 * ((wj * nb) // gn)
+    var j1 = min(b.cols, 32 * (((wj + 1) * nb) // gn))
+    if j0 >= j1:
         return True
+    var ctr = ctrs
     var k = a.cols
     var panel = steps_b * _STEP + _SKEW
     var ablk = steps_a * _STEP + _SKEW
@@ -462,9 +498,15 @@ def _worker[
             if more and bside:
                 side.set_b(nj, min(32 * group, j1 - nj), nk, min(kc, k - nk), panel, nb)
             var aw = 0
-            side.set_a(i0, min(32, i1 - i0), k0, min(ka, kreal), buf)
-            for i in range(i0, i1, 32):
-                var rows = min(32, i1 - i)
+            # Every group and B chunk hands out the rows anew. Rows whose
+            # accumulators wait for the next chunk stay with their worker.
+            var next = _claim(ctr, wi, gm, gn, wj, mb, not keep)
+            if next >= 0:
+                side.set_a(32 * next, min(32, m - 32 * next), k0, min(ka, kreal), buf)
+            while next >= 0:
+                var i = 32 * next
+                var rows = min(32, m - i)
+                next = _claim(ctr, wi, gm, gn, wj, mb, not keep)
                 for kk in range(k0, k0 + kreal, ka):
                     var kr = min(ka, k0 + kreal - kk)
                     var steps = ceildiv(kr, 32)
@@ -476,8 +518,8 @@ def _worker[
                     aw = 1 - aw
                     if kk + kr < k0 + kreal:
                         side.set_a(i, rows, kk + kr, min(ka, k0 + kreal - kk - kr), buf + aw * ablk)
-                    elif i + 32 < i1:
-                        side.set_a(i + 32, min(32, i1 - i - 32), k0, min(ka, kreal), buf + aw * ablk)
+                    elif next >= 0:
+                        side.set_a(32 * next, min(32, m - 32 * next), k0, min(ka, kreal), buf + aw * ablk)
                     var last = kk + kr >= k
                     var row_sc = sc + (((i - i0) // 32) * group) * 1024 if keep else sc
                     for t in range(tiles):
@@ -504,6 +546,7 @@ def _worker[
                             else:
                                 _store_c(c, acc.as_imm(), i, jg + 32 * t, rows, w)
             side.finish_c()
+            ctr = ctr + 8 * gm * gn
             if more and not bside:
                 side.set_b(nj, min(32 * group, j1 - nj), nk, min(kc, k - nk), panel, nb)
     _amx_release()
@@ -536,21 +579,25 @@ def hilo_gemm_grid(
     )
     # Page-aligned, and one page of gap between the workers.
     per = (per + 8191) & ~4095
-    var ws = Scratch(per * gm * gn + 64 * gm * gn + 4096, huge=True)
+    # After the workers' buffers: a flag line per worker, then per B group and
+    # chunk a line per worker that counts its row blocks handed out.
+    var rounds = ceildiv(ceildiv(nb, gn), group) * ceildiv(a.cols, 32 * steps_b)
+    var ws = Scratch(per * gm * gn + 64 * gm * gn * (1 + rounds) + 4096, huge=True)
     var base = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=(Int(ws.ptr) + 4095) & ~4095)
     var bad = base + per * gm * gn
+    var ctrs = (bad + 64 * gm * gn).unsafe_bitcast[Int64]()
+    for r in range(rounds):
+        for w in range(gm * gn):
+            (ctrs + 8 * (r * gm * gn + w))[0] = Int64(((w // gn) * mb) // gm)
     var cv = c.noalias_view()
     var av = a.noalias_view()
     var bv = b.noalias_view()
 
-    def work(w: Int) {imm cv, imm av, imm bv, imm m, imm n, imm mb, imm nb, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm bside}:
-        var wi = w // gn
-        var wj = w % gn
+    def work(w: Int) {imm cv, imm av, imm bv, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm bside, imm ctrs}:
         var ok = _worker(
             cv, av, bv,
-            32 * ((wi * mb) // gm), min(m, 32 * (((wi + 1) * mb) // gm)),
-            32 * ((wj * nb) // gn), min(n, 32 * (((wj + 1) * nb) // gn)),
-            steps_b, steps_a, group, base + w * per, cu, au, bside,
+            w // gn, gm, w % gn, gn, steps_b, steps_a, group, base + w * per,
+            cu, au, bside, ctrs,
         )
         (bad + 64 * w)[0] = 0 if ok else 1
 
@@ -606,8 +653,8 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     """The shapes `f16_hilo_gemm` takes (the dispatch also needs a warm pool
     under 2^27). Emerald Rapids, 4 cores, one process per call shape, samples
     from phases where all four cores ran at full speed; against the f16
-    routes before it, 60 random shapes read 1.52x (median) with none under
-    0.97x: 118x544x1076 2.2x, 155x1633x300 2.1x, 1867x57x1800 1.7x,
+    routes before it, 26 benchmark shapes read 1.80x (median) and 60 random
+    shapes 1.52x (with fixed row ranges), none slower: 118x544x1076 2.2x, 155x1633x300 2.1x, 1867x57x1800 1.7x,
     163x429x350 1.6x, 493x757x721 1.6x, 1310x1873x217 1.4x, 362x173x53 1.2x.
     Right after an f32 300^3 call 1.0-1.8x, cold level; an f32 128^3 call
     right after a small one of these reads 0.80-0.9x (the FMA code follows
