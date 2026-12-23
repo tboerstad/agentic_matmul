@@ -78,11 +78,12 @@ of B and calls `matmul_dispatch`.
 
 An f16 weight works the same way. On AMX-BF16 parts without AMX-FP16 (Sapphire and
 Emerald Rapids) `pack_b` packs the exact hi/lo bf16 split of B once, and
-`matmul_prepacked` runs the hi/lo tile sweep on it (bit-identical to the in-call
-split) from 16 rows: 1.05-2.3x `matmul_dispatch` on the 4-core Emerald Rapids VM
-(96x11008x2048 1.91x, 128x300x1000 2.34x, 24x4096x1024 2.06x, 256x2048x2048 1.61x,
-1024^3 1.05x). Fewer rows and small N and K stay on `matmul_dispatch`. On AMX-FP16
-builds an f16 `pack_b` only keeps a plain copy for now.
+`matmul_prepacked` sweeps it with the bf16 tiles for few rows (24x4096x1024 2.06x
+`matmul_dispatch` on the 4-core Emerald Rapids VM) and in calls spaced too far apart to
+keep the thread pool warm. From about 60 rows a warm `matmul_prepacked` runs
+`matmul_dispatch` on a plain copy: its f16 kernel (`matmul/hilo.mojo`) is faster even with
+the split and pack in the call. On AMX-FP16 builds an f16 `pack_b` only keeps a plain copy
+for now.
 
 On 16-register x86 CPUs (AVX2/FMA without AVX-512F), `matmul_dispatch` switches
 via `_IS_16_REG` to 12-accumulator zero-spill tiles (`4 x 3*NELTS` and

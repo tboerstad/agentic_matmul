@@ -76,7 +76,8 @@ The code targets Mojo 1.4.0 (it was ported from 1.0.0b3 in December 2026).
   `-I .` so the package resolves: `mojo -I . bench/focus.mojo`
 - After a kernel change, gate correctness with `mojo -I . tests/test_dispatch.mojo`
   (all f64 dispatch branches and edge cases) and
-  `mojo -I . tests/test_dtypes.mojo` (f32/bf16 routes, incl. AMX shapes)
+  `mojo -I . tests/test_dtypes.mojo` (f32/bf16 routes, incl. AMX shapes), and
+  `mojo -I . tests/test_hilo.mojo` for the f16 kernel on bf16 AMX tiles
 
 ## Judging a perf change (read before you claim a win or a loss)
 

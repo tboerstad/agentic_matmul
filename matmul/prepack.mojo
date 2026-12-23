@@ -51,6 +51,7 @@ from matmul.amx import (
     amx_usable,
 )
 from matmul.dispatch import matmul_dispatch
+from matmul.hilo import f16_hilo_gemm_ok
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from std.ffi import external_call
@@ -196,7 +197,14 @@ def matmul_prepacked[
     comptime if dtype == _F16:
         # The hi/lo sweep over the prepacked virtual B, as
         # `amx_f16_hilo_gemm` runs it with B packed in the call.
-        if _f16_hilo_pre_ok(m, n, k):
+        # `matmul_dispatch` has a faster kernel for most of these shapes,
+        # even with its in-call pack (`f16_hilo_gemm`; against this sweep:
+        # 256x512x256 1.6x, 1024^3 and 128x300x1000 1.6-1.7x, 256x2048x2048
+        # 1.5x, 96x11008x2048 1.2x, 128x1024x512 1.05x).
+        if _f16_hilo_pre_ok(m, n, k) and not (
+            f16_hilo_gemm_ok(m, n, k)
+            and (m * n * k >= (1 << 27) or pool_warm_peek())
+        ):
             var g = _amx_geometry(pb.kc_len)
             amx_bf16_gemm_geo(c, a, pb.stub, g[0], g[1], g[2], 0, pre=Int(pb.buf))
         else:
