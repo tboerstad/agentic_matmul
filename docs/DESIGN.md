@@ -2445,10 +2445,13 @@ of A. Addressed as row * stride, the same tile spills row addresses.
 Emerald Rapids VM, 4 cores, separate processes against main in random order,
 random shapes inside the gate:
 
-| cores | shapes | f32 | f64 |
+| cores | shapes per dtype | f32 | f64 |
 |---|---|---|---|
-| 4 | 19 (f32), 19 (f64) | 1.10-1.72x | 1.06-2.05x |
-| 1 | 18 (f32), 18 (f64) | 1.01-2.14x | 1.01-1.85x |
+| 4 | 21, B of 6-24 MB | 0.96-5.4x, median 1.2x | 1.07-4.5x, median 1.4x |
+| 1 | 18, B from 4 MB | 1.01-2.14x | 1.01-1.85x |
+
+Narrow N over a very deep K gained most, since the panels there fell to 10-50
+GFLOPS: f32 10x14x525436 8.0x, 18x61x81280 4.5x, f64 23x32x61179 3.3x.
 
 10x2847x2721 went from 31% to 44% of the FMA peak in f32 on 4 cores (20% to
 43% on one). Reading B alone, with no arithmetic, takes a large part of the
@@ -2457,5 +2460,7 @@ and software prefetch did not make the two overlap.
 
 What bounds the gate (`row_stream_ok`): a wide N over a short K spends its time
 adding the partials (18x8346x497 0.84x), and past 20 rows the other routes hold
-until B is far past the L2 (32x797x2834 0.88x). A split of N instead of K lost
+until B is far past the L2 (32x797x2834 0.88x). Up to a B the
+cores' L2s hold together, each core keeps its slice in its own L2 and the
+column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.

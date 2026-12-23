@@ -39,18 +39,24 @@ comptime _NV = 3
 
 def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Whether `row_stream_gemm` beats the other few-row routes. Measured on
-    an Emerald Rapids VM (2 MB L2) against them in one process, 260 random
-    shapes in f32 and f64 with 2-48 rows and a B of 2-200 MB, and written
-    here in units of the L2.
+    an Emerald Rapids VM (4 cores, 2 MB of L2 each) against them in one
+    process, 270 random shapes in f32 and f64 with 2-48 rows and a B of 2-200
+    MB, and written here in units of the L2 and the core count.
 
     One core: B from two L2 (4 MB) up to 24 rows, median 1.29x. With 25-32
     rows the other routes hold until B is far past the L2 (27x5759x510 0.83x,
     29x323x6138 0.81x, against 28x3649x2251 1.48x, 32x3554x2607 1.56x).
 
-    Several cores: B from four L2 up to 20 rows (two L2 up to 8 rows), while N
-    is at most 8 K. A wide N with a short K spends its time adding up the
-    partial Cs (18x8346x497 0.84x, 18x6262x212 0.83x, 12x14876x230 0.85x).
-    21-32 rows from K = 4000 and eight L2 (27x8796x5296 1.23x,
+    Several cores: up to 20 rows once B is past the cores' L2s together (8 MB).
+    Below that each core keeps its slice in its own L2 from call to call and
+    the K split over column panels holds, though up to 8 rows with N from 256
+    this route wins from 6 MB (6x310x5787 1.85x; 4x97x16751 at 6 MB 0.75x,
+    6x1046x1066 at 4 MB 0.79x).
+    N stays at or below 8 K on 4 cores (4 K past 12 rows): a wide N over a
+    short K spends its time adding up the partial Cs (20x3430x619 0.92x,
+    18x8346x497 0.84x, 12x14876x230 0.85x). That cost grows with the cores and
+    shrinks with each one's share of K, so the bound scales with the core
+    count. 21-32 rows need K = 4000 and 16 MB (27x8796x5296 1.23x,
     24x3882x4354 1.45x; 28x616x4196 0.95x, 32x797x2834 0.88x)."""
     if m < 2 or m > 32:
         return False
@@ -61,11 +67,17 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     # Every shape below needs at least this much B.
     if b_bytes < 2 * l2:
         return False
-    if num_physical_cores() == 1:
+    var cores = num_physical_cores()
+    if cores == 1:
         return k >= 200 and (m <= 24 or (b_bytes >= 12 * l2 and k >= 1024))
+    if n < 4 or k < 64 * cores or n * cores > (32 if m <= 12 else 16) * k:
+        return False
+    var all_l2 = cores * l2
     if m <= 20:
-        return n <= 8 * k and (m <= 8 or b_bytes >= 4 * l2)
-    return k >= 4000 and b_bytes >= 8 * l2
+        return b_bytes >= all_l2 or (
+            m <= 8 and n >= 256 and 4 * b_bytes >= 3 * all_l2
+        )
+    return k >= 1000 * cores and b_bytes >= 2 * all_l2
 
 
 @no_inline

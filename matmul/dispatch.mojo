@@ -1282,11 +1282,15 @@ def matmul_dispatch[
     # 2-32 rows of f32 or f64 over a B past the L2: the call runs at the speed
     # B streams in, and reading B in row order brought it in 1.1-3x faster
     # than the column panels of the routes below (matmul/rowstream.mojo).
+    # Under FAST the f32 shapes that run on AMX tiles stay there.
     comptime if (
         (dtype == DType.float32 or dtype == DType.float64)
         and CompilationTarget.has_avx512f()
     ):
-        if row_stream_ok[dtype](m, n, k):
+        var on_amx = False
+        comptime if precision == Precision.FAST and dtype == DType.float32:
+            on_amx = amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
+        if not on_amx and row_stream_ok[dtype](m, n, k):
             row_stream_gemm(c, a, b)
             return
 
