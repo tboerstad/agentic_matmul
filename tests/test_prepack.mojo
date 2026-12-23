@@ -8,6 +8,7 @@
 #   * a shape mismatch raises.
 # Run from the repo root: mojo run -I . tests/test_prepack.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok
 from matmul.amx import amx_f16_hilo_gemm, amx_bf16_gemm, amx_bf16_ksplit_few, amx_few_rows_ks, amx_usable
 from matmul.fork_join import pool_warm_peek
 from std.math import abs
@@ -157,13 +158,21 @@ def check16(m: Int, n: Int, k: Int) raises:
         amx_f16_hilo_gemm(c2, a, b)
     else:
         matmul_dispatch(c2, a, b)
+    # A warm pool sends the shapes of `f16_hilo_gemm_ok` to that kernel
+    # instead (through `matmul_dispatch`), so there either route's bits are
+    # right, but not a mix of them.
+    var c3 = Matrix[H](m, n)
+    var own = pb.hilo and f16_hilo_gemm_ok(m, n, k) and f16_hilo_gemm(c3, a, b)
     if True:
         var diff = 0
+        var diff3 = 0
         for i in range(m):
             for j in range(n):
                 if c[i, j] != c2[i, j]:
                     diff += 1
-        if diff > 0:
+                if c[i, j] != c3[i, j]:
+                    diff3 += 1
+        if diff > 0 and not (own and diff3 == 0):
             raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from its plain route in " + String(diff) + " elements")
 
 

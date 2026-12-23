@@ -2,7 +2,10 @@
 
 ACCURATE (the default) keeps every dtype at torch's default precision: f64
 and f32 compute in their own dtype, f16 and bf16 accumulate in f32 (as torch
-and MKL do). FAST trades accuracy for speed where the hardware allows it:
+and MKL do). On AMX-BF16 parts without AMX-FP16 the f16 products themselves
+are three exact bf16 ones (matmul/hilo.mojo); what is left out is at most
+2^-16 of sum |a||b| per element, seen only where the products cancel. FAST
+trades accuracy for speed where the hardware allows it:
 
   * f32 on an AMX part runs through the bf16 tiles (inputs rounded to bf16,
     f32 accumulation), like torch.set_float32_matmul_precision("medium").

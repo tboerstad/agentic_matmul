@@ -24,6 +24,7 @@ from matmul.cpu_cache import l2_cache_size
 from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_is_warm, pool_warm_peek
 from matmul.gemv import decode_gemv
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
 from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
@@ -1456,6 +1457,22 @@ def matmul_dispatch[
     # two bf16 parts and the sweep runs three bf16 products over K
     # (`amx_f16_hilo_gemm`).
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
+        # `f16_hilo_gemm` is a kernel written for the split and takes nearly
+        # all of these shapes and many smaller ones. It declines operands
+        # with an inf or a NaN, which the sweep below handles. The warm-pool
+        # question only peeks: the routes below ask it themselves.
+        if (
+            CompilationTarget.has_intel_amx()
+            and f16_hilo_gemm_ok(m, n, k)
+            and amx_bf16_usable()
+            and (m * n * k >= (1 << 27) or num_physical_cores() == 1 or pool_warm_peek())
+            and f16_hilo_gemm(
+                rebind[Matrix[DType.float16]](c),
+                rebind[Matrix[DType.float16]](a),
+                rebind[Matrix[DType.float16]](b),
+            )
+        ):
+            return
         if f16_hilo_ok(m, n, k) and amx_bf16_usable() and (m * n * k >= (1 << 27) or pool_is_warm()):
             amx_f16_hilo_gemm(rebind[Matrix[DType.float16]](c), rebind[Matrix[DType.float16]](a), rebind[Matrix[DType.float16]](b))
             return
