@@ -40,6 +40,7 @@ from matmul.packed import (
     packed_ksplit_gemm,
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
+from matmul.rowstream import row_stream_gemm, row_stream_ok
 from matmul.static_slots import SLOT_CORES, static_slots
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -1219,6 +1220,8 @@ def matmul_dispatch[
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
+        M in 2..32, big B        row_stream_gemm  f32/f64 on AVX-512: B read in
+                                               row order, K split over the cores
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
         small box  M>=N, B fits L2 _small_box  no-pack (square-ish machinery
@@ -1276,6 +1279,21 @@ def matmul_dispatch[
     if n == 1 and m > 1 and k >= 32:
         rowdot_gemm(c, a, b)
         return
+
+    # 2-32 rows of f32 or f64 over a B past the L2: the call runs at the speed
+    # B streams in, and reading B in row order brought it in 1.1-3x faster
+    # than the column panels of the routes below (matmul/rowstream.mojo).
+    # Under FAST the f32 shapes that run on AMX tiles stay there.
+    comptime if (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and CompilationTarget.has_avx512f()
+    ):
+        var on_amx = False
+        comptime if precision == Precision.FAST and dtype == DType.float32:
+            on_amx = amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
+        if not on_amx and row_stream_ok[dtype](m, n, k):
+            row_stream_gemm(c, a, b)
+            return
 
     # bf16 with under 32 rows and K up to 128 below 2^22, the band where AMX
     # runs on one core: the column split's four cores ran 1.8-3.3x faster
