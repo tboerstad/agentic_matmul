@@ -2423,3 +2423,39 @@ rows, N 40-200, K 1500-12000: f32 678x98x10931 3.44x, 757x92x8601 3.00x,
 225x87x11011 1.99x, 1814x107x7637 1.88x, 150x145x5998 1.80x. Nothing on the
 route lost; three f32 flags off the route (149x58x8817, 195x53x4687,
 150x145x5998) read 1.00-1.02 on 14 rounds.
+
+## Few rows over a B past the L2: read B in row order
+
+With 2 to about 32 rows, each element of B feeds a handful of multiply-adds,
+so the call runs at the speed B arrives. The packed and K-split kernels sweep
+B in panels a few vectors wide and hundreds of rows deep. Every K step jumps a
+whole row ahead, and one core of an Emerald Rapids VM took in 10-15 GB/s that
+way.
+
+`row_stream_gemm` (matmul/rowstream.mojo) takes 24 rows of B at a time and
+moves along them with a tile of 9 rows x 3 vectors, so the core sees 24
+sequential streams and prefetches 384 bytes ahead on each. C is loaded and
+stored once per 24 K steps from a block of columns that stays in L2. On several
+cores K is split, each core fills a private partial C, and the cores add the
+partials up a band of columns each.
+
+The 9 x 3 tile (matmul/walktile.mojo) keeps one moving pointer per three rows
+of A. Addressed as row * stride, the same tile spills row addresses.
+
+Emerald Rapids VM, 4 cores, separate processes against main in random order,
+random shapes inside the gate:
+
+| cores | shapes | f32 | f64 |
+|---|---|---|---|
+| 4 | 19 (f32), 19 (f64) | 1.10-1.72x | 1.06-2.05x |
+| 1 | 18 (f32), 18 (f64) | 1.01-2.14x | 1.01-1.85x |
+
+10x2847x2721 went from 31% to 44% of the FMA peak in f32 on 4 cores (20% to
+43% on one). Reading B alone, with no arithmetic, takes a large part of the
+rest: the kernel is close to the time to stream B plus the time to compute,
+and software prefetch did not make the two overlap.
+
+What bounds the gate (`row_stream_ok`): a wide N over a short K spends its time
+adding the partials (18x8346x497 0.84x), and past 20 rows the other routes hold
+until B is far past the L2 (32x797x2834 0.88x). A split of N instead of K lost
+nearly everywhere: each core then reads short pieces of every row.

@@ -141,6 +141,8 @@ matmul/           the library (a Mojo package)
   microkernel.mojo  RegisterTile, operand loaders, the three micro-kernels
   packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
   gemv.mojo         decode_gemv (M = 1)
+  rowstream.mojo    few rows over a B past the L2, read in row order (f32, f64)
+  walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
   prepack.mojo      pack_b / matmul_prepacked: a bf16 or f16 B packed once for AMX
@@ -474,6 +476,7 @@ mojo -I . bench/focus.mojo --quick       # fast single-epoch sanity check (NOT f
 python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
 bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
+mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
 mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route and dtype, f16 overflow check

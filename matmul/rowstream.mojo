@@ -1,0 +1,185 @@
+"""Few rows of A over a B that lives in L3 or DRAM (f32 and f64, AVX-512).
+
+With M of 2 to about 32, each B element feeds only M multiply-adds, so the
+call runs at the speed B arrives. The packed and K-split kernels sweep B in
+column panels a few vectors wide and hundreds of rows deep: every K step
+jumps a whole row of B ahead, which the hardware prefetchers follow poorly
+(10-15 GB/s on one core of an Emerald Rapids VM).
+
+This kernel reads B the way it is stored. It takes `_KC` rows of B at a time
+and moves along them, a tile of 9 rows x 3 vectors at a step, so the core sees
+`_KC` sequential streams, within what the L2 streamer tracks (32), with
+a software prefetch a few lines ahead on each. C is loaded and stored once per
+`_KC` steps, from a block of columns that stays in L2.
+
+On several cores K is split: each core streams its own rows of B into a private
+partial C, and the cores then add the partials up, a band of columns each.
+"""
+
+from matmul.cpu_cache import l2_cache_size
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from matmul.walktile import WalkPtr, walk_block
+from matmul.workspace import Scratch
+from std.math import ceildiv
+from std.sys import num_physical_cores, simd_width_of, size_of
+from std.sys.intrinsics import masked_store
+
+
+# Rows of B read side by side.
+comptime _KC = 24
+# How far ahead of the tile each B row is prefetched.
+comptime _AHEAD_BYTES = 384
+# The C block (M rows x a run of columns) kept in L2 across the K steps.
+comptime _C_BLOCK_BYTES = 512 << 10
+# The register tile: rows x vectors.
+comptime _MR = 9
+comptime _NV = 3
+
+
+def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether `row_stream_gemm` beats the other few-row routes. Measured on
+    an Emerald Rapids VM (2 MB L2) against them in one process, 260 random
+    shapes in f32 and f64 with 2-48 rows and a B of 2-200 MB, and written
+    here in units of the L2.
+
+    One core: B from two L2 (4 MB) up to 24 rows, median 1.29x. With 25-32
+    rows the other routes hold until B is far past the L2 (27x5759x510 0.83x,
+    29x323x6138 0.81x, against 28x3649x2251 1.48x, 32x3554x2607 1.56x).
+
+    Several cores: B from four L2 up to 20 rows (two L2 up to 8 rows), while N
+    is at most 8 K. A wide N with a short K spends its time adding up the
+    partial Cs (18x8346x497 0.84x, 18x6262x212 0.83x, 12x14876x230 0.85x).
+    21-32 rows from K = 4000 and eight L2 (27x8796x5296 1.23x,
+    24x3882x4354 1.45x; 28x616x4196 0.95x, 32x797x2834 0.88x)."""
+    if m < 2 or m > 32:
+        return False
+    var l2 = l2_cache_size()
+    if l2 <= 0:
+        return False
+    var b_bytes = k * n * size_of[Scalar[dtype]]()
+    # Every shape below needs at least this much B.
+    if b_bytes < 2 * l2:
+        return False
+    if num_physical_cores() == 1:
+        return k >= 200 and (m <= 24 or (b_bytes >= 12 * l2 and k >= 1024))
+    if m <= 20:
+        return n <= 8 * k and (m <= 8 or b_bytes >= 4 * l2)
+    return k >= 4000 and b_bytes >= 8 * l2
+
+
+@no_inline
+def _stream_slice[
+    dtype: DType
+](
+    c: WalkPtr[dtype], ldc: Int,
+    a: WalkPtr[dtype], lda: Int,
+    b: WalkPtr[dtype], ldb: Int,
+    m: Int, n: Int, k: Int,
+):
+    """C = A * B for one core, M cut into even row blocks."""
+    comptime W = simd_width_of[dtype]()
+    comptime NR = _NV * W
+    comptime ELEM = size_of[Scalar[dtype]]()
+    comptime AHEAD = _AHEAD_BYTES // ELEM
+    var blocks = ceildiv(m, _MR)
+    var base = m // blocks
+    var extra = m - base * blocks
+    var c_cols = max(NR, _C_BLOCK_BYTES // (m * ELEM) // NR * NR)
+    for j0 in range(0, n, c_cols):
+        var j1 = min(n, j0 + c_cols)
+        for p0 in range(0, k, _KC):
+            var kc = min(_KC, k - p0)
+            var j = j0
+            while j < j1:
+                var cols = min(NR, j1 - j)
+                var vecs = ceildiv(cols, W)
+                var tail = cols - (vecs - 1) * W
+                var bt = b + (p0 * ldb + j)
+                comptime for v in range(1, _NV + 1):
+                    if vecs == v:
+                        var i = 0
+                        for x in range(blocks):
+                            var rows = base + (1 if x < extra else 0)
+                            var ct = c + (i * ldc + j)
+                            var at = a + (i * lda + p0)
+                            # The first block brings B in, so it alone
+                            # prefetches; the first K rows start C.
+                            if x == 0:
+                                if p0 == 0:
+                                    walk_block[dtype, _MR, v, False, True](
+                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, AHEAD
+                                    )
+                                else:
+                                    walk_block[dtype, _MR, v, True, True](
+                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, AHEAD
+                                    )
+                            elif p0 == 0:
+                                walk_block[dtype, _MR, v](
+                                    ct, ldc, at, lda, bt, ldb, kc, rows, tail
+                                )
+                            else:
+                                walk_block[dtype, _MR, v, True](
+                                    ct, ldc, at, lda, bt, ldb, kc, rows, tail
+                                )
+                            i += rows
+                j += cols
+
+
+def row_stream_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B, B streamed in row order (see the module docstring)."""
+    comptime W = simd_width_of[dtype]()
+    comptime ELEM = size_of[Scalar[dtype]]()
+    var cp = WalkPtr[dtype](unsafe_from_address=Int(c.data.unsafe_ptr()))
+    var ap = WalkPtr[dtype](unsafe_from_address=Int(a.data.unsafe_ptr()))
+    var bp = WalkPtr[dtype](unsafe_from_address=Int(b.data.unsafe_ptr()))
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    # K goes out in whole groups of _KC rows, and every worker gets one: a
+    # worker with no rows would leave its partial C unwritten.
+    var groups = ceildiv(k, _KC)
+    var nw = min(num_physical_cores(), groups)
+    if nw <= 1:
+        _stream_slice[dtype](cp, n, ap, k, bp, n, m, n, k)
+        return
+
+    # The partials: line-aligned rows, and a gap between workers that keeps
+    # their buffers off the same 4 KB offsets.
+    var ldp = ceildiv(n, W) * W
+    var per = ceildiv(m * ldp * ELEM + 4096 + 256, 128) * 128 // ELEM
+    var scratch = Scratch(nw * per * ELEM)
+    var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
+
+    def stream(wid: Int) {imm ap, imm bp, imm parts, imm m, imm n, imm k, imm nw, imm groups, imm per, imm ldp}:
+        var k0 = (wid * groups // nw) * _KC
+        var k1 = min(k, ((wid + 1) * groups // nw) * _KC)
+        _stream_slice[dtype](
+            parts + wid * per, ldp, ap + k0, k, bp + k0 * n, n, m, n, k1 - k0
+        )
+
+    fork_join(stream, nw)
+
+    def reduce(wid: Int) {imm cp, imm parts, imm m, imm n, imm nw, imm per, imm ldp}:
+        var vecs = ldp // W
+        var j0 = (wid * vecs // nw) * W
+        var j1 = ((wid + 1) * vecs // nw) * W
+        var lane = SIMD[DType.int32, W]()
+        comptime for e in range(W):
+            lane[e] = Int32(e)
+        var last = lane.lt(SIMD[DType.int32, W](Int32(n - (ldp - W))))
+        for r in range(m):
+            for j in range(j0, j1, W):
+                var at = parts + (r * ldp + j)
+                var s = at.unsafe_load[width=W]()
+                for q in range(1, nw):
+                    s += (at + q * per).unsafe_load[width=W]()
+                if j + W <= n:
+                    (cp + (r * n + j)).unsafe_store(s)
+                else:
+                    masked_store[W](s, cp + (r * n + j), last)
+
+    fork_join(reduce, nw)
+    scratch.release()
