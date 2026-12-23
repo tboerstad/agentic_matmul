@@ -230,6 +230,14 @@ def pool_warm_peek() -> Bool:
     return perf_counter_ns() - slots[SLOT_LAST_END] < ((spin1 - 1) * 3) // 4
 
 
+def pool_active_within(window_ns: Int) -> Bool:
+    """Whether the pool ran a call, or `pool_is_warm` was last asked, within
+    `window_ns`: the calls come back to back. Not counted as activity."""
+    return pool_warm_peek() and (
+        perf_counter_ns() - static_slots()[SLOT_LAST_END] < window_ns
+    )
+
+
 @no_inline
 def _spin_slot_slow() -> Int:
     """Fill the spin-window slot from the pool's shared state (value + 1)."""

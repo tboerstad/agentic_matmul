@@ -146,6 +146,7 @@ matmul/           the library (a Mojo package)
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
+  bf16rows.mojo     bf16 on AMX tiles for N <= 400, K <= 280: rows split, each worker with its own copy of B
   prepack.mojo      pack_b / matmul_prepacked: a bf16 or f16 B packed once for AMX
   matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on
   tile.mojo         Tile, a zero-cost window into a row-major buffer
