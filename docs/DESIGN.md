@@ -2471,8 +2471,10 @@ The serial 6 x 2-vector kernel and the no-pack splits run one tile shape and
 leave a short last row block and a narrow last column tile. 10 rows run as 6 +
 4 and the 4-row block does 8 FMAs per K step where 24 fit in flight. matmul/
 smalltile.mojo cuts M into even row blocks and N into even column tiles, and
-picks 6 x 4, 9 x 3 or 14 x 2 by a count of cycles (`_sweep_cost`). The two tall
-tiles work because of the pointer-walking tile of matmul/walktile.mojo.
+picks the tile from the shape: 14 x 2 for up to two vectors of columns, 6 x 4
+for four, for up to 6 rows and for a short K, 9 x 3 for the rest. The last row
+block of a 9 x 3 tile prefetches the next tile's columns of B, worth up to 11%
+once B is past the L1 (f64 31x218x153). The two tall tiles work because of the pointer-walking tile of matmul/walktile.mojo.
 Addressed as row * stride they spill, which is why they lost in earlier trials.
 
 Emerald Rapids VM, separate processes against main in random order, random
@@ -2486,5 +2488,6 @@ shapes of 2^6 to 2^21 multiply-adds, plus an A/A copy of main:
 | 4 cores, 2 ms idle before each call | median 1.22x | median 1.12x |
 
 What did not work: sweeping one row block across all of N for a short K (0.8-1.0x
-of the column walk except on a 2 MB C), and the cost model on calls of up to 9
-rows, where its divisions cost 30-40 ns of a 90 ns call.
+of the column walk except on a 2 MB C), and picking the tile with a cost model.
+Its divisions took 60-90 ns of each call, and it chose 14 x 2 on a wide N, where
+that tile won by at most 4% and lost up to 18% to 6 x 4.

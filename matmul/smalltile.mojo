@@ -4,12 +4,13 @@ The no-pack kernels of nopack.mojo run one tile shape per call and leave a
 short last row block and a narrow last column tile. On a product of a few
 microseconds those leftovers are a large part of the work. Here M is cut into
 even row blocks and N into even column tiles, and the tile shape (6 rows x 4
-vectors, 9 x 3 or 14 x 2) is picked per call by counting cycles. The tiles
+vectors, 9 x 3 or 14 x 2) follows from the row and column counts. The tiles
 are the pointer-walking ones of walktile.mojo, which hold 24 to 28
 accumulators without spills.
 
 `small_gemm` runs on the calling thread. `small_rows_gemm` and
-`small_cols_gemm` split M or N into one static band per core.
+`small_cols_gemm` split M or N into one static band per
+worker.
 """
 
 from matmul.fork_join import fork_join
@@ -26,7 +27,7 @@ comptime _HEAD_FLOPS = 80000
 
 @no_inline
 def _even_sweep[
-    dtype: DType, RMAX: Int, VMAX: Int
+    dtype: DType, RMAX: Int, VMAX: Int, PF: Bool = False
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
@@ -34,7 +35,9 @@ def _even_sweep[
     m: Int, n: Int, k: Int,
 ):
     """C = A * B in even column tiles of at most VMAX vectors, each walked down
-    even row blocks of at most RMAX rows."""
+    even row blocks of at most RMAX rows. Under PF the last row block of a tile
+    prefetches the next tile's columns of B, a strided read that the hardware
+    doesn't follow once B is past the L1."""
     comptime W = simd_width_of[dtype]()
     var blocks = ceildiv(m, RMAX)
     var rows = m // blocks
@@ -53,41 +56,18 @@ def _even_sweep[
                 var i = 0
                 for x in range(blocks):
                     var r = rows + (1 if x < more_rows else 0)
-                    walk_block[dtype, RMAX, v](
-                        c + (i * ldc + j), ldc, a + i * lda, lda, b + j, ldb,
-                        k, r, tail,
-                    )
+                    if PF and x == blocks - 1:
+                        walk_block[dtype, RMAX, v, PREFETCH=PF](
+                            c + (i * ldc + j), ldc, a + i * lda, lda, b + j,
+                            ldb, k, r, tail, tv * W,
+                        )
+                    else:
+                        walk_block[dtype, RMAX, v](
+                            c + (i * ldc + j), ldc, a + i * lda, lda, b + j,
+                            ldb, k, r, tail,
+                        )
                     i += r
         j += cols
-
-
-@always_inline
-def _sweep_cost(m: Int, vecs: Int, k: Int, rmax: Int, vmax: Int) -> Int:
-    """Half cycles of `_even_sweep` over `vecs` vectors on tiles of at most
-    rmax x vmax. A K step takes r * v half cycles of FMAs, at least the 4-cycle
-    latency of its dependency chain and at least its r + v loads. B past 32 KB
-    per tile comes from the L2, one extra half cycle a line. Each tile adds
-    its C stores and entry."""
-    var blocks = ceildiv(m, rmax)
-    var rows = m // blocks
-    var more_rows = m - rows * blocks
-    var tiles = ceildiv(vecs, vmax)
-    var width = vecs // tiles
-    var more_vecs = vecs - width * tiles
-
-    @always_inline
-    def tile(r: Int, v: Int) {imm k} -> Int:
-        var step = max(r * v, max(8, r + v))
-        if k * v > 512:
-            step += v
-        return k * step + 40 + 2 * r
-
-    return (
-        (blocks - more_rows) * (tiles - more_vecs) * tile(rows, width)
-        + more_rows * (tiles - more_vecs) * tile(rows + 1, width)
-        + (blocks - more_rows) * more_vecs * tile(rows, width + 1)
-        + more_rows * more_vecs * tile(rows + 1, width + 1)
-    )
 
 
 @no_inline
@@ -99,30 +79,22 @@ def _best_sweep[
     b: WalkPtr[dtype], ldb: Int,
     m: Int, n: Int, k: Int,
 ):
-    """`_even_sweep` on the tile shape with the lowest `_sweep_cost`. Up to 9
-    rows are one row block, whose best tile follows from the row count alone:
-    counting costs a few divisions, 30-40 ns, on calls that can take 90."""
+    """`_even_sweep` on the tile shape that suits the call: 14x2 for up to two
+    vectors of columns, 6x4 for exactly four (9x3 would run them as 2 + 2), for
+    up to 6 rows and for a short K, and 9x3 with its prefetch for the rest.
+
+    Measured in one process on 22 shapes of 13-100 rows per dtype: the
+    prefetch and 9x3 together ran up to 1.11x over 6x4 where B is past the L1
+    (f64 31x218x153 1.11x, 13x269x42 1.08x) and level elsewhere. 14x2 lost up
+    to 18% on a wider N, and a cost model that chose among the three took
+    60-90 ns of each call."""
     var vecs = ceildiv(n, simd_width_of[dtype]())
-    if m <= 6 or (k < 24 and vecs > 2):
-        # A short K is mostly C stores, which the wide tile writes in longer
-        # runs (87x295x14 1.09x, 9x3 1.03x).
-        _even_sweep[dtype, 6, 4](c, ldc, a, lda, b, ldb, m, n, k)
-        return
-    if m <= 9:
-        _even_sweep[dtype, 9, 3](c, ldc, a, lda, b, ldb, m, n, k)
-        return
-    if vecs <= 2:
+    if m > 9 and vecs <= 2:
         _even_sweep[dtype, 14, 2](c, ldc, a, lda, b, ldb, m, n, k)
-        return
-    var tall = _sweep_cost(m, vecs, k, 14, 2)
-    var mid = _sweep_cost(m, vecs, k, 9, 3)
-    var wide = _sweep_cost(m, vecs, k, 6, 4)
-    if wide <= mid and wide <= tall:
+    elif m <= 6 or (k < 24 and vecs > 2) or (m > 9 and vecs == 4):
         _even_sweep[dtype, 6, 4](c, ldc, a, lda, b, ldb, m, n, k)
-    elif mid <= tall:
-        _even_sweep[dtype, 9, 3](c, ldc, a, lda, b, ldb, m, n, k)
     else:
-        _even_sweep[dtype, 14, 2](c, ldc, a, lda, b, ldb, m, n, k)
+        _even_sweep[dtype, 9, 3, PF=True](c, ldc, a, lda, b, ldb, m, n, k)
 
 
 @always_inline
