@@ -697,11 +697,12 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     40M 1.0-2.0x, median 1.3x (139x179x103 1.95x, 57x226x84 1.8x, 524x87x46
     1.6x, 60x96x92 1.4x, 438x56x47 1.5x, 84x290x70 1.5x, 38x78x1015 1.4x).
     Level or behind: under 40 columns at the small end
-    (267x28x76 0.95x, 295x31x81 0.98x);
-    40x40x340 0.92x once."""
+    (267x28x76 0.95x, 295x31x81 0.98x) and
+    under 2048 elements of C (40x40x340 and 33x61x300 0.89x, 46x40x700
+    0.94x)."""
     var work = m * n * k
     return (
-        m >= 28 and n >= 24 and k >= 28 and work >= (1 << 19)
+        m >= 28 and n >= 24 and k >= 28 and m * n >= 2048 and work >= (1 << 19)
         and (n >= 40 or work >= (1 << 20)) and _half_tile_fill(m, n, k) >= 57
     )
 
