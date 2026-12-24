@@ -662,8 +662,9 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     tile code).
 
     From 42 to 59 rows, two row blocks, it needs N from 256, K from 128 and
-    2^22 (85 random shapes in one process with the old routes: median 1.2x,
-    57x443x1437 1.58x, 48x500x500 1.46x, 51x1540x1227 0.93x).
+    2^22 (random shapes against the old routes, separate processes: 1.5x
+    warm, 1.3x right after an f32 300^3 call; 57x443x1437 1.58x, 48x500x500
+    1.46x, 51x1540x1227 1.5x, 44x335x456 level).
     On one core it takes smaller shapes (`_one_core_ok`).
 
     Out: under 3 * 2^20 (140x310x55 and 306x147x50 level), under 2^14
