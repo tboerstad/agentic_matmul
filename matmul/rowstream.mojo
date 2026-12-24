@@ -17,8 +17,9 @@ passes over C cost more than the wait for B, and it takes 72 rows of B.
 On several cores K is split: each core streams its own rows of B into a private
 partial C, and the cores then add the partials up, a band of columns each.
 
-A B that fits in the L2 takes the same walk on one core, 48 rows at a time,
-where the packed and panel kernels leave a gap (`row_stream_l2_ok`).
+A B that fits in the L2 takes the same walk 48 rows at a time, on one core
+where the packed and panel kernels leave a gap (`row_stream_l2_ok`), or with K
+split over the cores when N is narrow and K deep (`row_stream_small_ok`).
 """
 
 from matmul.cpu_cache import l2_cache_size, physical_cores
@@ -39,6 +40,8 @@ comptime _KC_MORE = 72
 # 48 rows beat 24 by 3-8% on most shapes.
 comptime _KC_L2 = 48
 comptime _FEW_ROWS = 32
+# Elements in all the partial Cs below which one core adds them up.
+comptime _MIN_ADD = 8192
 # How far ahead of the tile each B row is prefetched.
 comptime _AHEAD_BYTES = 384
 # The C block (M rows x a run of columns) kept in L2 across the K steps.
@@ -275,6 +278,60 @@ def row_stream_l2_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     return _l2_wide_ok[dtype](m, n, k, b_bytes)
 
 
+def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether to split K over the cores for a B that fits in one core's L2,
+    under few rows and a narrow N (K at least 16 N). The other routes start to
+    split K at a B of about 0.6 L2 and ran most of these on one core.
+
+    Emerald Rapids VM, 4 cores, separate processes against the other routes,
+    grids along the edges and 140 random shapes per mean: f64 2.1x and f32 1.9x
+    in a loop (4x5x6400 to 9x33x900, up to 5x), 1.8x and 2.0x right after an
+    f32 300^3 call. On a cold pool one core does all the parts: 1.0-1.7x under
+    2^19 multiply-adds (f32 at N = 3 0.83-1.1x) and up to 3.7x past it, where
+    the other routes waited for the helpers to wake. A job under about 3 us on
+    one core gains little, hence the floors.
+
+    What lost and stays out: K under 16 N, where adding up the partial Cs
+    weighs in (14x32x360 0.79x), N of 5 or more whole vectors (f64 4x64x1440
+    0.93x, f32 5x96x1800 0.83x, most level), 16 or more rows past one vector of N (f32 23x18x975 0.79x) or past
+    3 * 2^17 multiply-adds (20x3x8187 0.72x after the f32 call), and from 2^19
+    more than 10 rows, where the other routes thread (14x45x1024 0.97x). They
+    do so too for f64 with 5-8 rows and N from 40 (6x50x1000 0.94x). Fewer
+    than 4 cores are unmeasured and keep the other routes."""
+    comptime W = simd_width_of[dtype]()
+    comptime F64 = dtype == DType.float64
+    if m < 2 or m > 64 or n < 3 or n > 9 * W or k < 16 * n:
+        return False
+    var mnk = m * n * k
+    var floor = 3 if F64 or (n < 12 and m <= 24) else 5
+    if mnk < (floor << 15):
+        return False
+    if physical_cores() < 4:
+        return False
+    # From here on the other routes split K themselves.
+    if 5 * k * n * size_of[Scalar[dtype]]() >= 3 * l2_cache_size():
+        return False
+    var ragged = n % W != 0
+    if not ragged and n >= 5 * W:
+        return False
+    if F64 and 5 <= m <= 8 and n >= 5 * W and mnk >= (3 << 16):
+        return False
+    if mnk >= (1 << 19):
+        comptime if F64:
+            return ragged and m <= 10 and n < 7 * W
+        else:
+            return m <= 8 or (m <= 10 and n <= 2 * W)
+    if m >= 16:
+        if mnk >= (3 << 17):
+            return False
+        if m <= 24:
+            return n <= W
+        if m <= 32:
+            return n < (W if F64 else 12) and (n <= 4 or mnk >= (5 << 15))
+        return F64 and n <= 4 and mnk >= (5 << 15)
+    return True
+
+
 @always_inline
 def _group_rows(m: Int) -> Int:
     """Rows of B read side by side under M rows of A."""
@@ -361,10 +418,20 @@ def row_stream_l2_gemm[
     _stream_slice[dtype](cp, n, ap, k, bp, n, a.rows, n, k, _KC_L2)
 
 
-def row_stream_gemm[
+def _stream_split[
     dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B, B streamed in row order (see the module docstring)."""
+](
+    mut c: Matrix[dtype],
+    a: Matrix[dtype],
+    b: Matrix[dtype],
+    group: Int,
+    cores: Int,
+    unit: Int,
+    threads: Bool = True,
+):
+    """C = A * B with K split over up to `cores` cores, `group` rows of B at a
+    time (see the module docstring). Without `threads` the calling core does
+    the same parts one after the other, so C comes out bit for bit the same."""
     comptime W = simd_width_of[dtype]()
     comptime ELEM = size_of[Scalar[dtype]]()
     var cp = WalkPtr[dtype](unsafe_from_address=Int(c.data.unsafe_ptr()))
@@ -375,9 +442,8 @@ def row_stream_gemm[
     var k = a.cols
     # K goes out in whole groups of rows, and every worker gets one: a
     # worker with no rows would leave its partial C unwritten.
-    var group = _group_rows(m)
-    var groups = ceildiv(k, group)
-    var nw = min(num_physical_cores(), groups)
+    var units = ceildiv(k, unit)
+    var nw = min(cores, units)
     if nw <= 1:
         _stream_slice[dtype](cp, n, ap, k, bp, n, m, n, k, group)
         return
@@ -389,19 +455,26 @@ def row_stream_gemm[
     var scratch = Scratch(nw * per * ELEM)
     var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
 
-    def stream(wid: Int) {imm ap, imm bp, imm parts, imm m, imm n, imm k, imm nw, imm groups, imm group, imm per, imm ldp}:
-        var k0 = (wid * groups // nw) * group
-        var k1 = min(k, ((wid + 1) * groups // nw) * group)
+    def stream(wid: Int) {imm ap, imm bp, imm parts, imm m, imm n, imm k, imm nw, imm units, imm unit, imm group, imm per, imm ldp}:
+        var k0 = (wid * units // nw) * unit
+        var k1 = min(k, ((wid + 1) * units // nw) * unit)
         _stream_slice[dtype](
             parts + wid * per, ldp, ap + k0, k, bp + k0 * n, n, m, n, k1 - k0, group
         )
 
-    fork_join(stream, nw)
+    if threads:
+        fork_join(stream, nw)
+    else:
+        for wid in range(nw):
+            stream(wid)
 
-    def reduce(wid: Int) {imm cp, imm parts, imm m, imm n, imm nw, imm per, imm ldp}:
+    # One core adds up a small C faster than a second fork can start.
+    var adders = nw if threads and nw * m * ldp >= _MIN_ADD else 1
+
+    def reduce(wid: Int) {imm cp, imm parts, imm m, imm n, imm nw, imm adders, imm per, imm ldp}:
         var vecs = ldp // W
-        var j0 = (wid * vecs // nw) * W
-        var j1 = ((wid + 1) * vecs // nw) * W
+        var j0 = (wid * vecs // adders) * W
+        var j1 = ((wid + 1) * vecs // adders) * W
         var lane = SIMD[DType.int32, W]()
         comptime for e in range(W):
             lane[e] = Int32(e)
@@ -417,5 +490,28 @@ def row_stream_gemm[
                 else:
                     masked_store[W](s, cp + (r * n + j), last)
 
-    fork_join(reduce, nw)
+    if adders == 1:
+        reduce(0)
+    else:
+        fork_join(reduce, adders)
     scratch.release()
+
+
+def row_stream_small_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], threads: Bool):
+    """C = A * B with a small C and a deep K, split over the cores: at most
+    one per 23,000 multiply-adds, and 8 (more than 4 are unmeasured). C is
+    the same with and without `threads`."""
+    var mnk = a.rows * a.cols * c.cols
+    _stream_split[dtype](
+        c, a, b, _KC_L2, min(physical_cores(), min(8, mnk // 23000)), 8, threads
+    )
+
+
+def row_stream_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B, B streamed in row order (see the module docstring)."""
+    var group = _group_rows(a.rows)
+    _stream_split[dtype](c, a, b, group, num_physical_cores(), group)
