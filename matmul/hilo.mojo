@@ -798,21 +798,23 @@ def _whole_k_ok(m: Int, n: Int, kb: Int, gm: Int, gn: Int) -> Bool:
     and a worker can take over rows from another. The split A block (40 KB)
     then stays in the L1 between panels.
 
-    B must fit the L2 beside it: up to 3/8 of it, or 5/8 with at least 32
-    blocks of rows to share the pack. Emerald Rapids, in one process with the
-    chunks, random shapes of 330 to 5800 rows: one core 0.95-1.3x, median
+    B must fit the L2 beside it: up to 3/8 of it, or with at least 32
+    blocks of rows to share the pack, half of it on one core and 5/8 on more.
+    Emerald Rapids, in one process with the chunks, random shapes of 330 to 5800 rows: one core 0.95-1.3x, median
     1.05x (80 shapes; 4098x42x3123 1.30x, 3683x40x4022 1.29x, 3697x62x2543
     1.21x); 4 cores 1.0-2.3x (36 shapes, on a host that slowed single cores,
     which makes taking over rows count for more). Out: 654x67x4494 (1.7 MB)
-    0.77x, 611x298x1009 (1.25 MB, 20 blocks) 0.91x, and under 12 blocks
+    0.77x, 1742x314x1022 (1.25 MB) 0.91-0.96x on one core, 611x298x1009 (1.25
+    MB, 20 blocks) 0.91x on 4, and under 12 blocks
     204x137x2616 0.93x, 102x44x1710 0.78x on 4 cores."""
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
     var blocks = ceildiv(m, 32)
     var panels = ceildiv(ceildiv(n, 32), gn)
+    var eighths = 3 if blocks < 32 else (5 if gm > 1 else 4)
     return (
         kb > 24 and blocks >= 12 and blocks >= 4 * gm and panels <= 16
-        and 8 * panels * kb * _STEP <= (5 if blocks >= 32 else 3) * l2_eff
+        and 8 * panels * kb * _STEP <= eighths * l2_eff
     )
 
 
