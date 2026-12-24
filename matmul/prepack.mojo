@@ -21,15 +21,18 @@ form.
 Without AMX (or off x86) `pack_b` keeps a plain copy of B and
 `matmul_prepacked` is `matmul_dispatch` on it.
 
-f16 on AMX-BF16 without AMX-FP16 (Sapphire and Emerald Rapids) packs the
-virtual B of the exact hi/lo split (`amx_f16_hilo_gemm`, three times a bf16
-B's tiles) and also keeps a plain copy: `matmul_prepacked` runs the hi/lo
-sweep over the packed B, bit-identical to `amx_f16_hilo_gemm`, on the
-shapes where that beat `matmul_dispatch` (`_f16_hilo_pre_ok`), and
-`matmul_dispatch` on the copy elsewhere. On an AMX-FP16 build an f16
+f16 on AMX-BF16 without AMX-FP16 (Sapphire and Emerald Rapids) keeps two
+forms of B: its exact hi and lo bf16 parts as `f16_hilo_gemm` reads them
+(`hilo_split_b`), and a plain copy. `matmul_prepacked` runs that kernel
+without its split of B, with the same bits in C, on the shapes where it beat
+`matmul_dispatch` (`_f16_pre_ok`). `matmul_dispatch` on the copy takes the
+rest, and any A or B that holds an inf or a NaN. A B of at most 32 rows is
+packed as the virtual B of `amx_f16_hilo_gemm` instead (three times a bf16
+B's tiles): at that depth the sweep over it led the split kernel by a tenth
+on average (240x2300x32 1.25x, 182x1302x32 1.25x). On an AMX-FP16 build an f16
 `pack_b` keeps only the plain copy for now.
 
-Layout: B is cut into 32-column j-tiles, each one VNNI tile over the whole
+Layout of a bf16 B: it is cut into 32-column j-tiles, each one VNNI tile over the whole
 padded K (`kc_len` rows) at jt * tile_elems (`amx_prepacked_tile_elems`), as
 `_pack_vnni_group` writes a single K block into a worker's slot; rows past K
 and columns past N are zeros. Within a tile the 32-deep K step s of a panel
@@ -39,10 +42,11 @@ offset into it.
 
 from matmul.amx import (
     _dp_bf16,
-    _amx_geometry,
     _amx_tile_dtype,
     _pack_vnni_group,
     _pack_vnni_group_hilo,
+    _amx_geometry,
+    amx_awake,
     amx_bf16_gemm,
     amx_bf16_gemm_geo,
     amx_bf16_ksplit_few,
@@ -52,7 +56,7 @@ from matmul.amx import (
 )
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.dispatch import matmul_dispatch
-from matmul.hilo import f16_hilo_gemm_ok
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from std.ffi import external_call
@@ -68,10 +72,9 @@ comptime _F16 = DType.float16
 struct PackedB[dtype: DType = _BF16](Movable):
     """A bf16 or f16 B (K x N) packed for `matmul_prepacked` (see the module
     doc). An f16 B on a host with AMX-BF16 but no AMX-FP16 (Sapphire and
-    Emerald Rapids) is packed as the virtual B of the exact hi/lo split
-    (`amx_f16_hilo_gemm`: hi(B), hi(B) without inf/NaN and lo(B) stacked
-    along K, three times the tiles of a bf16 B), and keeps a plain copy for
-    the shapes `matmul_prepacked` leaves to `matmul_dispatch`."""
+    Emerald Rapids) is held as its hi and lo bf16 parts plus a plain copy,
+    6 bytes per element. With at most 32 rows it is packed as the virtual B
+    of `amx_f16_hilo_gemm` (`sweep`) next to the copy."""
 
     var k: Int
     var n: Int
@@ -80,16 +83,20 @@ struct PackedB[dtype: DType = _BF16](Movable):
     var num_j_tiles: Int
     var tile_elems: Int
     var amx: Bool
-    # f16 only: B is packed as the hi/lo virtual B.
+    # f16 only: B is packed as the virtual B of `amx_f16_hilo_gemm`.
+    var sweep: Bool
+    # f16 only: B is split into hi and lo parts (`hilo_split_b`), and whether
+    # it is free of inf and NaN, which the kernel for them cannot take.
     var hilo: Bool
-    # The VNNI tiles, on transparent huge pages (2 MB aligned), or an empty
+    var finite: Bool
+    # The packed B, on transparent huge pages (2 MB aligned), or an empty
     # buffer without AMX. Huge pages as for the kernel's own pack slots: a
     # group of packed tiles that the M sweep keeps in the L2 then spreads
     # evenly over the L2 sets (2048^3 0.84x of the in-call pack on 4 KB
     # pages).
     var buf: Pointer[UInt8, MutUntrackedOrigin]
     var bytes: Int
-    # A copy of B without AMX, or nothing.
+    # A copy of B for f16 and without AMX, or nothing.
     var plain: Matrix[Self.dtype]
     # Stands in for B in the kernel's signature: its shape is B's, its data
     # is never read.
@@ -103,14 +110,17 @@ struct PackedB[dtype: DType = _BF16](Movable):
         self.n = b.cols
         var kp = 32 * ceildiv(self.k, 32)
         self.hilo = False
+        self.sweep = False
+        self.finite = True
         self.amx = False
         comptime if Self.dtype == _BF16:
             self.amx = amx_usable[_BF16]() and self.k > 0 and self.n > 0
         elif _amx_tile_dtype[_F16]() == _BF16:
-            # f16 on bf16 tiles: the hi/lo virtual B, 3 x kp deep.
-            self.hilo = amx_usable[_BF16]() and self.k > 0 and self.n > 0
-            self.amx = self.hilo
-            kp = 3 * kp
+            self.amx = amx_usable[_BF16]() and self.k > 0 and self.n > 0
+            self.sweep = self.amx and self.k <= 32
+            self.hilo = self.amx and self.k > 32
+            if self.sweep:
+                kp = 3 * kp
         self.kc_len = kp
         self.num_kblocks = 1
         self.num_j_tiles = ceildiv(self.n, 32)
@@ -120,17 +130,25 @@ struct PackedB[dtype: DType = _BF16](Movable):
         self.stub.rows = self.k
         self.stub.cols = self.n
         if self.amx:
-            var elems = self.num_kblocks * self.num_j_tiles * self.tile_elems
-            self.bytes = (elems * 2 + (2 << 20) - 1) & ~((2 << 20) - 1)
+            var need = self.num_kblocks * self.num_j_tiles * self.tile_elems * 2
+            if self.hilo:
+                need = self.num_j_tiles * hilo_panel_bytes(self.k)
+            self.bytes = (need + (2 << 20) - 1) & ~((2 << 20) - 1)
             self.buf = unsafe_alloc[UInt8](self.bytes, alignment=2 << 20)
             _ = external_call["madvise", Int32](self.buf, self.bytes, Int32(14))
             self.plain = Matrix[Self.dtype](0, 0)
-            self._pack(b)
+            comptime if Self.dtype == _F16:
+                if self.hilo:
+                    self.finite = hilo_split_b(rebind[Matrix[_F16]](b), self.buf)
+                else:
+                    self._pack(b)
+            else:
+                self._pack(b)
         else:
             self.bytes = 64
             self.buf = unsafe_alloc[UInt8](64, alignment=64)
             self.plain = Matrix[Self.dtype](0, 0)
-        if not self.amx or self.hilo:
+        if not self.amx or self.hilo or self.sweep:
             self.plain = Matrix[Self.dtype](self.k, self.n)
             for i in range(self.k):
                 for j in range(self.n):
@@ -147,13 +165,12 @@ struct PackedB[dtype: DType = _BF16](Movable):
         var n = self.n
         var kp = self.kc_len
         var kc_len = self.kc_len
-        var hilo = self.hilo
         var nkb = self.num_kblocks
         var njt = self.num_j_tiles
         var te = self.tile_elems
         var nw = max(1, min(num_physical_cores(), njt))
 
-        def worker(w: Int) {imm b_view, imm base, imm n, imm kp, imm kc_len, imm nkb, imm njt, imm te, imm nw, imm hilo}:
+        def worker(w: Int) {imm b_view, imm base, imm n, imm kp, imm kc_len, imm nkb, imm njt, imm te, imm nw}:
             var jt0 = (w * njt) // nw
             var jt1 = ((w + 1) * njt) // nw
             for kb in range(nkb):
@@ -162,11 +179,10 @@ struct PackedB[dtype: DType = _BF16](Movable):
                 for jt in range(jt0, jt1, 8):
                     var dst = base + (kb * njt + jt) * te
                     comptime if Self.dtype == _F16:
-                        if hilo:
-                            _pack_vnni_group_hilo(
-                                b_view, dst, jt * 32, n, k0, kc, te, min(8, jt1 - jt)
-                            )
-                            continue
+                        _pack_vnni_group_hilo(
+                            b_view, dst, jt * 32, n, k0, kc, te, min(8, jt1 - jt)
+                        )
+                        continue
                     _pack_vnni_group(
                         b_view, dst, jt * 32, n, k0, kc, te, min(8, jt1 - jt)
                     )
@@ -196,24 +212,18 @@ def matmul_prepacked[
     var k = pb.k
     var n = pb.n
     comptime if dtype == _F16:
-        # The hi/lo sweep over the prepacked virtual B, as
-        # `amx_f16_hilo_gemm` runs it with B packed in the call.
-        # `matmul_dispatch` has a faster kernel for most of these shapes,
-        # even with its in-call pack (`f16_hilo_gemm`; against this sweep:
-        # 256x512x256 1.6x, 1024^3 and 128x300x1000 1.6-1.7x, 256x2048x2048
-        # 1.5x, 96x11008x2048 1.2x, 128x1024x512 1.05x).
-        # Under 48 deep the sweep keeps the shapes the kernel's tall rule adds
-        # (2000x700x40 1.18x, 2369x257x29 1.15x over the dispatch).
-        if _f16_hilo_pre_ok(m, n, k) and not (
-            m >= 60
-            and k >= 48
-            and f16_hilo_gemm_ok(m, n, k)
-            and (m * n * k >= (1 << 27) or pool_warm_peek())
-        ):
+        if pb.sweep and _f16_sweep_ok(m, n, k):
             var g = _amx_geometry(pb.kc_len)
             amx_bf16_gemm_geo(c, a, pb.stub, g[0], g[1], g[2], 0, pre=Int(pb.buf))
-        else:
-            matmul_dispatch(c, a, pb.plain)
+            return
+        # `f16_hilo_gemm` without its split of B. It declines an A with an
+        # inf or a NaN.
+        if pb.hilo and pb.finite and _f16_pre_ok(m, n, k) and f16_hilo_gemm(
+            rebind[Matrix[_F16]](c), rebind[Matrix[_F16]](a), rebind[Matrix[_F16]](pb.stub),
+            0, Int(pb.buf),
+        ):
+            return
+        matmul_dispatch(c, a, pb.plain)
         return
     # One row: a GEMV over the packed tiles (`_gemv_prepacked`).
     comptime if dtype == _BF16 and CompilationTarget._has_feature["avx512bf16"]():
@@ -247,25 +257,65 @@ def matmul_prepacked[
     amx_bf16_gemm(c, a, pb.stub, Int(pb.buf))
 
 
-def _f16_hilo_pre_ok(m: Int, n: Int, k: Int) -> Bool:
-    """The f16 shapes `matmul_prepacked` runs on the hi/lo sweep over the
-    prepacked B; the rest go to `matmul_dispatch` on the plain copy.
-    Emerald Rapids, 4 cores, separate processes against `matmul_dispatch`
-    on the plain B: 96x11008x2048 1.91x, 128x300x1000 2.34x, 256x2048x2048
-    1.61x, 16x1024x4096 1.44x, 128x1024x512 1.43x, 256x512x256 1.47x,
-    12x2048x2048 1.31x, 69x368x1133 1.27x, 597x450x140 1.27x, 384^3 1.17x,
-    512x4096x4096 1.17x, 1024^3 and 2048^3 1.05x. Out: few rows (the
-    GEMV and few-row f16 routes: 1x4096x4096 0.31x, 4x11008x2048 0.54x,
-    8x512x512 0.64x) and small N and K under 2^23 (the f16 FMA routes: 96^3
-    0.36x, 128^3 0.44-0.57x, 192^3 0.78x), and under 16 rows or 2^22
-    (12x512x512 0.92x, 40x300x300 0.95x). 12-15 rows from N 1024 and 2^24
-    took it too: 12x1024x2048 1.42x, 13x4096x1024 1.43x, 12x2048x2048 1.20x,
-    12x4096x4096 1.17x, 14x11008x2048 1.16x, 15x2000x3000 1.07x; below N
-    1024 they lost (12x1000x1500 0.78x, 14x700x2000 0.91x)."""
+def _f16_sweep_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The f16 calls with K of at most 32 that `matmul_prepacked` runs on the
+    sweep over the packed virtual B. Emerald Rapids, 4 cores, against
+    `matmul_dispatch`: 182x1302x32 1.7x, 128x1300x32 1.7x, 150x700x32 1.6x."""
     return (
         ((m >= 16 and m * n * k >= (1 << 22)) or (m >= 12 and n >= 1024 and m * n * k >= (1 << 24)))
         and not (n <= 200 and k <= 200 and m * n * k < (1 << 23))
     )
+
+
+def _f16_pre_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The f16 calls `matmul_prepacked` runs on `f16_hilo_gemm` with the split
+    B of `pack_b`; the rest go to `matmul_dispatch` on the plain copy. The
+    shapes the dispatch gives that kernel, and more, since the split of B was
+    what cost it those with few rows. Emerald Rapids, 4 cores, in one process
+    with `matmul_dispatch`: on its shapes 1.02-2.0x, median 1.3x."""
+    var work = m * n * k
+    if num_physical_cores() == 1:
+        return (f16_hilo_gemm_ok(m, n, k) or f16_hilo_small_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k)) and (
+            work >= (1 << 19) or amx_awake(m, n, 2 * k // 3)
+        )
+    if not (f16_hilo_gemm_ok(m, n, k) or _f16_pre_more_ok(m, n, k)):
+        return False
+    # Smaller calls thread only while the pool is warm. From here on a call
+    # every 4 ms gained too (32 random shapes 1.12x).
+    return work >= (1 << 22) or pool_warm_peek()
+
+
+def _f16_pre_one_core_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Further shapes on one core. Emerald Rapids, one-core build, in one
+    process with `matmul_dispatch`: 5 to 32 rows 1.1-2.7x, median 1.7x
+    (22x533x147 2.6x, 13x596x185 2.5x, 8x537x770 1.8x). Out: 4 rows (level)
+    and under 12 rows with a split B past the L2 (8x1067x909 0.62x,
+    7x2306x518 0.57x)."""
+    return (
+        m >= 5 and n >= 40 and m * n * k >= (1 << 17)
+        and (m >= 12 or n * k <= (1 << 19))
+    )
+
+
+def _f16_pre_more_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Further shapes on several cores. Emerald Rapids, 4 cores, in one
+    process with `matmul_dispatch`: 5 to 32 rows 1.0-2.9x (15x1700x584 2.9x,
+    10x1259x255 2.0x, 8x1350x90 1.45x), more rows 1.0-2.0x (77x226x209 1.6x,
+    95x115x266 1.4x, 90x78x2131 1.3x, 186x62x973 1.4x). Out: 1 to 4 rows
+    (0.35-1.3x), under 8 rows with a B past 2M elements (7x2593x2172 0.75x),
+    few rows on a narrow N (10x81x758 0.9x, 27x49x493 0.74x) and the small
+    end (55x376x53 0.7x, 152x104x43 0.8x, 88x27x279 0.7x)."""
+    var work = m * n * k
+    if m <= 32:
+        return (
+            m >= 5 and n >= 96 and k >= 64 and work >= (1 << 19)
+            and (m >= 8 or n * k <= (1 << 21))
+        )
+    if n >= 96:
+        return (k >= 48 and work >= (1 << 21)) or work >= (1 << 22)
+    if m < 150:
+        return m >= 60 and n >= 64 and k >= 128 and work >= (1 << 22)
+    return n >= 24 and k >= 100 and work >= (3 << 19)
 
 
 def _gemv_prepacked[dtype: DType](mut c: Matrix[dtype], a: Matrix[dtype], pb: PackedB[dtype]):
