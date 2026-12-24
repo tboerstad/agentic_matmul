@@ -111,6 +111,9 @@ def main() raises:
     check(530, 31, 2070, 0, 0, 0, 0, 0)
     check(521, 97, 1231, 0, 0, 0, 0, 0)
     check(200, 40, 801, 3, 1, 26, 9, 16)
+    # K in two long chunks of B, A in blocks of each (one core).
+    check(420, 63, 4001, 1, 1, 63, 9, 16)
+    check(200, 95, 2700, 1, 1, 43, 9, 16)
     # Smaller products, with an odd K, partial tiles and one row past a block.
     check(128, 128, 128, 0, 0, 0, 0, 0)
     check(209, 43, 91, 0, 0, 0, 0, 0)
