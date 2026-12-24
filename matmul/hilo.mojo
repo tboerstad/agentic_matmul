@@ -49,6 +49,7 @@ from matmul.amx import (
     _tile_store,
     _tile_zero,
 )
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import amx_stamp, fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -660,15 +661,49 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     right after a small one of these reads 0.80-0.9x (the FMA code follows
     tile code).
 
+    From 42 to 59 rows, two row blocks, it needs N from 256, K from 128 and
+    2^22 (random shapes against the old routes, separate processes: 1.5x
+    warm, 1.3x right after an f32 300^3 call; 57x443x1437 1.58x, 48x500x500
+    1.46x, 51x1540x1227 1.5x, 44x335x456 level).
+    On one core it takes smaller shapes (`_one_core_ok`).
+
     Out: under 3 * 2^20 (140x310x55 and 306x147x50 level), under 2^14
     elements of C (128x76x913 and 76x180x3471 level: three or four blocks do
-    not divide over the cores), under 60 rows or 48 columns or K (52x44x1416
-    0.55x, 50x540x83 0.78x, 502x249x41 0.70x)."""
-    if m < 60 or n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
+    not divide over the cores), under 42 rows (40x333x417 0.89x) or 48 columns
+    or K (502x249x41 0.70x)."""
+    if physical_cores() == 1 and _one_core_ok(m, n, k):
+        return True
+    if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
+    if m < 60:
+        return (
+            m >= 42 and n >= 256 and k >= 128 and m * n * k >= (1 << 22)
+            and _half_tile_fill(m, n, k) >= 75
+        )
     # Partial tiles cost as much as whole ones.
     var padded = 32 * ceildiv(m, 32) * 32 * ceildiv(n, 32) * 32 * ceildiv(k, 32)
     return 100 * m * n * k >= 68 * padded
+
+
+def _half_tile_fill(m: Int, n: Int, k: Int) -> Int:
+    """The share, in percent, of real elements in the tiles of a shape: a
+    16-row or 16-column edge runs half a kernel."""
+    return (100 * m * n * k) // (
+        16 * ceildiv(m, 16) * 16 * ceildiv(n, 16) * 32 * ceildiv(k, 32)
+    )
+
+
+def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Further shapes for one core, where no grid has to divide: from 32 rows
+    and 2^20, with tiles at least 3/4 full. Emerald Rapids, one-core build, in
+    one process with the FMA routes: 110 random shapes 1.0-2.2x, median 1.4x
+    (69x368x1133 2.2x, 128^3 1.86x, 56x126x176 1.35x, 377x87x72 1.37x); under
+    4096 elements of C it lost (38x78x1015 0.92x, 32x43 to 42x103 0.7-0.96x),
+    and so did emptier tiles (84x290x70 0.88x, 438x56x47 0.77x)."""
+    return (
+        m >= 32 and n >= 64 and k >= 48 and m * n >= 4096
+        and m * n * k >= (1 << 20) and _half_tile_fill(m, n, k) >= 75
+    )
 
 
 def f16_hilo_gemm(
