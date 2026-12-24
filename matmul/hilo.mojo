@@ -707,6 +707,20 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def f16_hilo_small_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Products of 2^17 to 2^19 for one core, where the caller also asks
+    whether the tile unit is awake (`amx_awake`). On several cores the FMA
+    routes thread these and lead (0.4-0.7x). Emerald Rapids, one-core build,
+    separate processes: loops 1.33x (15 random shapes, 1.05-1.77x), right
+    after an f32 128^3 call 1.4x, calls 3 ms apart level."""
+    var work = m * n * k
+    return (
+        work < (1 << 19) and work >= (1 << 17) and physical_cores() == 1
+        and m >= 28 and n >= 40 and k >= 28 and m * n >= 2048
+        and _half_tile_fill(m, n, k) >= 57
+    )
+
+
 def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
     """Shapes whose N is a multiple of 32, so that a grid can split the
     columns without sharing lines of C, below the general rule's size, with
