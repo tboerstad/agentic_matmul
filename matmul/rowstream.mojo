@@ -291,7 +291,9 @@ def _medium_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     16 N, with single shapes behind (f32 4x78x794 0.83x), and 1.35x and 2.9x
     from 16 N.
 
-    Left out: f64 with 4-6 rows past 88 columns (5x98x227 0.78x); f32 with up
+    Left out: f64 with 4-6 rows past 88 columns (5x98x227 0.78x) and with 5-6
+    rows under 2^17 multiply-adds (6x59x362 0.88x); f32 with 8 rows past 64
+    columns (8x89x404 0.70x after the f32 call); f32 with up
     to 8 rows on 5 or more whole vectors (7x88x437 0.96x), with 9 rows on whole
     vectors from 2^19 multiply-adds (9x64x1366 0.83x) and past 15 rows
     (24x44x264 0.91x). The lower size limits sit where cold calls stop losing
@@ -307,7 +309,7 @@ def _medium_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         if m <= 6:
             return (
                 (n <= 13 * W and g < 8) if m <= 3
-                else (n <= 11 * W and 6 <= g < 12)
+                else (n <= 11 * W and (6 if m == 4 else 8) <= g < 12)
             )
         if m <= 8:
             return n < 7 * W and 10 <= g < 12
@@ -321,7 +323,7 @@ def _medium_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             return False
         if m <= 6:
             return 8 <= g < 16 if m <= 3 else 15 <= g < 24
-        if n > (7 if 9 <= m <= 11 else 6) * W:
+        if n > (7 if 9 <= m <= 11 else (4 if m == 8 else 6)) * W:
             return False
         if m <= 8:
             return 16 <= g < (24 if n > 4 * W else 32)
