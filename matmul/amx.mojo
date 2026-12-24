@@ -2651,14 +2651,16 @@ def _amx_narrow_pieces(m: Int, n: Int, k: Int) -> Int:
         # 1.46x, 2033x246x3889 1.38x, 772x267x3301 1.27x), 0.96-1.0x while
         # another tenant held half of the core. 4 cores to N = 224:
         # 0.95-1.34x (720x213x3193 1.34x, 1292x213x2798 1.26x, 1822x214x1892
-        # 1.21x). Out: more than 9 j-tiles past K 2048 (1866x313x2400 0.85x,
-        # 1756x302x2679 1.11x), 4 cores from 8 j-tiles (1226x245x3070 0.92x,
-        # 480x253x2855 0.88x), and fewer rows (one core 460x222x4000 0.75x,
-        # 512x214x3905 0.91x; 4 cores 582x209x1766 0.92x).
+        # 1.21x). Out: N over 384 (one core, 912x471x1821 0.63x, 628x397x1735
+        # 0.72x, 323x410x1681 0.70x), more than 9 j-tiles past K 2048
+        # (1866x313x2400 0.85x, 1756x302x2679 1.11x), 4 cores from 8 j-tiles
+        # (1226x245x3070 0.92x, 480x253x2855 0.88x), and fewer rows (one core
+        # 460x222x4000 0.75x, 512x214x3905 0.91x; 4 cores 582x209x1766 0.92x,
+        # and 400x215x2500 0.96x, where the columns are split).
         var short = k < 2048
         if (
-            k <= 1536 or n > 512 or (m >= 2048 and k <= 3072)
-            or m < (256 if short else 384)
+            k <= 1536 or n > 384 or (m >= 2048 and k <= 3072)
+            or m < (256 if short else 513)
             or 8 * jt * ceildiv(k, 32) * 2048 > 7 * l2_eff
         ):
             return 0
