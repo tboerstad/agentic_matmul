@@ -25,7 +25,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_caller
+from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_small_ok
@@ -1322,12 +1322,14 @@ def matmul_dispatch[
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
             return
         # A narrow N and a deep K under few rows: K split over the cores while
-        # the pool is warm and no other thread is calling
+        # the pool is warm and no other thread is in such a call
         # (matmul/rowstream.mojo). Otherwise one core does the same parts, so
         # the result never depends on the timing of the calls.
         if not on_amx and row_stream_small_ok[dtype](m, n, k):
             var warm = pool_is_warm()
-            row_stream_small_gemm(c, a, b, sole_caller() and warm and pool_free())
+            var alone = sole_begin()
+            row_stream_small_gemm(c, a, b, alone and warm and pool_free())
+            sole_end()
             return
         # A B in the L2 but past the L1, on one core (matmul/rowstream.mojo).
         if not on_amx and row_stream_l2_ok[dtype](m, n, k):

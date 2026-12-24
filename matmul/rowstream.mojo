@@ -40,8 +40,8 @@ comptime _KC_MORE = 72
 # 48 rows beat 24 by 3-8% on most shapes.
 comptime _KC_L2 = 48
 comptime _FEW_ROWS = 32
-# Elements of C below which one core adds up the partial Cs.
-comptime _MIN_ADD = 2048
+# Elements in all the partial Cs below which one core adds them up.
+comptime _MIN_ADD = 8192
 # How far ahead of the tile each B row is prefetched.
 comptime _AHEAD_BYTES = 384
 # The C block (M rows x a run of columns) kept in L2 across the K steps.
@@ -293,9 +293,10 @@ def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
     What lost and stays out: K under 16 N, where adding up the partial Cs
     weighs in (14x32x360 0.79x), N of 5 or more whole vectors (f64 4x64x1440
-    0.93x), 16 or more rows past one vector of N (f32 23x18x975 0.79x) or past
+    0.93x, f32 5x96x1800 0.83x, most level), 16 or more rows past one vector of N (f32 23x18x975 0.79x) or past
     3 * 2^17 multiply-adds (20x3x8187 0.72x after the f32 call), and from 2^19
-    more than 10 rows, where the other routes thread (14x45x1024 0.97x). Fewer
+    more than 10 rows, where the other routes thread (14x45x1024 0.97x). They
+    do so too for f64 with 5-8 rows and N from 40 (6x50x1000 0.94x). Fewer
     than 4 cores are unmeasured and keep the other routes."""
     comptime W = simd_width_of[dtype]()
     comptime F64 = dtype == DType.float64
@@ -311,6 +312,10 @@ def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if 5 * k * n * size_of[Scalar[dtype]]() >= 3 * l2_cache_size():
         return False
     var ragged = n % W != 0
+    if not ragged and n >= 5 * W:
+        return False
+    if F64 and 5 <= m <= 8 and n >= 5 * W and mnk >= (3 << 16):
+        return False
     if mnk >= (1 << 19):
         comptime if F64:
             return ragged and m <= 10 and n < 7 * W
@@ -322,9 +327,9 @@ def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         if m <= 24:
             return n <= W
         if m <= 32:
-            return n < (W if F64 else 12)
+            return n < (W if F64 else 12) and (n <= 4 or mnk >= (5 << 15))
         return F64 and n <= 4 and mnk >= (5 << 15)
-    return ragged or n < 5 * W
+    return True
 
 
 @always_inline
@@ -464,7 +469,7 @@ def _stream_split[
             stream(wid)
 
     # One core adds up a small C faster than a second fork can start.
-    var adders = nw if threads and m * ldp >= _MIN_ADD else 1
+    var adders = nw if threads and nw * m * ldp >= _MIN_ADD else 1
 
     def reduce(wid: Int) {imm cp, imm parts, imm m, imm n, imm nw, imm adders, imm per, imm ldp}:
         var vecs = ldp // W

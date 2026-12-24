@@ -72,14 +72,14 @@ from matmul.static_slots import (
     SLOT_POOL,
     SLOT_SHARED,
     SLOT_SPIN,
-    SOLE_CALLER,
-    SOLE_OTHER,
+    SOLE_ACTIVE,
+    SOLE_OVERLAP,
     loop_slots,
     static_slots,
 )
 from std.atomic import Atomic
 from std.bit import count_trailing_zeros
-from std.ffi import _Global, c_int, external_call
+from std.ffi import _Global, external_call
 from std.memory.alloc import unsafe_alloc
 from std.runtime._asyncrt import TaskGroup
 from std.sys import CompilationTarget, num_physical_cores
@@ -283,40 +283,38 @@ def pool_free() -> Bool:
         return False
 
 
-# How long `sole_caller` remembers another thread.
+# How long `sole_begin` remembers that two calls overlapped.
 comptime _SOLE_NS = 10_000_000
 
 
-@no_inline
-def sole_caller() -> Bool:
-    """Whether only this thread has asked lately. For products of a few
-    microseconds that gain from the pool when one thread loops over them: with
-    several such threads the cores are busy already, and each call on one core
-    gives more in total (4 threads looping over f32 4x45x1000: 200 GFLOPS
-    on one core each, 120 when they take turns in the pool). With 0.2 ms of
-    memory a caller that lost its core for a time slice made the others pass
-    for gone, and the helpers they woke took the cores (0.45x). A hand-over
-    from one thread to the next costs the next one those 10 ms on one core."""
-    comptime if CompilationTarget.is_linux():
-        var slots = loop_slots()
-        # The address of the thread's errno tells callers apart.
-        var caller = Int(external_call["__errno_location", Pointer[c_int, MutUntrackedOrigin]]())
-        var before = slots[SOLE_CALLER]
-        if before == caller:
-            var other = slots[SOLE_OTHER]
-            if other == 0:
-                return True
-            if perf_counter_ns() - other < _SOLE_NS:
-                return False
-            slots[SOLE_OTHER] = 0
-            return True
-        slots[SOLE_CALLER] = caller
-        if before == 0:
-            return True
-        slots[SOLE_OTHER] = perf_counter_ns()
+@always_inline
+def _sole_active() -> Pointer[Atomic[Int64], MutUntrackedOrigin]:
+    return (loop_slots() + SOLE_ACTIVE).unsafe_bitcast[Atomic[Int64]]()
+
+
+def sole_begin() -> Bool:
+    """Count a call in, and say whether it has the machine to itself: no other
+    call is between `sole_begin` and `sole_end`, and none overlapped lately.
+    For products of a few microseconds that gain from the pool when one
+    thread loops over them. With several such threads the cores are busy
+    already, and each call on one core gives more in total (4 threads looping
+    over f32 4x45x1000: 200 GFLOPS on one core each, 120 when they take turns
+    in the pool). With 0.2 ms of memory a caller that lost its core for a time
+    slice made the others pass for gone, and the helpers they woke took the
+    cores (0.45x). Calls that move from thread to thread one at a time never
+    overlap, so they keep the pool."""
+    var slots = loop_slots()
+    var now = perf_counter_ns()
+    if _sole_active()[].fetch_add(1) > 0:
+        slots[SOLE_OVERLAP] = now
         return False
-    else:
-        return True
+    var last = slots[SOLE_OVERLAP]
+    return last == 0 or now - last > _SOLE_NS
+
+
+def sole_end():
+    """Count the call out."""
+    _ = _sole_active()[].fetch_sub(1)
 
 
 @no_inline
