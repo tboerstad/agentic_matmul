@@ -6,7 +6,7 @@
 # C must be the exact sum rounded once to bf16, bit for bit.
 #
 # Run from the repo root: mojo -I . tests/test_bf16rows.mojo
-from matmul import Matrix, pack_b
+from matmul import Matrix, matmul_dispatch, pack_b
 from matmul.amx import amx_bf16_usable
 from matmul.bf16rows import bf16_rows_gemm
 from std.math import isfinite, isnan
