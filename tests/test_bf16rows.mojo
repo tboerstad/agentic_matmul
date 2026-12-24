@@ -128,7 +128,7 @@ def main() raises:
     check_loop(28, 986, 54)
     check_loop(12, 416, 200)
     check_loop(400, 17, 130)
-    check_loop(34, 181, 180)
+    check_loop(53, 181, 180)
     check_loop(82, 211, 171)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)

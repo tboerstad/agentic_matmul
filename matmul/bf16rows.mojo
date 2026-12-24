@@ -508,12 +508,14 @@ def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     kernel leads on one core too, from 2^19. A single j-tile from 2^19 and
     seven row blocks (955x17x51 3.6x, 588x32x109 3.2x, 237x32x78 1.4x;
     166x32x141 level, 128x32x256 0.74x). With fewer row blocks than workers,
-    33 to 96 rows on 4 cores, blocks of 16 rows from 3 * 2^18, or 2^20 on
-    three workers (40x96x250 0.8-1.0x), where the column split does not apply:
-    1.0-1.9x, geometric mean 1.3x (48 shapes)."""
+    49 to 96 rows on 4 cores, blocks of 16 rows from 3 * 2^18, where the
+    column split does not apply: 1.0-1.9x, geometric mean 1.3x (34 shapes).
+    33 to 48 rows make three blocks: 1.3x in loops of their own, 0.6-0.9x
+    right after a loop on all 4 cores."""
     if m > 32 and ceildiv(m, 32) < workers:
-        var floor = (3 << 18) if ceildiv(m, 16) >= workers else (1 << 20)
-        return n > 32 and 16 <= k <= 500 and m * n * k >= floor and not _loop_columns_ok(m, n, k, workers)
+        if ceildiv(m, 16) < workers or n <= 32 or k < 16 or k > 500:
+            return False
+        return m * n * k >= (3 << 18) and not _loop_columns_ok(m, n, k, workers)
     if m < 48:
         return False
     if 16 <= n <= 32:
