@@ -111,6 +111,8 @@ def main() raises:
     check(209, 43, 91, 0, 0, 0, 0, 0)
     check(33, 49, 353, 1, 1, 4, 4, 16)
     check(97, 31, 175, 2, 1, 6, 3, 1)
+    check(47, 117, 51, 1, 1, 2, 2, 16)
+    check(28, 73, 65, 1, 1, 3, 3, 16)
     for in_a in [True, False]:
         for v in [inf[DType.float16](), -inf[DType.float16](), nan[DType.float16]()]:
             check_special(v, in_a, 0, 0)
