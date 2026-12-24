@@ -106,6 +106,11 @@ def main() raises:
     check(1000, 19, 450, 0, 0, 0, 0, 0)
     check(3106, 65, 300, 0, 0, 0, 0, 0)
     check(2400, 131, 28, 0, 0, 0, 0, 0)
+    # B packed for the whole of K, A in blocks of it: with one accumulator
+    # panel, and with a part tile, an odd K and rows left over.
+    check(530, 31, 2070, 0, 0, 0, 0, 0)
+    check(521, 97, 1231, 0, 0, 0, 0, 0)
+    check(200, 40, 801, 3, 1, 26, 9, 16)
     # Smaller products, with an odd K, partial tiles and one row past a block.
     check(128, 128, 128, 0, 0, 0, 0, 0)
     check(209, 43, 91, 0, 0, 0, 0, 0)
