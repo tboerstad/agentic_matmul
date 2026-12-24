@@ -171,6 +171,16 @@ def main() raises:
         check(ms[i], 50, 512)     # N=50, NOT a multiple of 16 (NR remainder)
     check(64, 13, 700)            # M tail (64%6) + N remainder + NR_VECS=1
     check(128, 40, 1024)          # N=40 (2 panels + 8-col remainder)
+    # Row split over a B in the L2 (`_row_split_ok`): M, N and K tails, both
+    # sides of the lower B limit, and N above M.
+    check(70, 68, 1380)
+    check(83, 81, 1021)
+    check(99, 65, 1501)
+    check(101, 71, 903)
+    check(129, 131, 97)
+    check(149, 203, 167)
+    check(200, 256, 301)
+    check(299, 96, 700)
     # Square-ish branch (N > 192 AND N <= M -> 6x32 TILE_N=32 KC=512 tile).
     # Cover square M=N=K, a narrow-N-tall-M corner, an N that is NOT a multiple
     # of TILE_N=32 (N-remainder), and M values (257/300/513) that hit the MR=6
