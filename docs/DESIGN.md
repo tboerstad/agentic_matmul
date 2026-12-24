@@ -2466,7 +2466,7 @@ and software prefetch did not make the two overlap.
 
 What bounds the gate (`row_stream_ok`): a wide N over a short K spends its time
 adding the partials (18x8346x497 0.84x), and past 20 rows the other routes hold
-until B is far past the L2 (32x797x2834 0.88x). Up to a B the
+until B is far past the L2 or K is four times N on 4 cores (28x1000x2100 0.93x). Up to a B the
 cores' L2s hold together, each core keeps its slice in its own L2 and the
 column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.
