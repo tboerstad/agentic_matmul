@@ -44,6 +44,7 @@ from matmul.packed import (
     packed_ksplit_gemm,
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
+from matmul.colblock import row_order_gemm, row_order_ok
 from matmul.rowstream import row_stream_gemm, row_stream_ok
 from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
@@ -1217,6 +1218,8 @@ def matmul_dispatch[
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..32, big B        row_stream_gemm  f32/f64 on AVX-512: B read in
                                                row order, K split over the cores
+        K in 20..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
+                                               row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
         small box  M>=N, B fits L2 _small_box  no-pack (square-ish machinery
@@ -1336,6 +1339,13 @@ def matmul_dispatch[
         # (matmul/rowstream.mojo).
         if not on_amx and row_stream_ok[dtype](m, n, k):
             row_stream_gemm(c, a, b)
+            return
+
+        # Shallow K over a C of 4 MB or more: written in row order, so the
+        # prefetchers follow it when it comes from memory
+        # (matmul/colblock.mojo).
+        if not on_amx and row_order_ok[dtype](m, n, k):
+            row_order_gemm(c, a, b)
             return
 
     # bf16 with under 32 rows and K up to 128 below 2^22, the band where AMX

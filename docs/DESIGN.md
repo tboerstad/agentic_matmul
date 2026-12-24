@@ -2465,6 +2465,40 @@ cores' L2s hold together, each core keeps its slice in its own L2 and the
 column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.
 
+## Shallow K over a big C: write C in row order
+
+The other f32 and f64 routes finish a column tile over all rows before they
+start the next one. On C that is three or four vectors per row, each row on a
+page of its own. While C sits in the caches this costs little. When C comes
+from memory the prefetchers find no stream in it, and with K under about 100
+there is too little arithmetic per element of C to hide the wait. One core ran
+332x8180x58 in f64 at 37-41% of the FMA peak that way, and at 78% once C had
+settled in the L3, which on this VM took about 20 calls in a row.
+
+`row_order_gemm` (matmul/colblock.mojo) cuts N into blocks of up to 60 vectors,
+copies that part of B together (at most 384 KB, so it stays in the L2), and
+sweeps each block of 9 rows across the whole column block. C is then written in
+runs of up to 3840 bytes. On several cores the tasks are column blocks times
+bands of rows, taken from a shared counter, and each core has its own copy of
+the block of B.
+
+Emerald Rapids VM, separate processes against main in random order, random
+shapes inside the gate, calls in a loop:
+
+| | f64 | f32 |
+|---|---|---|
+| 1 core | mean 1.68x, best 5.5x, lowest 1.01x | mean 1.24x, best 4.5x, lowest 1.02x |
+| 4 cores, 80-300 rows, N from 7500 | median 1.12x, best 1.57x | keeps its route |
+| 4 cores, 2500+ rows, N 1400-3500 | median about 1.2x, best 2.7x | keeps its route |
+
+With the caches evicted before each call, one core gained 1.8x in f64 and 1.5x
+in f32.
+
+What did not work: sweeping B where it lies, without the copy (its rows are a
+page apart and it loses on several shapes), a B block of 2 MB (it falls
+out of the L2, 1024x1024x256 0.58x), and f32 on 4 cores (0.90-1.03x),
+where the four cores already keep up with C.
+
 ## Small f32 and f64 products: even tiles, picked per call
 
 The serial 6 x 2-vector kernel and the no-pack splits run one tile shape and

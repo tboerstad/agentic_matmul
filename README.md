@@ -143,6 +143,7 @@ matmul/           the library (a Mojo package)
   packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
   gemv.mojo         decode_gemv (M = 1)
   rowstream.mojo    few rows over a B past the L2, read in row order (f32, f64)
+  colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
@@ -480,6 +481,7 @@ python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
 bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
+mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
 mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
