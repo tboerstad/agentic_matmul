@@ -98,11 +98,11 @@ from matmul.fork_join import fork_join, pool_is_warm, pool_warm_peek, amx_recent
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import (
-    SLOT_AMX_ASK,
+    AMX_SLOT_ASK,
+    AMX_SLOT_STREAK,
     SLOT_AMX_BF16,
-    SLOT_AMX_CORE,
     SLOT_AMX_FP16,
-    SLOT_AMX_STREAK,
+    amx_core_slots,
     static_slots,
 )
 from matmul.workspace import Scratch
@@ -363,18 +363,12 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
     after an f32 300^3 call 1.2-3.7x from 2^17 and down to 0.4x below,
     after a 2 ms sleep 0.97-1.6x from 2^18 and 0.4-1.3x below.
 
-    Each core powers its own unit, so an ask from another core than the last
-    one's counts as the first after a long pause. Several threads calling at
-    once then mostly stay on AVX-512, as they did before."""
-    var slots = static_slots()
+    Each core powers its own unit, so each keeps its own time and count."""
     var here = _ticks_and_core()
-    var now = here[0]
-    var gap = now - slots[SLOT_AMX_ASK]
-    if here[1] + 1 != slots[SLOT_AMX_CORE]:
-        gap = _AMX_NAP_TICKS
-        slots[SLOT_AMX_CORE] = here[1] + 1
-    slots[SLOT_AMX_ASK] = now
-    var streak = slots[SLOT_AMX_STREAK]
+    var slots = amx_core_slots(here[1])
+    var gap = here[0] - slots[AMX_SLOT_ASK]
+    slots[AMX_SLOT_ASK] = here[0]
+    var streak = slots[AMX_SLOT_STREAK]
     if gap < _AMX_AWAKE_TICKS:
         if streak >= _AMX_STREAK:
             return True
@@ -390,18 +384,18 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
             >= 8192 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
         )
     )
-    slots[SLOT_AMX_STREAK] = _AMX_STREAK if big else streak
+    slots[AMX_SLOT_STREAK] = _AMX_STREAK if big else streak
     return big
 
 
 @no_inline
 def amx_note_awake():
-    """Record that a tile product just ran, for the next `amx_awake`."""
-    var slots = static_slots()
+    """Record that a tile product just ran on this core, for the next
+    `amx_awake`."""
     var here = _ticks_and_core()
-    slots[SLOT_AMX_ASK] = here[0]
-    slots[SLOT_AMX_STREAK] = _AMX_STREAK
-    slots[SLOT_AMX_CORE] = here[1] + 1
+    var slots = amx_core_slots(here[1])
+    slots[AMX_SLOT_ASK] = here[0]
+    slots[AMX_SLOT_STREAK] = _AMX_STREAK
 
 
 @always_inline

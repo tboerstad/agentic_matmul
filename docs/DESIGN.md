@@ -2508,8 +2508,13 @@ then waits 2-5 us.
 `amx_awake` decides from the time since the last such call. Within 60 us of the
 one before, the third call in a row goes to the tiles. Up to 0.4 ms apart, a
 product of 2^17 or more goes at once, since one call earns the wait back.
-After a longer pause, or when the last call ran on another core, only products
-near 2^19 with tiles at least half full do.
+After a longer pause only products near 2^19 with tiles at least half full do.
+Every core powers its own unit, so each keeps its own time and count on its own
+cache line.
+
+The two routes add in a different order and `tdpbf16ps` flushes subnormals, so
+the same small bf16 product can differ in its last bit from one call to the
+next. Larger products already do, when the pool goes from cold to warm.
 
 Emerald Rapids VM, separate processes against main, in a loop: 16x64x64 1.9x,
 24x64x64 2.7x, 20x100x100 3.2x, 31x128x64 4.8x, and 60 random shapes of 2^13 to
