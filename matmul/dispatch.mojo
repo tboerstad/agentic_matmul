@@ -1217,7 +1217,7 @@ def matmul_dispatch[
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
-        M in 2..32, big B        row_stream_gemm  f32/f64 on AVX-512: B read in
+        M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
                                                row order, K split over the cores
         K in 20..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
                                                row order, B copied in blocks
@@ -1334,19 +1334,19 @@ def matmul_dispatch[
                     small_rows_gemm(c, a, b)
                     return
 
-        # 2-32 rows of f32 or f64 over a B past the L2: the call runs at the
-        # speed B streams in, and reading B in row order brought it in 1.1-3x
-        # faster than the column panels of the routes below
-        # (matmul/rowstream.mojo).
-        if not on_amx and row_stream_ok[dtype](m, n, k):
-            row_stream_gemm(c, a, b)
-            return
-
         # Shallow K over a C of 4 MB or more: written in row order, so the
         # prefetchers follow it when it comes from memory
         # (matmul/colblock.mojo).
         if not on_amx and row_order_ok[dtype](m, n, k):
             row_order_gemm(c, a, b)
+            return
+
+        # Few rows of f32 or f64 over a B past the L2: the call runs at the
+        # speed B streams in, and reading B in row order brought it in 1.1-3x
+        # faster than the column panels of the routes below
+        # (matmul/rowstream.mojo).
+        if not on_amx and row_stream_ok[dtype](m, n, k):
+            row_stream_gemm(c, a, b)
             return
 
     # bf16 with under 32 rows and K up to 128 below 2^22, the band where AMX
