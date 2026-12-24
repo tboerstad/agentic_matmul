@@ -1565,9 +1565,11 @@ def matmul_dispatch[
             CompilationTarget.has_intel_amx()
             and (f16_hilo_gemm_ok(m, n, k) or f16_hilo_small_ok(m, n, k))
             and amx_bf16_usable()
-            # Two thirds of K: `amx_awake` weighs bf16 products, and spaced f16
-            # calls only earn the tile unit's wake-up back from about 400,000
-            # multiply-adds (109x71x32, 53x80x69 and 28x216x49 0.76-0.85x).
+            # Two thirds of K: `amx_awake` weighs bf16 products, and f16 calls
+            # milliseconds apart only earn the tile unit's wake-up back from
+            # about 400,000 multiply-adds (109x71x32, 53x80x69 and 28x216x49
+            # 0.76-0.85x at 3 ms). At 0.12 ms and 0.3 ms 12 shapes read 1.35x
+            # and 1.25x, none slower.
             and (m * n * k >= (1 << 19) or amx_awake(m, n, 2 * k // 3))
             and (m * n * k >= (1 << 27) or num_physical_cores() == 1 or pool_warm_peek())
             and f16_hilo_gemm(
