@@ -1,0 +1,193 @@
+"""Shallow K over a big C (f32 and f64, AVX-512): C written in row order.
+
+The other routes walk each column tile down all the rows, so the core visits C
+three or four vectors per row, on a new page every time. That is fine while C
+sits in the caches. Coming from memory, the hardware prefetchers see no stream
+in it, and each page costs a TLB miss for a few lines.
+
+Here N is cut into blocks of columns. The block's part of B is copied together
+so that it fits in the L2, and every row block of 9 sweeps across the whole
+column block before the next one starts. The core then writes nine runs of up
+to 60 vectors, which the prefetchers follow. The copy is read once per 9 rows
+of A and pays for itself from a few dozen rows.
+
+The tiles are the pointer-walking ones of walktile.mojo.
+"""
+
+from matmul.cpu_cache import physical_cores
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from matmul.walktile import WalkPtr, walk_block
+from matmul.workspace import Scratch
+from std.atomic import Atomic
+from std.math import ceildiv
+from std.sys import num_physical_cores, simd_width_of, size_of
+
+
+comptime _MR = 9
+comptime _NV = 3
+# The copied block of B: at most this many bytes and this many vectors wide.
+comptime _BLOCK_BYTES = 384 << 10
+comptime _BLOCK_VECS = 60
+# Rows a task has at least, so that copying B stays a small part of it.
+comptime _TASK_ROWS = 48
+
+
+def row_order_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """The f32 and f64 shapes `row_order_gemm` takes: a C of at least 4 MB, 40 or
+    more rows and K of 20-256. Measured on an Emerald Rapids VM (4 cores, 2 MB
+    of L2 each) against the other routes in one process, on about 200 random
+    shapes, each with the caches evicted before every call and in a plain loop
+    (time of the other route over this one, evicted / loop).
+
+    One core, geomean over fresh shapes inside the gate: f64 1.82x / 1.25x,
+    f32 1.47x / 1.07x, lowest reading 0.98x. Narrower N gives the prefetchers
+    short runs and came out level or behind (f64 1662x600x30 0.94x / 0.97x,
+    f32 897x3434x30 0.97x / 0.95x), except for a tall f64 C.
+
+    Up to 4 cores, f64 with K up to 80 gains in two bands (separate processes,
+    in a loop): a wide N over at most 300 rows, 0.96-1.57x with a median of
+    1.12x, and a tall C with N of 1400-3500, 1.0-2.7x (4530x2551x21 2.66x,
+    5739x2620x42 1.85x). What bounds them: a tall C with a narrow N or a short
+    K broke even (6264x1317x35 0.92-0.95x, 3824x1459x32 0.9-1.1x), K past
+    100 came out level or behind on a wide N (266x10757x117 0.88-0.96x), a wide
+    C under 8 MB stays in the caches from call to call (57x11103x143
+    0.89-0.93x), and the middle shapes lose (1000x3000x58 0.93x, 207x6728x46
+    0.90x). f32 keeps the other routes, 0.90-1.03x on a wide N and 0.88-0.93x
+    on a tall C (3888x3462x23). More than 4 cores are unmeasured and keep the
+    other routes too."""
+    if m < 40 or k < 20 or k > 256 or m * n * size_of[Scalar[dtype]]() < (4 << 20):
+        return False
+    var cores = physical_cores()
+    if cores == 1:
+        comptime if dtype == DType.float64:
+            return n >= (6000 if k < 32 else 1500) or (
+                m >= 3000 and n >= 600 and k >= 40
+            )
+        else:
+            return n >= 8000 or (n >= 4096 and k >= 32) or (n >= 3400 and k >= 64)
+    comptime if dtype == DType.float64:
+        var c_bytes = m * n * size_of[Scalar[dtype]]()
+        return cores <= 4 and k <= 80 and (
+            (n >= 7500 and m <= 300 and k >= 45 and c_bytes >= (8 << 20))
+            or (m >= 2500 and (2000 if k < 40 else 1400) <= n <= 3500)
+        )
+    else:
+        return False
+
+
+@always_inline
+def _block_cols[dtype: DType](k: Int) -> Int:
+    """Columns in one block, whole tiles."""
+    comptime TILE = _NV * simd_width_of[dtype]()
+    var fit = _BLOCK_BYTES // (k * size_of[Scalar[dtype]]() * TILE)
+    return max(2, min(_BLOCK_VECS // _NV, fit)) * TILE
+
+
+@always_inline
+def _copy_block[
+    dtype: DType
+](dst: WalkPtr[dtype], ldd: Int, src: WalkPtr[dtype], lds: Int, rows: Int, cols: Int):
+    comptime W = simd_width_of[dtype]()
+    for p in range(rows):
+        var d = dst + p * ldd
+        var s = src + p * lds
+        var x = 0
+        while x + W <= cols:
+            (d + x).unsafe_store((s + x).unsafe_load[width=W]())
+            x += W
+        while x < cols:
+            d[unsafe_offset=x] = s[unsafe_offset=x]
+            x += 1
+
+
+@no_inline
+def _sweep_rows[
+    dtype: DType
+](
+    c: WalkPtr[dtype], ldc: Int,
+    a: WalkPtr[dtype], lda: Int,
+    b: WalkPtr[dtype], ldb: Int,
+    m: Int, cols: Int, k: Int,
+):
+    """C = A * B on one block of columns, row block by row block."""
+    comptime W = simd_width_of[dtype]()
+    comptime TILE = _NV * W
+    var blocks = ceildiv(m, _MR)
+    var base = m // blocks
+    var extra = m - base * blocks
+    var i = 0
+    for x in range(blocks):
+        var rows = base + (1 if x < extra else 0)
+        var ct = c + i * ldc
+        var at = a + i * lda
+        var j = 0
+        while j + TILE <= cols:
+            walk_block[dtype, _MR, _NV](
+                ct + j, ldc, at, lda, b + j, ldb, k, rows, W
+            )
+            j += TILE
+        if j < cols:
+            var vecs = ceildiv(cols - j, W)
+            comptime for v in range(1, _NV + 1):
+                if vecs == v:
+                    walk_block[dtype, _MR, v](
+                        ct + j, ldc, at, lda, b + j, ldb, k, rows,
+                        cols - j - (v - 1) * W,
+                    )
+        i += rows
+
+
+def row_order_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B, C written in row order (see the module docstring)."""
+    comptime ELEM = size_of[Scalar[dtype]]()
+    var cp = WalkPtr[dtype](unsafe_from_address=Int(c.data.unsafe_ptr()))
+    var ap = WalkPtr[dtype](unsafe_from_address=Int(a.data.unsafe_ptr()))
+    var bp = WalkPtr[dtype](unsafe_from_address=Int(b.data.unsafe_ptr()))
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var nb = _block_cols[dtype](k)
+    var col_blocks = ceildiv(n, nb)
+    var cores = num_physical_cores()
+    # One task is a band of rows on one column block. About four tasks a core
+    # leave room for a core that runs slow, and bands start on whole rows.
+    var bands = 1
+    if cores > 1:
+        bands = max(1, min(m // _TASK_ROWS, ceildiv(4 * cores, col_blocks)))
+    var tasks = col_blocks * bands
+    var nw = min(cores, tasks)
+    var per = ceildiv(nb * k * ELEM + 4096 + 256, 128) * 128
+    var scratch = Scratch(128 + nw * per)
+    var next = scratch.ptr.unsafe_bitcast[Int64]()
+    next[0] = 0
+    var next_a = next.unsafe_bitcast[Atomic[Int64]]()
+    var copies = scratch.ptr + 128
+
+    def work(wid: Int) {imm cp, imm ap, imm bp, imm copies, imm next_a, imm m, imm n, imm k, imm nb, imm bands, imm tasks, imm per}:
+        var copy = (copies + wid * per).unsafe_bitcast[Scalar[dtype]]()
+        var held = -1
+        while True:
+            var t = Int(next_a[].fetch_add(1))
+            if t >= tasks:
+                break
+            var block = t // bands
+            var band = t - block * bands
+            var j0 = block * nb
+            var cols = min(nb, n - j0)
+            if block != held:
+                _copy_block[dtype](copy, nb, bp + j0, n, k, cols)
+                held = block
+            var i0 = band * m // bands
+            var i1 = (band + 1) * m // bands
+            _sweep_rows[dtype](
+                cp + (i0 * n + j0), n, ap + i0 * k, k, copy, nb, i1 - i0, cols, k
+            )
+
+    if nw == 1:
+        work(0)
+    else:
+        fork_join(work, nw)
+    scratch.release()
