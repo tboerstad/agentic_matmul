@@ -181,6 +181,8 @@ def main() raises:
     check(149, 203, 167)
     check(200, 256, 301)
     check(299, 96, 700)
+    check(141, 124, 871)
+    check(253, 101, 893)
     # Square-ish branch (N > 192 AND N <= M -> 6x32 TILE_N=32 KC=512 tile).
     # Cover square M=N=K, a narrow-N-tall-M corner, an N that is NOT a multiple
     # of TILE_N=32 (N-remainder), and M values (257/300/513) that hit the MR=6
