@@ -832,6 +832,23 @@ def f16_hilo_gemm(
         return hilo_gemm_grid(
             c, a, b, g[0], g[1], kb, ceildiv(kb, ceildiv(kb, 10)), 16, pre=pre
         )
+    # On one core with a narrow B and a K too deep for that: K chunks that fill
+    # 7/16 of the L2 with B, so that the accumulators move fewer times. Random
+    # shapes of 800 to 3800 rows, in one process with the short chunks: median
+    # 1.12x (1472x55x4837 1.20x, 1217x95x4023 1.22x, 2782x81x5118 1.19x). Out:
+    # 3 or more panels with under 24 blocks of rows (564x93x3687 0.95x,
+    # 366x159x4153 0.94x), 6 panels (1.0x), and 4 cores (0.75-1.0x), where the
+    # longer chunks hold up the slowest worker.
+    var panels = ceildiv(b.cols, 32)
+    var blocks = ceildiv(a.rows, 32)
+    if g[0] * g[1] == 1 and panels <= 5 and blocks >= (12 if panels <= 2 else 24) and kb > 24:
+        var l2 = l2_cache_size()
+        var room = 7 * (l2 if l2 > 0 else 2 * 1024 * 1024) // (16 * _STEP)
+        var deep = ceildiv(kb, ceildiv(panels * kb, max(1, room)))
+        if deep > steps:
+            return hilo_gemm_grid(
+                c, a, b, 1, 1, deep, ceildiv(deep, ceildiv(deep, 10)), 16, pre=pre
+            )
     # At up to 4 steps, 32 panels of a B split beforehand take 512 KB at most,
     # and every group splits A anew (180x1300x64 and 180x1300x96 1.05x,
     # 600x2500x50 1.08x, 250x1000x32 0.94x).
