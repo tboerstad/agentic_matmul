@@ -222,6 +222,9 @@ def _l2_wide_ok[
     comptime W = simd_width_of[dtype]()
     var l2 = l2_cache_size()
     comptime if dtype == DType.float64:
+        # Rows of B a multiple of 4 KB apart share their L1 sets.
+        if m > 80 and n % 512 == 0:
+            return False
         if n >= 700 and m >= 33 and (m <= 60 or k >= 40):
             return True
         if n >= 420 and 33 <= m <= 40 and 10 * b_bytes >= 3 * l2:
@@ -245,7 +248,8 @@ def row_stream_l2_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     other routes, grids along the edges and random shapes with B of 90 KB to
     1.2 MB. One core, mean over 90 random shapes each: a partial last vector
     1.25x in f64 (7x21x3000 about 2x) and 1.16x in f32, few rows with a deep B
-    1.19x and 1.25x. A wide N in f64 gains 1.21x over 100 shapes.
+    1.19x and 1.25x. A wide N in f64 gains 1.21x over 100 shapes, and 1.13x
+    at N of 512, 1024, 2048 and 4096 up to 80 rows (0.98-1.27x).
 
     What lost and stays out: 100 or more rows over a K under about 25
     (112x3500x12 0.56x), 10-12 rows with N of 9-15 (12x9x15644 0.78x), 23-39
