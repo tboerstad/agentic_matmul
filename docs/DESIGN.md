@@ -2495,8 +2495,8 @@ With the caches evicted before each call, one core gained 1.8x in f64 and 1.5x
 in f32.
 
 What did not work: sweeping B where it lies, without the copy (its rows are a
-page apart and it loses on several shapes), a B block of 640 KB or more (it
-falls out of the L2, 1024x1024x256 0.58x), and f32 on 4 cores (0.90-1.03x),
+page apart and it loses on several shapes), a B block of 2 MB (it falls
+out of the L2, 1024x1024x256 0.58x), and f32 on 4 cores (0.90-1.03x),
 where the four cores already keep up with C.
 
 ## Small f32 and f64 products: even tiles, picked per call
