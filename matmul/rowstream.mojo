@@ -278,9 +278,64 @@ def row_stream_l2_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     return _l2_wide_ok[dtype](m, n, k, b_bytes)
 
 
+def _medium_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`row_stream_small_ok` past two vectors of N, with K down to 2 N. The
+    other routes ran these on one core until a product size or a K (512) that
+    depends on the rows, and the bounds below stop where they start to thread:
+    f64 4x50x655 reads 2.1x and 4x50x901 level.
+
+    Emerald Rapids VM, 4 cores, separate processes, 80-260 random shapes per
+    mean. K under 16 N: f64 1.8x and f32 1.5x in a loop, about 1.7x right after
+    an f32 300^3 call. K from 16 N, which `row_stream_small_ok` left out: 1.4x
+    and 1.3x. On a cold pool one core does all the parts: 1.17x and 1.2x under
+    16 N, with single shapes behind (f32 4x78x794 0.83x), and 1.35x and 2.9x
+    from 16 N.
+
+    Left out: f64 with 4-6 rows past 88 columns (5x98x227 0.78x) and with 5-6
+    rows under 2^17 multiply-adds (6x59x362 0.88x); f32 with 8 rows past 64
+    columns (8x89x404 0.70x after the f32 call); f32 with up
+    to 8 rows on 5 or more whole vectors (7x88x437 0.96x), with 9 rows on whole
+    vectors from 2^19 multiply-adds (9x64x1366 0.83x) and past 15 rows
+    (24x44x264 0.91x). The lower size limits sit where cold calls stop losing
+    (f32 at 10-15 rows under 24 * 2^14 multiply-adds 0.97x)."""
+    comptime W = simd_width_of[dtype]()
+    if m < 2 or m > 28 or k < 2 * n or n <= 2 * W or n > 200:
+        return False
+    var mnk = m * n * k
+    if mnk < (5 << 14) or mnk >= (1 << 20) or physical_cores() < 4:
+        return False
+    var g = mnk >> 14
+    comptime if dtype == DType.float64:
+        if m <= 6:
+            return (
+                (n <= 13 * W and g < 8) if m <= 3
+                else (n <= 11 * W and (6 if m == 4 else 8) <= g < 12)
+            )
+        if m <= 8:
+            return n < 7 * W and 10 <= g < 12
+        if m <= 15:
+            return g < 32 and (
+                g >= (12 if m == 9 else 15) if n < 7 * W else k > 512
+            )
+        return n < 3 * W and 20 <= g < 30
+    else:
+        if m > 15 or (n % W == 0 and n >= 5 * W and m <= 8):
+            return False
+        if m <= 6:
+            return 8 <= g < 16 if m <= 3 else 15 <= g < 24
+        if n > (7 if 9 <= m <= 11 else (4 if m == 8 else 6)) * W:
+            return False
+        if m <= 8:
+            return 16 <= g < (24 if n > 4 * W else 32)
+        return g >= (18 if m == 9 else 24) and (
+            g < 32 or (m == 9 and n % W != 0)
+        )
+
+
 def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Whether to split K over the cores for a B that fits in one core's L2,
-    under few rows and a narrow N (K at least 16 N). The other routes start to
+    under few rows and a narrow N (K at least 16 N here;
+    `_medium_k_ok` takes a shorter K over a wider N). The other routes start to
     split K at a B of about 0.6 L2 and ran most of these on one core.
 
     Emerald Rapids VM, 4 cores, separate processes against the other routes,
@@ -291,15 +346,17 @@ def row_stream_small_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     the other routes waited for the helpers to wake. A job under about 3 us on
     one core gains little, hence the floors.
 
-    What lost and stays out: K under 16 N, where adding up the partial Cs
-    weighs in (14x32x360 0.79x), N of 5 or more whole vectors (f64 4x64x1440
-    0.93x, f32 5x96x1800 0.83x, most level), 16 or more rows past one vector of N (f32 23x18x975 0.79x) or past
+    What lost and stays out: N up to two vectors with K under 16 N, where
+    adding up the partial Cs weighs in, most N of 5 or more whole vectors (f64
+    4x64x1440 0.93x, f32 5x96x1800 0.83x), 16 or more rows past one vector of N (f32 23x18x975 0.79x) or past
     3 * 2^17 multiply-adds (20x3x8187 0.72x after the f32 call), and from 2^19
     more than 10 rows, where the other routes thread (14x45x1024 0.97x). They
     do so too for f64 with 5-8 rows and N from 40 (6x50x1000 0.94x). Fewer
     than 4 cores are unmeasured and keep the other routes."""
     comptime W = simd_width_of[dtype]()
     comptime F64 = dtype == DType.float64
+    if _medium_k_ok[dtype](m, n, k):
+        return True
     if m < 2 or m > 64 or n < 3 or n > 9 * W or k < 16 * n:
         return False
     var mnk = m * n * k
