@@ -256,6 +256,15 @@ def pool_ready(workers: Int) -> Bool:
         return False
 
 
+def pool_free() -> Bool:
+    """Whether a call would go through the pool, waking it if it sleeps: no
+    other call is in it, and it is not off (see the JIT note above)."""
+    try:
+        return _shared()[].spin_ns != 0 and _shared()[].cells[_LOCK].load() == 0
+    except:
+        return False
+
+
 @no_inline
 def _spin_slot_slow() -> Int:
     """Fill the spin-window slot from the pool's shared state (value + 1)."""

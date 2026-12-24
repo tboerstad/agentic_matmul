@@ -67,6 +67,33 @@ def check_special(v: BFloat16) raises:
                     raise Error("a special value was lost at", i, j)
 
 
+def check_loop(m: Int, n: Int, k: Int) raises:
+    """A small product in a loop: the first calls run on one core, the later
+    ones wake the pool (`amx_loop`). Every call gives the exact result."""
+    var a = Matrix[DType.bfloat16](m, k)
+    var b = Matrix[DType.bfloat16](k, n)
+    fill(a, 1 + m)
+    fill(b, 7 + n)
+    var want = Matrix[DType.bfloat16](m, n)
+    for i in range(m):
+        for j in range(n):
+            var dot = Float32(0)
+            for p in range(k):
+                dot += Float32(a[i, p]) * Float32(b[p, j])
+            want[i, j] = BFloat16(dot)
+    var cs = List[Matrix[DType.bfloat16]]()
+    for _ in range(300):
+        cs.append(Matrix[DType.bfloat16](m, n, fill=nan[DType.bfloat16]()))
+    # Checked after the loop, whose calls have to follow each other closely.
+    for x in range(300):
+        matmul_dispatch(cs[x], a, b)
+    for x in range(300):
+        for i in range(m * n):
+            if not (cs[x].data[i] == want.data[i]):
+                raise Error("wrong in call", x, "of a loop of", m, n, k)
+    print("  loop M=", m, "N=", n, "K=", k, "| OK")
+
+
 def main() raises:
     if not amx_bf16_usable():
         print("SKIP: no AMX-BF16")
@@ -79,6 +106,15 @@ def main() raises:
         for w in [1, 2, 3, 4]:
             check(ms[i], ns[i], ks[i], w)
             check(ms[i], ns[(i + 3) % 10], ks[(i + 7) % 10], w)
+    # Short K and narrow N, on as many blocks as workers and more.
+    check(391, 33, 50, 4)
+    check(544, 128, 16, 4)
+    check(97, 575, 17, 4)
+    # The row split, the column split of the sweep, and one that stays serial.
+    check_loop(200, 100, 30)
+    check_loop(128, 128, 128)
+    check_loop(48, 128, 176)
+    check_loop(56, 126, 176)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")

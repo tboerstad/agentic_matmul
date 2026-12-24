@@ -53,6 +53,10 @@ comptime SLOT_CORES = 11
 # the tile unit is awake, and how many asks in a row came close together.
 comptime AMX_SLOT_ASK = 0
 comptime AMX_SLOT_STREAK = 1
+# When a bf16 product too small to wake the pool last asked on this core to
+# run on all cores, and when its unbroken run of asks began (`amx_loop`).
+comptime AMX_SLOT_LOOP_LAST = 2
+comptime AMX_SLOT_LOOP_START = 3
 comptime _AMX_CORES = 256
 
 

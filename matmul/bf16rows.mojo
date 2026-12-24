@@ -17,6 +17,9 @@ costs no extra packing.
 
 from matmul.amx import (
     _HAS_AVX512_BF16,
+    _LOOP_MIN_WORK,
+    amx_loop,
+    amx_small_split_ok,
     _amx_configure,
     _amx_release,
     _tile_dpbf16ps,
@@ -434,6 +437,11 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     ragged: the sweep can then split the columns without sharing lines of C,
     and packs less B (256^3 0.74x, 320^3 0.67x, 311x320x192 0.80x). From 2^21
     fewer row blocks than cores (55x295x213 0.54x)."""
+    return _small_rows_ok(m, n, k) or _sweep_behind(m, n, k)
+
+
+def _sweep_behind(m: Int, n: Int, k: Int) -> Bool:
+    """The shapes of `bf16_rows_ok` whatever the size of the product."""
     var work = m * n * k
     if m < 48 or n < 36 or n > 400 or k < 48 or k > 248 or work < (1 << 19):
         return False
@@ -456,17 +464,33 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     return n <= 320
 
 
+def _small_rows_ok(m: Int, n: Int, k: Int) -> Bool:
+    """From 5 * 2^17 to 2^21 on several cores, with a row block for each core:
+    shorter K and narrower N than above, where the sweep runs on one core."""
+    var work = m * n * k
+    return (
+        _LOOP_MIN_WORK <= work <= (1 << 21) and physical_cores() > 1 and m > 96
+        and ceildiv(m, 32) >= physical_cores()
+        and n >= 33 and k >= 16 and k <= 500
+    )
+
+
 def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape of `bf16_rows_ok` on at this moment, 0
     to leave it to the main sweep. Past 2^22, where that one always threads,
     it holds up better when calls come milliseconds apart (1477x118x250
-    0.88x). Up to 2^22 all cores only right after another AMX call, as in
-    `_amx_workers`, and only while the helpers are up: a run of three 122x89x80
-    calls that woke them took 70 us against 25. Otherwise up to 2^21, where
-    the main sweep uses one core too, the calling thread, and also for fewer
-    row blocks than cores (three workers of four read 0.6-1.6x from run to
-    run: 80x59x237, 68x148x185). On one thread not past 320 columns nor
-    under 64 columns or K (295x37x121 0.79x, 339x58x54 0.89x)."""
+    0.88x). From 2^21 to 2^22 all cores only right after another AMX call, as
+    in `_amx_workers`, and only while the helpers are up: a run of three
+    122x89x80 calls that woke them took 70 us against 25. Up to 2^21 a loop
+    of calls may wake them too, but only after 100 us (`amx_loop`): 40 random
+    shapes in loops of their own, separate processes, 1.0-2.5x over one core,
+    geometric mean 1.6x. Where the columns divide, the sweep takes them
+    (`amx_small_split_ok`: 128^3 1.9x against 1.4x here). Otherwise up to
+    2^21 the calling thread, for the shapes where this kernel leads on one
+    core, and also for fewer row blocks than cores (three workers of four read
+    0.6-1.6x from run to run: 80x59x237, 68x148x185). On one thread not past
+    320 columns nor under 64 columns or K (295x37x121 0.79x, 339x58x54
+    0.89x)."""
     var cores = physical_cores()
     var alone = 1 if 64 <= n <= 320 and k >= 64 else 0
     if cores == 1:
@@ -474,6 +498,12 @@ def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     var work = m * n * k
     if work > (1 << 22):
         return cores if pool_active_within(200_000) else 0
-    if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
-        return cores
-    return alone if work <= (1 << 21) else 0
+    if work > (1 << 21):
+        if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
+            return cores
+        return 0
+    if _small_rows_ok(m, n, k) and amx_loop(cores):
+        # The sweep is ahead where it splits whole j-tiles of B.
+        var columns = amx_small_split_ok(m, n, k) and (n == 128 or n >= 224 or k % 32 == 0)
+        return 0 if columns else cores
+    return alone if _sweep_behind(m, n, k) else 0
