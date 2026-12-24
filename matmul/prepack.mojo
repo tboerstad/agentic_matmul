@@ -275,9 +275,17 @@ def _f16_pre_ok(m: Int, n: Int, k: Int) -> Bool:
     with `matmul_dispatch`: on its shapes 1.02-2.0x, median 1.3x."""
     var work = m * n * k
     if num_physical_cores() == 1:
-        return (f16_hilo_gemm_ok(m, n, k) or f16_hilo_small_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k)) and (
-            work >= (1 << 19) or amx_awake(m, n, 2 * k // 3)
-        )
+        if work >= (1 << 19):
+            return f16_hilo_gemm_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k)
+        var small = f16_hilo_small_ok(m, n, k)
+        if not small and not _f16_pre_one_core_ok(m, n, k):
+            return False
+        # Two thirds of K as in `matmul_dispatch`, which asks again when this
+        # says no to one of its own shapes.
+        var awake = amx_awake[RECORD=False](m, n, 2 * k // 3)
+        if awake or not small:
+            _ = amx_awake(m, n, 2 * k // 3)
+        return awake
     if not (f16_hilo_gemm_ok(m, n, k) or _f16_pre_more_ok(m, n, k)):
         return False
     # Smaller calls thread only while the pool is warm. From here on a call
@@ -310,7 +318,7 @@ def _f16_pre_more_ok(m: Int, n: Int, k: Int) -> Bool:
         return (
             m >= 5 and n >= 96 and k >= 64 and work >= (1 << 19)
             and (m >= 8 or n * k <= (1 << 21))
-        )
+        ) or (m >= 12 and n >= 96 and work >= (1 << 22))
     if n >= 96:
         return (k >= 48 and work >= (1 << 21)) or work >= (1 << 22)
     if m < 150:

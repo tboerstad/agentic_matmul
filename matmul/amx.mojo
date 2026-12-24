@@ -357,7 +357,7 @@ def _ticks_and_core() -> Tuple[Int, Int]:
 
 
 @no_inline
-def amx_awake(m: Int, n: Int, k: Int) -> Bool:
+def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int) -> Bool:
     """Whether a bf16 product `amx_small_bf16_ok` lets through should run on the
     tiles, given how long ago the last one asked.
 
@@ -370,11 +370,15 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
     after an f32 300^3 call 1.2-3.7x from 2^17 and down to 0.4x below,
     after a 2 ms sleep 0.97-1.6x from 2^18 and 0.4-1.3x below.
 
-    Each core powers its own unit, so each keeps its own time and count."""
+    Each core powers its own unit, so each keeps its own time and count.
+    Without RECORD the ask leaves no trace, for a caller that may hand the
+    call on to a route that asks again: a second ask within the same call
+    would take the first one for a loop."""
     var here = _ticks_and_core()
     var slots = amx_core_slots(here[1])
     var gap = here[0] - slots[AMX_SLOT_ASK]
-    slots[AMX_SLOT_ASK] = here[0]
+    comptime if RECORD:
+        slots[AMX_SLOT_ASK] = here[0]
     var streak = slots[AMX_SLOT_STREAK]
     if gap < _AMX_AWAKE_TICKS:
         if streak >= _AMX_STREAK:
@@ -391,7 +395,8 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
             >= 8192 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
         )
     )
-    slots[AMX_SLOT_STREAK] = _AMX_STREAK if big else streak
+    comptime if RECORD:
+        slots[AMX_SLOT_STREAK] = _AMX_STREAK if big else streak
     return big
 
 

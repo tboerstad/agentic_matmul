@@ -514,8 +514,14 @@ def _worker[
 @always_inline
 def hilo_panel_bytes(k: Int) -> Int:
     """Bytes from one 32-column panel to the next in a B split over the whole
-    of K by `hilo_split_b`."""
-    return ceildiv(k, 32) * _STEP + _SKEW
+    of K by `hilo_split_b`. The kernel reads K in chunks, one chunk of each
+    panel of a group at a time. From 512 rows a pad puts neighbouring panels
+    an odd multiple of 8 KB apart within the 128 KB that the L2 sets span, so
+    that those chunks do not share sets (as `amx_prepacked_tile_elems`)."""
+    var bytes = ceildiv(k, 32) * _STEP + _SKEW
+    if k >= 512:
+        bytes += (8192 + 16384 - (bytes - _SKEW) % 16384) % 16384
+    return bytes
 
 
 def hilo_split_b(b: Matrix[_F16], dst: Pointer[UInt8, MutUntrackedOrigin]) -> Bool:
