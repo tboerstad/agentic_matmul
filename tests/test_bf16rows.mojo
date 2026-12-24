@@ -116,6 +116,10 @@ def main() raises:
     check(391, 33, 50, 4)
     check(544, 128, 16, 4)
     check(97, 575, 17, 4)
+    # 16-row blocks: a last block of one row, and one block for each worker.
+    check(49, 90, 70, 4)
+    check(64, 45, 101, 4)
+    check(33, 150, 40, 3)
     # The row split, the column split of the sweep, and one that stays serial.
     check_loop(200, 100, 30)
     check_loop(128, 128, 128)
@@ -124,6 +128,8 @@ def main() raises:
     check_loop(28, 986, 54)
     check_loop(12, 416, 200)
     check_loop(400, 17, 130)
+    check_loop(34, 181, 180)
+    check_loop(82, 211, 171)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")
