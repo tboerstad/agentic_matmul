@@ -62,6 +62,9 @@ crashes the process (a segfault at exit for any script that ends within
 `mojo build`, or loaded from a shared library, lives in a mapped file that
 stays until the process ends, so it uses the pool. The launcher tells the
 two apart with `dladdr`, which finds no loaded object for JIT memory.
+
+On a thread without a Mojo runtime every call runs on that thread alone (see
+`_has_runtime`).
 """
 
 from matmul.static_slots import (
@@ -125,6 +128,15 @@ def _fork_join_plain[FuncType: def(Int) -> None](
         tg.create_task(_run_task(func_ptr, i))
     func(0)
     tg.wait()
+
+
+@always_inline
+def _has_runtime() -> Bool:
+    """Whether the calling thread has a Mojo runtime to start tasks in (about
+    12 ns). A C or Python program that calls into a shared library built from
+    this code has none unless it made one, and starting a task there crashes
+    the process, so its calls run on the calling thread."""
+    return external_call["KGEN_CompilerRT_AsyncRT_GetCurrentCPUDevice", Int]() != 0
 
 
 # --- The shared pool --------------------------------------------------------
@@ -258,7 +270,10 @@ def pool_ready(workers: Int) -> Bool:
 
 def pool_free() -> Bool:
     """Whether a call would go through the pool, waking it if it sleeps: no
-    other call is in it, and it is not off (see the JIT note above)."""
+    other call is in it, it is not off (see the JIT note above), and there is
+    a runtime to start the helpers in."""
+    if not _has_runtime():
+        return False
     try:
         return _shared()[].spin_ns != 0 and _shared()[].cells[_LOCK].load() == 0
     except:
@@ -501,6 +516,10 @@ def fork_join[FuncType: def(Int) -> None](func: FuncType, num_workers: Int):
     them. See the module docstring."""
     if num_workers <= 1:
         func(0)
+        return
+    if not _has_runtime():
+        for i in range(num_workers):
+            func(i)
         return
     if num_workers > _IDX_MASK:
         _fork_join_plain(func, num_workers)
