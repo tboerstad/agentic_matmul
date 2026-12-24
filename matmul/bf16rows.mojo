@@ -409,7 +409,7 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
     # A call on one core says nothing about the others' tile units, and the
     # stamp cost tiny calls 10% (see `amx_bf16_gemm_geo`).
     if w > 1 or a.rows * a.cols * b.cols > (1 << 21):
-        amx_threads_done()
+        amx_threads_done(w)
     ws.release()
 
 

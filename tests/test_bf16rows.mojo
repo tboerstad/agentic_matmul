@@ -124,4 +124,8 @@ def main() raises:
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")
+    # The library declares `__errno_location` (`amx_loop`), as `open` does:
+    # another signature for it would not build here.
+    with open("/dev/null", "r") as f:
+        _ = f.read()
     print("ALL OK")

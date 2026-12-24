@@ -114,7 +114,7 @@ from matmul.static_slots import (
 )
 from matmul.workspace import Scratch
 from std.atomic import Atomic
-from std.ffi import _Global, external_call
+from std.ffi import _Global, c_int, external_call
 from std.math import ceildiv
 from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation, bitcast
 from std.sys import CompilationTarget, num_physical_cores, size_of
@@ -442,7 +442,8 @@ def amx_loop(workers: Int) -> Bool:
     # not, a caller moves between cores.
     var caller = here[1]
     comptime if CompilationTarget.is_linux():
-        caller = external_call["__errno_location", Int]()
+        # The standard library's signature: two for one symbol do not build.
+        caller = Int(external_call["__errno_location", Pointer[c_int, MutUntrackedOrigin]]())
     if slots[LOOP_CALLER] != caller:
         slots[LOOP_CALLER] = caller
         slots[LOOP_OTHER] = last
@@ -457,11 +458,13 @@ def amx_loop(workers: Int) -> Bool:
     return now - slots[LOOP_AMX_END] < _AMX_AWAKE_TICKS and pool_ready(workers)
 
 
-def amx_threads_done():
-    """After a threaded AMX call, on the caller: the tile units of the cores
-    are awake (`amx_recent`, `amx_loop`)."""
+def amx_threads_done(threads: Int):
+    """After an AMX call on `threads` threads, on the caller, for `amx_recent`.
+    `amx_loop` only counts calls on several: one thread leaves the tile units
+    of the other cores asleep."""
     amx_stamp()
-    loop_slots()[LOOP_AMX_END] = _ticks_and_core()[0]
+    if threads > 1:
+        loop_slots()[LOOP_AMX_END] = _ticks_and_core()[0]
 
 
 @always_inline
@@ -3463,8 +3466,8 @@ def _amx_bf16_gemm_geo_impl[
     # Only calls past 2^21, the smallest the recency rule threads: the
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
     # (133x71x30 0.90x).
-    if m * n * k > (1 << 21):
-        amx_threads_done()
+    if m * n * k > (1 << 21) or num_workers > 1:
+        amx_threads_done(num_workers)
 
 
 @no_inline
