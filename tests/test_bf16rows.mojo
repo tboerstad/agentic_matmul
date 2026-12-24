@@ -121,6 +121,9 @@ def main() raises:
     check_loop(128, 128, 128)
     check_loop(48, 128, 176)
     check_loop(56, 126, 176)
+    check_loop(28, 986, 54)
+    check_loop(12, 416, 200)
+    check_loop(400, 17, 130)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")
