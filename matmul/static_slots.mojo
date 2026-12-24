@@ -20,8 +20,8 @@ this code), and only the first use per slot pays for the lookup.
 A slot is written with one plain word store of a value that never changes
 afterwards, so threads racing on the first use store the same word and a
 reader sees either 0 (and looks the value up itself) or the final value.
-The exceptions are `SLOT_LAST_END`, `SLOT_AMX_ASK` and `SLOT_AMX_STREAK`, which
-callers overwrite; a lost or stale write there only makes one guess wrong
+The exceptions are `SLOT_LAST_END`, `SLOT_AMX_ASK`, `SLOT_AMX_STREAK` and
+`SLOT_AMX_CORE`, which callers overwrite; a lost or stale write there only makes one guess wrong
 about whether the pool or the tile unit is warm.
 
 The slots must not be read after the runtime has destroyed its globals
@@ -49,10 +49,12 @@ comptime SLOT_WORKSPACE_HUGE = 9
 comptime SLOT_L3 = 10
 # The number of physical cores + 1 (see dispatch.mojo).
 comptime SLOT_CORES = 11
-# When a small bf16 product last asked whether the tile unit is awake, and how
-# many asks in a row came close together (see `amx_awake` in amx.mojo).
+# When a small bf16 product last asked whether the tile unit is awake, how many
+# asks in a row came close together, and the core of the last one + 1 (see
+# `amx_awake` in amx.mojo).
 comptime SLOT_AMX_ASK = 12
 comptime SLOT_AMX_STREAK = 13
+comptime SLOT_AMX_CORE = 14
 
 
 @no_inline

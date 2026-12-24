@@ -100,11 +100,11 @@ from matmul.tile import Tile
 from matmul.static_slots import (
     SLOT_AMX_ASK,
     SLOT_AMX_BF16,
+    SLOT_AMX_CORE,
     SLOT_AMX_FP16,
     SLOT_AMX_STREAK,
     static_slots,
 )
-from std.time import perf_counter_ns
 from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
@@ -112,6 +112,7 @@ from std.math import ceildiv
 from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation, bitcast
 from std.sys import CompilationTarget, num_physical_cores, size_of
 from std.sys.intrinsics import (
+    _RegisterPackType,
     llvm_intrinsic,
     masked_load,
     masked_store,
@@ -318,7 +319,8 @@ def amx_small_bf16_ok(m: Int, n: Int, k: Int) -> Bool:
     return (
         m > 8
         and n >= 8
-        and k >= 8
+        # 32 rows and more with a K of 8-15 stay where `amx_shape_ok` left them.
+        and k >= (8 if m < 32 else 16)
         and m * n * k < (1 << 19)
         and m * n * k
         >= 20000 + 1843 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
@@ -326,10 +328,25 @@ def amx_small_bf16_ok(m: Int, n: Int, k: Int) -> Bool:
 
 
 # A small product goes to the tiles after this many asks in a row, each within
-# `_AMX_AWAKE_NS` of the one before.
+# `_AMX_AWAKE_TICKS` of the one before. The time stamp counter of the AMX parts
+# runs at 2-3 GHz, so these are about 60 us and 0.4 ms.
 comptime _AMX_STREAK = 2
-comptime _AMX_AWAKE_NS = 60_000
-comptime _AMX_NAP_NS = 400_000
+comptime _AMX_AWAKE_TICKS = 130_000
+comptime _AMX_NAP_TICKS = 850_000
+
+
+@always_inline
+def _ticks_and_core() -> Tuple[Int, Int]:
+    """The time stamp counter and an id of the core it was read on, from one
+    instruction. The runtime's clock and sched_getcpu go through the kernel's
+    shared page, which made a call after a 2 ms sleep about 4% slower. (0, 0)
+    off x86."""
+    comptime if CompilationTarget.is_x86():
+        var r = llvm_intrinsic[
+            "llvm.x86.rdtscp", _RegisterPackType[Int64, Int32]
+        ]()
+        return (Int(r[0]), Int(r[1]))
+    return (0, 0)
 
 
 @no_inline
@@ -343,22 +360,30 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
     up to 0.4 ms apart when they are big enough to earn the wait back in one
     call, and calls further apart only near the 2^19 cutoff with tiles at
     least half full. Emerald Rapids, 9-31 rows on tiles against AVX-512: right
-    after an f32 300^3 call 1.0-3.7x from 3 * 2^15 and down to 0.4x below,
-    after a 2 ms sleep 0.97-1.6x from 2^18 and 0.4-1.3x below."""
+    after an f32 300^3 call 1.2-3.7x from 2^17 and down to 0.4x below,
+    after a 2 ms sleep 0.97-1.6x from 2^18 and 0.4-1.3x below.
+
+    Each core powers its own unit, so an ask from another core than the last
+    one's counts as the first after a long pause. Several threads calling at
+    once then mostly stay on AVX-512, as they did before."""
     var slots = static_slots()
-    var now = perf_counter_ns()
+    var here = _ticks_and_core()
+    var now = here[0]
     var gap = now - slots[SLOT_AMX_ASK]
+    if here[1] + 1 != slots[SLOT_AMX_CORE]:
+        gap = _AMX_NAP_TICKS
+        slots[SLOT_AMX_CORE] = here[1] + 1
     slots[SLOT_AMX_ASK] = now
     var streak = slots[SLOT_AMX_STREAK]
-    if gap < _AMX_AWAKE_NS:
+    if gap < _AMX_AWAKE_TICKS:
         if streak >= _AMX_STREAK:
             return True
         streak += 1
     else:
         streak = 0
     var mnk = m * n * k
-    var big = mnk >= (3 << 15) and (
-        gap < _AMX_NAP_NS
+    var big = mnk >= (1 << 17) and (
+        gap < _AMX_NAP_TICKS
         or (
             mnk >= (1 << 18)
             and 2 * mnk
@@ -373,8 +398,10 @@ def amx_awake(m: Int, n: Int, k: Int) -> Bool:
 def amx_note_awake():
     """Record that a tile product just ran, for the next `amx_awake`."""
     var slots = static_slots()
-    slots[SLOT_AMX_ASK] = perf_counter_ns()
+    var here = _ticks_and_core()
+    slots[SLOT_AMX_ASK] = here[0]
     slots[SLOT_AMX_STREAK] = _AMX_STREAK
+    slots[SLOT_AMX_CORE] = here[1] + 1
 
 
 @always_inline

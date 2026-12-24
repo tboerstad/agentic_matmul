@@ -2507,12 +2507,14 @@ then waits 2-5 us.
 
 `amx_awake` decides from the time since the last such call. Within 60 us of the
 one before, the third call in a row goes to the tiles. Up to 0.4 ms apart, a
-product of 3 * 2^15 or more goes at once, since one call earns the wait back.
-After a longer pause only products near 2^19 with tiles at least half full do.
+product of 2^17 or more goes at once, since one call earns the wait back.
+After a longer pause, or when the last call ran on another core, only products
+near 2^19 with tiles at least half full do.
 
 Emerald Rapids VM, separate processes against main, in a loop: 16x64x64 1.9x,
-24x64x64 2.6x, 20x100x100 3.1x, 31x128x64 4.6x. Calls after a 2 ms sleep are
-level.
+24x64x64 2.7x, 20x100x100 3.2x, 31x128x64 4.8x, and 60 random shapes of 2^13 to
+2^21 multiply-adds 1.39x in the geomean, 0.95x at worst. Right after an f32
+300^3 call the 60 read 1.05-1.08x, after a 2 ms sleep 0.97-1.04x (A/A 1.00-1.03).
 
 Two things that did not work: asking the clock on the 32-row shapes that always
 ran on the tiles (up to 10% on a 500 ns call), and keeping those off the tiles
