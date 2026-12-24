@@ -2642,33 +2642,36 @@ def _amx_narrow_pieces(m: Int, n: Int, k: Int) -> Int:
     var jt = ceildiv(n, 32)
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
-    var workers = num_physical_cores()
     if n > 208:
         # A wider B, past K 1536, where the geometry has no pieces: under 2048
-        # rows up to K 2048, and K blocks of 2048 past that. At most 7/8 of
-        # the L2 holds it. One core, in one process with the geometry before
-        # it, 60 random shapes: 1.0-1.46x, most at 1.15-1.4x (956x237x1813
-        # 1.42x, 1957x226x2175 1.46x, 2033x246x3889 1.38x, 917x309x2680
-        # 1.23x), 0.96-1.0x while another tenant held half of the core. 4
-        # cores to N = 224: 0.95-1.26x (1292x213x2798 1.26x, 1822x214x1892
-        # 1.21x), 1.5-1.8x with cores slowed. Out: more than 11 j-tiles past K
-        # 2048 (level to 0.82x), 4 cores from 8 j-tiles (1226x245x3070 0.92x,
-        # 480x253x2855 0.88x), and fewer rows (301x274x3626 0.96x,
-        # 582x209x1766 0.92x on 4 cores).
-        if 8 * jt * ceildiv(k, 32) * 2048 > 7 * l2_eff or k <= 1536:
+        # rows up to K 2047, and in 2048-deep K blocks past that (from 2048
+        # rows it has pieces up to K 3072). At most 7/8 of the L2 holds it.
+        # One core, against the geometry before it, 60 random shapes:
+        # 1.0-1.46x, most at 1.15-1.4x (956x237x1813 1.42x, 1957x226x2175
+        # 1.46x, 2033x246x3889 1.38x, 772x267x3301 1.27x), 0.96-1.0x while
+        # another tenant held half of the core. 4 cores to N = 224:
+        # 0.95-1.34x (720x213x3193 1.34x, 1292x213x2798 1.26x, 1822x214x1892
+        # 1.21x). Out: more than 9 j-tiles past K 2048 (1866x313x2400 0.85x,
+        # 1756x302x2679 1.11x), 4 cores from 8 j-tiles (1226x245x3070 0.92x,
+        # 480x253x2855 0.88x), and fewer rows (one core 460x222x4000 0.75x,
+        # 512x214x3905 0.91x; 4 cores 582x209x1766 0.92x).
+        var short = k < 2048
+        if (
+            k <= 1536 or n > 512 or (m >= 2048 and k <= 3072)
+            or m < (256 if short else 384)
+            or 8 * jt * ceildiv(k, 32) * 2048 > 7 * l2_eff
+        ):
             return 0
-        var short = k <= 2048
-        if short and m >= 2048:
-            return 0
-        if workers == 1:
-            return 10 if m >= (256 if short else 448) and jt <= (16 if short else 11) else 0
-        if n > 224 or m < (768 if short else 384):
+        if physical_cores() == 1:
+            return 10 if short or (m >= 768 and jt <= 9) else 0
+        if n > 224 or (short and m < 768):
             return 0
     elif (
         m < 256 or n < 36 or k < 800 or (n > 64 and k < 1536)
         or 4 * jt * ceildiv(k, 32) * 2048 > 3 * l2_eff
     ):
         return 0
+    var workers = num_physical_cores()
     if workers == 1:
         return 0 if k > 6000 else (10 if jt >= 5 else 8)
     # At least two row blocks per worker, as on the 4 cores measured: with one,
