@@ -99,6 +99,9 @@ def main() raises:
             # large column groups.
             var sb = [1, 4, 16][(i + g) % 3]
             check(ms[i], ns[i], ks[i], gms[g], gns[g], sb, [16, 2, 5][g % 3], [1, 16, 3][(i + g) % 3])
+    # The two-row-block band of the dispatch gate.
+    check(48, 300, 260, 0, 0, 0, 0, 0)
+    check(57, 443, 700, 0, 0, 0, 0, 0)
     for in_a in [True, False]:
         for v in [inf[DType.float16](), -inf[DType.float16](), nan[DType.float16]()]:
             check_special(v, in_a, 0, 0)

@@ -203,7 +203,8 @@ def matmul_prepacked[
         # 256x512x256 1.6x, 1024^3 and 128x300x1000 1.6-1.7x, 256x2048x2048
         # 1.5x, 96x11008x2048 1.2x, 128x1024x512 1.05x).
         if _f16_hilo_pre_ok(m, n, k) and not (
-            f16_hilo_gemm_ok(m, n, k)
+            m >= 60
+            and f16_hilo_gemm_ok(m, n, k)
             and (m * n * k >= (1 << 27) or pool_warm_peek())
         ):
             var g = _amx_geometry(pb.kc_len)
