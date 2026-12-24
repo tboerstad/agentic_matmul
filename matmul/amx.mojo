@@ -2621,6 +2621,36 @@ def amx_bf16_ksplit_few[
     )
 
 
+def _amx_narrow_pieces(m: Int, n: Int, k: Int) -> Int:
+    """The K piece length, in 32-deep steps, for a bf16 product with a narrow
+    N, a deep K and more than a few rows; 0 for the other shapes.
+
+    All of the packed B stays in the L2 as one group, and K is swept in
+    pieces of 8 steps: the 16 KB of A that a piece holds stay in the L1 for
+    every j-tile after the first. One K block without pieces, or 2048-deep K
+    blocks, read A from the L2 again for each j-tile, and with a B this narrow
+    A is most of the traffic. Emerald Rapids, 4 cores, in one process with the
+    geometry before it, 60 random shapes: 1.05-1.47x (4161x153x3227 1.47x,
+    2606x132x4230 1.39x, 1555x98x5421 1.35x, 3118x56x7250 1.33x, 686x205x1815
+    1.17x, 4604x45x850 1.15x), in loops of separate processes 1.10x; on one
+    core 1.2x (45 random shapes). Pieces of 6 or 16 steps were 1-7% slower; from
+    5 j-tiles 10 steps were 1-4% faster.
+    Out: N from 230 (549x503x1407 0.86x, 531x303x859 0.95x), K under 1500 with
+    more than two j-tiles (level), K past 6000 on one core (592x89x7851 and
+    1188x92x7794 0.96x), N under 36 (4407x33x6495 1.0x) and few rows
+    (128x137x8327 0.38x: the K split's shapes)."""
+    var jt = ceildiv(n, 32)
+    var l2 = l2_cache_size()
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    if (
+        m < 256 or n < 36 or n > 208 or k < 800 or (n > 64 and k < 1536)
+        or 4 * jt * ceildiv(k, 32) * 2048 > 3 * l2_eff
+        or (k > 6000 and physical_cores() == 1)
+    ):
+        return 0
+    return 10 if jt >= 5 else 8
+
+
 def amx_bf16_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], pre: Int = 0):
@@ -2660,6 +2690,13 @@ def amx_bf16_gemm[
             a.rows, a.cols, b.cols, dtype == DType.bfloat16, dtype == DType.bfloat16
         )
         var piece = g[3]
+        comptime if dtype == DType.bfloat16:
+            var short = _amx_narrow_pieces(a.rows, b.cols, a.cols)
+            if short > 0:
+                amx_bf16_gemm_geo(
+                    c, a, b, a.cols, ceildiv(b.cols, 32), 64, 0, short, 1, pre=pre
+                )
+                return
         # Deep K (K blocks), wide N, bf16: K blocks of one L1 piece of A (16
         # steps), 16 j-tiles a group, hinted B loads; the first j-tile of a
         # block leaves its A tiles in the worker's contiguous block, so each
