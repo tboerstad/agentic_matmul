@@ -776,7 +776,7 @@ def _one_core_few_ok(m: Int, n: Int, k: Int) -> Bool:
     19x155x2015 1.35x, 16x283x204 1.15x). Out: fewer rows (12x291x1198 0.98x,
     10x481x1548 0.74x), narrow N (18x31x671 0.88x), a short K (23x719x34 0.79x)
     and a split B past about the L2 (18x695x626 0.83x, 22x1586x264 0.90x)."""
-    return m >= 15 and m < 28 and n >= 48 and k >= 80 and n * k <= (9 << 15)
+    return m >= 15 and m < 28 and n >= 48 and k >= 80 and n * k <= (5 << 16)
 
 
 def f16_hilo_small_ok(m: Int, n: Int, k: Int) -> Bool:
