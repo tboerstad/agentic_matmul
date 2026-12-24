@@ -752,19 +752,22 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     1.6x, 60x96x92 1.4x, 438x56x47 1.5x, 84x290x70 1.5x, 38x78x1015 1.4x).
     Level or behind: under 40 columns at the small end
     (267x28x76 0.95x, 295x31x81 0.98x) and
-    under 2048 elements of C at a K under 560 (40x40x340 and 33x61x300 0.89x,
-    76x18x483 0.94x). Past it they gain too, from 18 columns: 35 random shapes
-    1.0-1.6x, median 1.28x (31x57x1044 1.61x, 56x26x1977 1.59x, 32x45x1492
-    1.45x)."""
+    under 2048 elements of C at a short K (`_one_core_small_c_ok`)."""
     var work = m * n * k
-    if work < (1 << 19):
-        return False
-    if _one_core_few_ok(m, n, k) or (m >= 28 and n >= 18 and k >= 560 and m * n < 2048):
+    if work >= (1 << 21) and (_one_core_few_ok(m, n, k) or _one_core_small_c_ok(m, n, k)):
         return True
     return (
-        m >= 28 and n >= 24 and k >= 28 and m * n >= 2048
+        m >= 28 and n >= 24 and k >= 28 and m * n >= 2048 and work >= (1 << 19)
         and (n >= 40 or work >= (1 << 20)) and _half_tile_fill(m, n, k) >= 57
     )
+
+
+def _one_core_small_c_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Under 2048 elements of C with a deep K on one core, in one process with
+    the FMA routes: 35 random shapes 1.0-1.6x, median 1.28x (31x57x1044 1.61x,
+    56x26x1977 1.59x, 32x45x1492 1.45x, 46x40x700 1.18x). Out: a K under 560
+    (76x18x483 0.94x, 40x40x340 and 33x61x300 0.89x)."""
+    return m >= 28 and n >= 18 and k >= 560 and m * n < 2048
 
 
 def _one_core_few_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -781,17 +784,27 @@ def f16_hilo_small_ok(m: Int, n: Int, k: Int) -> Bool:
     whether the tile unit is awake (`amx_awake`). On several cores the FMA
     routes thread these and lead (0.4-0.7x). Emerald Rapids, one-core build,
     separate processes: loops 1.33x (15 random shapes, 1.05-1.77x), right
-    after an f32 128^3 call 1.4x, calls 3 ms apart level. With 19 to 27 rows
-    it takes them from 2^18 (17x78x275 0.95x)."""
+    after an f32 128^3 call 1.4x, calls 3 ms apart level."""
     var work = m * n * k
-    if work >= (1 << 19) or work < (1 << 17) or physical_cores() != 1:
-        return False
-    if m >= 19 and work >= (1 << 18) and _one_core_few_ok(m, n, k):
-        return True
     return (
-        m >= 28 and n >= 40 and k >= 28 and m * n >= 2048
+        work < (1 << 19) and work >= (1 << 17) and physical_cores() == 1
+        and m >= 28 and n >= 40 and k >= 28 and m * n >= 2048
         and _half_tile_fill(m, n, k) >= 57
     )
+
+
+def f16_hilo_loop_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Products under 2^21 for one core that gain only in loops, while the tile
+    unit is awake: 1.32x (60 random shapes, one-core build, separate
+    processes), but 0.76-1.07x 4 ms apart (19x77x591 0.76x, 84x24x693 0.88x).
+    None of them are in `f16_hilo_small_ok`."""
+    var work = m * n * k
+    if work >= (1 << 21) or work < (1 << 18) or physical_cores() != 1:
+        return False
+    if _one_core_few_ok(m, n, k):
+        # 17x78x275 0.95x.
+        return m >= 19 or work >= (1 << 19)
+    return work >= (1 << 19) and _one_core_small_c_ok(m, n, k)
 
 
 def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
