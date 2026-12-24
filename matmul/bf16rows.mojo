@@ -4,7 +4,7 @@ rows, and each one keeps its own copy of B.
 The sweep of amx.mojo spends much of its time on these shapes outside the tile
 products: storing the accumulators, rounding them into C, and moving operands
 through the L2. Here each worker packs all of B into its L2 once, copies A
-into the L1 one 32-row block at a time, and overlaps the end of a block with
+into the L1 one block of 32 rows (16 if there are few) at a time, and overlaps the end of a block with
 the products of the next one. The accumulator tiles are stored one by one as
 the next block first writes them, and the rows of C are rounded between its K
 steps. The core runs the vector instructions while the tile unit works.
@@ -330,12 +330,13 @@ def _worker[
 ](
     c: Tile[_BF, MutUntrackedOrigin], a: Tile[_BF, a_org], b: Tile[_BF, b_org],
     wi: Int, workers: Int, ab: _Bytes, ctrs: Pointer[Int64, MutUntrackedOrigin],
-    pre: _BPack,
+    pre: _BPack, height: Int,
 ):
     """Packs B behind the A block at `ab`, unless `pre` holds it, and takes
-    row blocks until none is left."""
+    blocks of `height` rows (32 or 16) until none is left."""
     var m = a.rows
     var n = b.cols
+    var blocks = ceildiv(m, height)
     var steps = ceildiv(a.cols, 32)
     var tiles = ceildiv(n, 32)
     var panel = steps * _STEP + _SKEW
@@ -346,15 +347,15 @@ def _worker[
     # Prefetching C pays at a shallow K only (653x238x84 1.08x, 392x906x66
     # 1.14x; level to 0.97x past K 200).
     var sw = _Sweep(_CBlock(c.addr(0, 0), c.stride, 0, 0), acc, a.cols <= 160)
-    var next = _claim(ctrs, wi, workers, 1, 0, ceildiv(m, 32), True)
+    var next = _claim(ctrs, wi, workers, 1, 0, blocks, True)
     if next < 0:
         return
     _amx_configure()
     if not packed:
         _pack_b(b, panel, own)
     while next >= 0:
-        var i = 32 * next
-        var rows = min(32, m - i)
+        var i = height * next
+        var rows = min(height, m - i)
         _pack_a(a, i, rows, ab)
         for t in range(tiles):
             var j = 32 * t
@@ -369,20 +370,22 @@ def _worker[
                 sw.block[1, 2](ab, pb, bpk, steps, cb)
             else:
                 sw.block[1, 1](ab, pb, bpk, steps, cb)
-        next = _claim(ctrs, wi, workers, 1, 0, ceildiv(m, 32), True)
+        next = _claim(ctrs, wi, workers, 1, 0, blocks, True)
     sw.flush()
     _amx_release()
 
 
 def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int, pre: Int = 0, pre_panel: Int = 0):
-    """C = A * B (see the module docstring), on up to `workers` threads. `pre`
+    """C = A * B (see the module docstring), on up to `workers` threads, in
+    blocks of 32 rows, or of 16 where that leaves a worker without one. `pre`
     is the address of B prepacked by `PackedB` with `pre_panel` bytes per
     32-column panel (B is then read only for its shape), 0 to pack it here.
     The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
     comptime if not CompilationTarget.has_intel_amx():
         # The tile intrinsics cannot be selected without the feature.
         return
-    var mb = ceildiv(a.rows, 32)
+    var height = 32 if ceildiv(a.rows, 32) >= workers else 16
+    var mb = ceildiv(a.rows, height)
     var w = min(mb, max(1, workers))
     var panel = ceildiv(a.cols, 32) * _STEP + _SKEW
     # The A block, the accumulators, the B panels, and a page between workers.
@@ -402,8 +405,8 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
     # A `PackedB` tile: one whole-K panel after the other.
     var bpk = _BPack(_Bytes(unsafe_from_address=pre if pre != 0 else Int(base)), pre_panel, 1024, pre_panel // 2, 64)
 
-    def work(x: Int) {imm ct, imm av, imm bv, imm w, imm base, imm per, imm ctrs, imm bpk}:
-        _worker(ct, av, bv, x, w, base + x * per, ctrs, bpk)
+    def work(x: Int) {imm ct, imm av, imm bv, imm w, imm base, imm per, imm ctrs, imm bpk, imm height}:
+        _worker(ct, av, bv, x, w, base + x * per, ctrs, bpk, height)
 
     fork_join(work, w)
     # A call on one core says nothing about the others' tile units, and the
@@ -411,6 +414,21 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
     if w > 1 or a.rows * a.cols * b.cols > (1 << 21):
         amx_threads_done(w)
     ws.release()
+
+
+def _few_rows_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The products past 2^21 of 60 to 128 rows for `bf16_rows_gemm` on 3 or 4
+    cores, in blocks of 16 rows where 32 leave a worker idle. The main sweep
+    splits their columns, and with a ragged N its workers share a line in every
+    row of C. Emerald Rapids, 4 cores, against that sweep: 82x211x171 1.5x,
+    95x374x81 1.9x, 88x108x221 1.4x. Out: a longer K (67x132x499 0.7x), a wide
+    N with it (82x366x372 0.7x, 80x260x340 0.85x) and fewer rows (55x295x213 0.9x)."""
+    var cores = physical_cores()
+    if cores < 3 or cores > 4 or m < 60 or m > 128 or n % 32 == 0 or n < 50:
+        return False
+    if m * n * k <= (1 << 21) or k < 48:
+        return False
+    return (n <= 300 and k <= 300) or (n <= 220 and k <= 350) or (n <= 420 and k <= 120)
 
 
 def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -438,6 +456,8 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     and packs less B (256^3 0.74x, 320^3 0.67x, 311x320x192 0.80x). From 2^21
     fewer row blocks than cores (55x295x213 0.54x)."""
     var work = m * n * k
+    if _few_rows_ok(m, n, k):
+        return True
     if m < 48 or n < 36 or n > 400 or k < 48 or k > 248 or work < (1 << 19):
         return False
     if work > (1 << 21) and (k < 64 or n < 50):
@@ -476,7 +496,7 @@ def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
         return cores if pool_active_within(200_000) else 0
     if work <= (1 << 21):
         return alone
-    if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
+    if pool_ready(cores) and amx_recent(60_000):
         return cores
     return 0
 
@@ -487,8 +507,16 @@ def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     80x59x237, 68x148x185), from 5 * 2^17 (128x64x64 0.9x) or, where this
     kernel leads on one core too, from 2^19. A single j-tile from 2^19 and
     seven row blocks (955x17x51 3.6x, 588x32x109 3.2x, 237x32x78 1.4x;
-    166x32x141 level, 128x32x256 0.74x)."""
-    if m < 48 or ceildiv(m, 32) < workers:
+    166x32x141 level, 128x32x256 0.74x). With fewer row blocks than workers,
+    49 to 96 rows on 4 cores, blocks of 16 rows from 3 * 2^18, where the
+    column split does not apply: 1.0-1.9x, geometric mean 1.3x (34 shapes).
+    33 to 48 rows make three blocks: 1.3x in loops of their own, 0.6-0.9x
+    right after a loop on all 4 cores."""
+    if m > 32 and ceildiv(m, 32) < workers:
+        if ceildiv(m, 16) < workers or n <= 32 or k < 16 or k > 500:
+            return False
+        return m * n * k >= (3 << 18) and not _loop_columns_ok(m, n, k, workers)
+    if m < 48:
         return False
     if 16 <= n <= 32:
         return m > 192 and ceildiv(m, 32) > workers and 16 <= k <= 500
