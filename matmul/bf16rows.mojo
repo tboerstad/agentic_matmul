@@ -25,13 +25,14 @@ from matmul.amx import (
     _tile_store,
     _tile_zero,
 )
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import amx_recent, amx_stamp, fork_join, pool_active_within, pool_ready
 from matmul.hilo import _claim
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.math import ceildiv
-from std.sys import CompilationTarget, num_physical_cores
+from std.sys import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic, masked_load, masked_store, prefetch, PrefetchOptions
 
 comptime _BF = DType.bfloat16
@@ -62,6 +63,26 @@ def _narrow_row(src: _Accs) -> _V32:
         return llvm_intrinsic["llvm.x86.avx512bf16.cvtne2ps2bf16.512", _V32](hi, lo)
     else:
         return lo.join(hi).cast[DType.bfloat16]()
+
+
+struct _BPack(TrivialRegisterPassable):
+    """Where a pair-interleaved B lies: 32-column panels `panel` bytes apart,
+    in each the 32-deep K steps `step` apart, the second 16-column tile `hi`
+    past the first, and rows of `stride` bytes."""
+
+    var base: _Bytes
+    var panel: Int
+    var step: Int
+    var hi: Int
+    var stride: Int
+
+    @always_inline
+    def __init__(out self, base: _Bytes, panel: Int, step: Int, hi: Int, stride: Int):
+        self.base = base
+        self.panel = panel
+        self.step = step
+        self.hi = hi
+        self.stride = stride
 
 
 struct _CBlock(TrivialRegisterPassable):
@@ -115,11 +136,11 @@ def _store_tiles[R: Int, N: Int](acc: _Accs):
 def _kernel[
     R: Int, N: Int, U: Int
 ](
-    ab: _Bytes, bp: _Bytes, steps: Int, acc: _Accs, held: Bool, prev: _CBlock,
+    ab: _Bytes, bp: _Bytes, b: _BPack, steps: Int, acc: _Accs, held: Bool, prev: _CBlock,
     cur: _CBlock, ahead: Bool,
 ):
-    """R x N accumulator tiles (tmm0-3) over `steps` K steps; the result stays
-    in the tiles. With `held` they still hold the block before, which goes to
+    """R x N accumulator tiles (tmm0-3) over `steps` K steps, B's panel
+    at `bp`; the result stays in the tiles. With `held` they still hold the block before, which goes to
     `acc` one tile at a time between the first products and is rounded into
     `prev`, U rows after each step. That block has all 32 rows; it may be one
     or two tiles wide, and tiles it did not use are stored too and masked off.
@@ -133,16 +154,16 @@ def _kernel[
         _tile_zero[t]()
 
     @always_inline
-    def load_ab(s: Int) {imm ab, imm bp}:
+    def load_ab(s: Int) {imm ab, imm bp, imm b}:
         var x = ab + s * _STEP
-        var y = bp + s * _STEP
+        var y = bp + s * b.step
         comptime if R == 2 and N == 2:
-            _tile_load_nt[6](y, 128)
-            _tile_load_nt[7](y + 64, 128)
+            _tile_load_nt[6](y, b.stride)
+            _tile_load_nt[7](y + b.hi, b.stride)
         else:
-            _tile_load[6](y, 128)
+            _tile_load[6](y, b.stride)
             comptime if N == 2:
-                _tile_load[7](y + 64, 128)
+                _tile_load[7](y + b.hi, b.stride)
         _tile_load[4](x, 64)
         comptime if R == 2:
             _tile_load[5](x + 1024, 64)
@@ -278,15 +299,15 @@ struct _Sweep(Movable):
         self.held = 0
 
     @always_inline
-    def block[R: Int, N: Int](mut self, ab: _Bytes, bp: _Bytes, steps: Int, c: _CBlock):
+    def block[R: Int, N: Int](mut self, ab: _Bytes, bp: _Bytes, b: _BPack, steps: Int, c: _CBlock):
         """The products of block `c`, storing the one before on the way."""
         if self.held != 10 * R + N and (R == 1 or self.held < 20) or self.c.rows < 32:
             self.flush()
         var held = self.held != 0
 
         @always_inline
-        def go[U: Int]() {imm ab, imm bp, imm steps, imm self, imm held, imm c}:
-            _kernel[R, N, U](ab, bp, steps, self.acc, held, self.c, c, self.ahead)
+        def go[U: Int]() {imm ab, imm bp, imm b, imm steps, imm self, imm held, imm c}:
+            _kernel[R, N, U](ab, bp, b, steps, self.acc, held, self.c, c, self.ahead)
 
         if steps >= 9:
             go[4]()
@@ -305,16 +326,19 @@ def _worker[
 ](
     c: Tile[_BF, MutUntrackedOrigin], a: Tile[_BF, a_org], b: Tile[_BF, b_org],
     wi: Int, workers: Int, ab: _Bytes, ctrs: Pointer[Int64, MutUntrackedOrigin],
+    pre: _BPack,
 ):
-    """Packs B behind the A block at `ab` and takes row blocks until none is
-    left."""
+    """Packs B behind the A block at `ab`, unless `pre` holds it, and takes
+    row blocks until none is left."""
     var m = a.rows
     var n = b.cols
     var steps = ceildiv(a.cols, 32)
     var tiles = ceildiv(n, 32)
     var panel = steps * _STEP + _SKEW
-    var bp = ab + panel
-    var acc = (bp + tiles * panel).unsafe_bitcast[Float32]()
+    var acc = (ab + panel).unsafe_bitcast[Float32]()
+    var own = ab + panel + 4096
+    var packed = pre.panel > 0
+    var bpk = pre if packed else _BPack(own, panel, _STEP, 64, 128)
     # Prefetching C pays at a shallow K only (653x238x84 1.08x, 392x906x66
     # 1.14x; level to 0.97x past K 200).
     var sw = _Sweep(_CBlock(c.addr(0, 0), c.stride, 0, 0), acc, a.cols <= 160)
@@ -322,7 +346,8 @@ def _worker[
     if next < 0:
         return
     _amx_configure()
-    _pack_b(b, panel, bp)
+    if not packed:
+        _pack_b(b, panel, own)
     while next >= 0:
         var i = 32 * next
         var rows = min(32, m - i)
@@ -331,30 +356,33 @@ def _worker[
             var j = 32 * t
             var cols = min(32, n - j)
             var cb = _CBlock(c.addr(i, j), c.stride, rows, cols)
-            var pb = bp + t * panel
+            var pb = bpk.base + t * bpk.panel
             if rows > 16 and cols > 16:
-                sw.block[2, 2](ab, pb, steps, cb)
+                sw.block[2, 2](ab, pb, bpk, steps, cb)
             elif rows > 16:
-                sw.block[2, 1](ab, pb, steps, cb)
+                sw.block[2, 1](ab, pb, bpk, steps, cb)
             elif cols > 16:
-                sw.block[1, 2](ab, pb, steps, cb)
+                sw.block[1, 2](ab, pb, bpk, steps, cb)
             else:
-                sw.block[1, 1](ab, pb, steps, cb)
+                sw.block[1, 1](ab, pb, bpk, steps, cb)
         next = _claim(ctrs, wi, workers, 1, 0, ceildiv(m, 32), True)
     sw.flush()
     _amx_release()
 
 
-def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int):
-    """C = A * B (see the module docstring), on up to `workers` threads. The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int, pre: Int = 0, pre_panel: Int = 0):
+    """C = A * B (see the module docstring), on up to `workers` threads. `pre`
+    is the address of B prepacked by `PackedB` with `pre_panel` bytes per
+    32-column panel (B is then read only for its shape), 0 to pack it here.
+    The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
     comptime if not CompilationTarget.has_intel_amx():
         # The tile intrinsics cannot be selected without the feature.
         return
     var mb = ceildiv(a.rows, 32)
     var w = min(mb, max(1, workers))
     var panel = ceildiv(a.cols, 32) * _STEP + _SKEW
-    # The A block, the B panels, the accumulators, and a page between workers.
-    var per = (panel * (1 + ceildiv(b.cols, 32)) + 4096 + 8191) & ~4095
+    # The A block, the accumulators, the B panels, and a page between workers.
+    var per = (panel * (1 + (ceildiv(b.cols, 32) if pre == 0 else 0)) + 4096 + 8191) & ~4095
     var ws = Scratch(per * w + 64 * w + 4096, huge=True)
     var base = _Bytes(unsafe_from_address=(Int(ws.ptr) + 4095) & ~4095)
     var ctrs = (base + per * w).unsafe_bitcast[Int64]()
@@ -367,11 +395,17 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
     var av = a.noalias_view()
     var bv = b.noalias_view()
 
-    def work(x: Int) {imm ct, imm av, imm bv, imm w, imm base, imm per, imm ctrs}:
-        _worker(ct, av, bv, x, w, base + x * per, ctrs)
+    # A `PackedB` tile: one whole-K panel after the other.
+    var bpk = _BPack(_Bytes(unsafe_from_address=pre if pre != 0 else Int(base)), pre_panel, 1024, pre_panel // 2, 64)
+
+    def work(x: Int) {imm ct, imm av, imm bv, imm w, imm base, imm per, imm ctrs, imm bpk}:
+        _worker(ct, av, bv, x, w, base + x * per, ctrs, bpk)
 
     fork_join(work, w)
-    amx_stamp()
+    # A call on one core says nothing about the others' tile units, and the
+    # stamp cost tiny calls 10% (see `amx_bf16_gemm_geo`).
+    if w > 1 or a.rows * a.cols * b.cols > (1 << 21):
+        amx_stamp()
     ws.release()
 
 
@@ -387,9 +421,11 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     2^21 the sweep runs on one core and this one, while the pool is up, on
     all: 1.3-2.5x (122x89x80 1.98x, 391x64x108 2.2x).
 
+    Over a prepacked B, whose sweep skips the pack too: 0.94-1.9x, median
+    1.10x (30 shapes; 391x64x108 1.9x, 112x212x221 1.24x).
+
     Out, where the sweep was level or ahead: K past 248 (1998x195x272 0.90x,
-    744x201x256 0.91x, 367x774x354 aside);
-    N past 400, or 320 on one core (1274x429x242 0.95x, 0.85x on one core);
+    744x201x256 0.91x, 367x774x354 aside); N past 400, or 320 on one core (1274x429x242 0.95x, 0.85x on one core);
     under 80 columns past K 240 (1101x53x265 0.92x), under 104 past 1200 rows
     (2508x99x176 0.88x on one core), under 128 at a K multiple of 32
     (1685x97x96 0.93x, 370x112x224 0.95x), under 50 from 2^21 (959x41x208
@@ -399,10 +435,7 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     and packs less B (256^3 0.74x, 320^3 0.67x, 311x320x192 0.80x). From 2^21
     fewer row blocks than cores (55x295x213 0.54x)."""
     var work = m * n * k
-    var cores = num_physical_cores()
-    if m < 48 or n < 36 or k < 48 or work < (1 << 19):
-        return False
-    if n > (400 if cores > 1 else 320) or k > 248:
+    if m < 48 or n < 36 or n > 400 or k < 48 or k > 248 or work < (1 << 19):
         return False
     if work > (1 << 21) and (k < 64 or n < 50):
         return False
@@ -412,12 +445,15 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
         return False
     if (n < 80 and k > 240) or (n < 104 and m > 1200):
         return False
+    var cores = physical_cores()
     if cores > 1:
         if n % 32 == 0 and (k % 32 == 0 or 5 * m < 9 * n):
             return False
-        if work > (1 << 21) and ceildiv(m, 32) < cores:
-            return False
-    return True
+        # On more cores than measured, at least four row blocks for each copy
+        # of B, whose pack costs about two.
+        var blocks = cores if cores <= 4 else 4 * cores
+        return work <= (1 << 21) or ceildiv(m, 32) >= blocks
+    return n <= 320
 
 
 def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
@@ -429,10 +465,10 @@ def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     calls that woke them took 70 us against 25. Otherwise up to 2^21, where
     the main sweep uses one core too, the calling thread, and also for fewer
     row blocks than cores (three workers of four read 0.6-1.6x from run to
-    run: 80x59x237, 68x148x185). On one thread not under 64 columns or K
-    (295x37x121 0.79x, 339x58x54 0.89x)."""
-    var cores = num_physical_cores()
-    var alone = 1 if n >= 64 and k >= 64 else 0
+    run: 80x59x237, 68x148x185). On one thread not past 320 columns nor
+    under 64 columns or K (295x37x121 0.79x, 339x58x54 0.89x)."""
+    var cores = physical_cores()
+    var alone = 1 if 64 <= n <= 320 and k >= 64 else 0
     if cores == 1:
         return alone
     var work = m * n * k

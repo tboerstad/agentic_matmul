@@ -6,7 +6,7 @@
 # C must be the exact sum rounded once to bf16, bit for bit.
 #
 # Run from the repo root: mojo -I . tests/test_bf16rows.mojo
-from matmul import Matrix
+from matmul import Matrix, pack_b
 from matmul.amx import amx_bf16_usable
 from matmul.bf16rows import bf16_rows_gemm
 from std.math import isfinite, isnan
@@ -34,6 +34,14 @@ def check(m: Int, n: Int, k: Int, workers: Int) raises:
                 dot += Float32(a[i, p]) * Float32(b[p, j])
             if not (c[i, j] == BFloat16(dot)):
                 raise Error("wrong at", i, j, "of", m, n, k, "workers", workers)
+    # The same from a prepacked B.
+    var pb = pack_b(b)
+    var c2 = Matrix[DType.bfloat16](m, n, fill=nan[DType.bfloat16]())
+    bf16_rows_gemm(c2, a, pb.stub, workers, Int(pb.buf), pb.tile_elems * 2)
+    for i in range(m):
+        for j in range(n):
+            if c2[i, j] != c[i, j]:
+                raise Error("prepacked differs at", i, j, "of", m, n, k)
     print("  M=", m, "N=", n, "K=", k, "workers", workers, "| OK")
 
 
