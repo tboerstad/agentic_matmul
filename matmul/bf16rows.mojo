@@ -485,24 +485,36 @@ def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """The products up to 2^21 the row split takes in a loop: a row block for
     each worker (three workers of four read 0.6-1.6x from run to run:
     80x59x237, 68x148x185), from 5 * 2^17 (128x64x64 0.9x) or, where this
-    kernel leads on one core too, from 2^19."""
+    kernel leads on one core too, from 2^19. A single j-tile from 2^19 and
+    seven row blocks (955x17x51 3.6x, 588x32x109 3.2x, 237x32x78 1.4x;
+    166x32x141 level, 128x32x256 0.74x)."""
     if m < 48 or ceildiv(m, 32) < workers:
         return False
+    if 16 <= n <= 32:
+        return m > 192 and ceildiv(m, 32) > workers and 16 <= k <= 500
     if m * n * k >= (5 << 17) and n > 32 and 16 <= k <= 500:
         return True
     return bf16_rows_ok(m, n, k)
 
 
 def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
-    """The products up to 2^21 the main sweep takes in a loop: whole j-tiles,
-    so that no two workers share a line of C, and at least one for each
-    (67x164x139 0.8x). Against one core, in one process: 128^3 1.9x (the row
-    split 1.4x), 32x128x387 2.3x, 44x384x93 2.2x, 128x480x32 2.4x. Under four
-    row blocks and with a short K level (59x192x64, 72x160x38)."""
+    """The products up to 2^21 the main sweep takes in a loop, with a j-tile
+    or more for each worker. Whole j-tiles, so that no two workers share a
+    line of C, against one core, in one process: 128^3 1.9x (the row split
+    1.4x), 32x128x387 2.3x, 12x416x375 3.0x, 63x608x19 2.4x. Level: under 32
+    rows past 1400 columns (17x1568x33, 31x1920x32), and under four row blocks
+    on few j-tiles with a short K (59x192x64, 72x160x38). With a ragged N the workers share a line in every row of C, so
+    few rows and many columns: 28x986x54 1.4x, 13x1070x98 1.3x;
+    11x2051x48 and 14x2464x25 level, 57x471x44 0.92x, 67x164x139 0.8x,
+    80x300x80 0.75x."""
     var work = m * n * k
-    if work < (5 << 17) or n % 32 != 0 or n // 32 < workers or m < 32:
+    if work < (5 << 17) or ceildiv(n, 32) < workers or m < 9:
         return False
-    return ceildiv(m, 32) >= workers or (k >= 48 and work >= (3 << 18))
+    if n % 32 != 0:
+        return work >= (1 << 20) and 500 <= n <= 1400 and n >= 16 * m
+    if m < 32:
+        return n <= 1400
+    return ceildiv(m, 32) >= workers or n >= 224 or (k >= 48 and work >= (3 << 18))
 
 
 def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int = 0, pre_panel: Int = 0) -> Bool:
@@ -512,7 +524,8 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
     `pre_panel` as in `bf16_rows_gemm`.
 
     Emerald Rapids, 4 cores, against one core, 40 random shapes in loops of
-    their own, separate processes: 1.0-2.5x, geometric mean 1.6x. Spaced calls
+    their own, separate processes: 1.0-2.5x, geometric mean 1.6x (32 more with
+    under 32 rows or 33 columns 0.9-2.3x, 1.5x). Spaced calls
     and bursts of three stay on one core. At most four threads: more are not
     measured."""
     var m = a.rows
@@ -528,9 +541,13 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
     var rows = _loop_rows_ok(m, n, k, workers)
     if not (rows or columns) or not amx_loop(workers):
         return False
-    if rows and not (columns and (n == 128 or n >= 224 or k % 32 == 0)):
+    if rows and not (columns and n % 32 == 0 and (n == 128 or n >= 224 or k % 32 == 0)):
         bf16_rows_gemm(c, a, b, workers, pre, pre_panel)
         return True
     var g = _amx_geometry_bf16(m, k, n, True, True)
-    amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], workers, g[3], g[4], pre=pre)
+    # Packed in the call for up to 48 rows, B stays in the L1 and loads plain;
+    # the hinted loads picked at a deep K cost 1.06-1.39x there (12x416x375).
+    # Over a prepacked B or past 48 rows they pay (1.02-1.12x).
+    var nt = 0 if pre == 0 and m <= 48 else g[4]
+    amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], workers, g[3], nt, pre=pre)
     return True
