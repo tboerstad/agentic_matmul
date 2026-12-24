@@ -99,12 +99,17 @@ from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import (
     AMX_SLOT_ASK,
-    AMX_SLOT_LOOP_LAST,
-    AMX_SLOT_LOOP_START,
     AMX_SLOT_STREAK,
+    LOOP_AMX_END,
+    LOOP_CALLER,
+    LOOP_COUNT,
+    LOOP_LAST,
+    LOOP_OTHER,
+    LOOP_START,
     SLOT_AMX_BF16,
     SLOT_AMX_FP16,
     amx_core_slots,
+    loop_slots,
     static_slots,
 )
 from matmul.workspace import Scratch
@@ -400,45 +405,60 @@ def amx_note_awake():
     slots[AMX_SLOT_STREAK] = _AMX_STREAK
 
 
-# A run of asks this long (about 100 us) has earned the 30-50 us that waking
-# the pool costs.
+# A run of asks this long (about 100 us) and of this many calls has earned the
+# 30-50 us that waking the pool costs.
 comptime _LOOP_TICKS = 250_000
-# Smaller ones read 0.9x on four cores (128x64x64).
-comptime _LOOP_MIN_WORK = 5 << 17
+# The most between two asks of a run, about 30 us: 60 us let a product between
+# f32 300^3 calls thread, whose tile units had gone to sleep (128^3 0.72x).
+comptime _LOOP_GAP_TICKS = 65_000
+comptime _LOOP_CALLS = 16
 
 
 @no_inline
-def amx_loop(cores: Int) -> Bool:
-    """Whether a bf16 product of 5 * 2^17 to 2^21 multiply-adds, 2-6 us on one
-    core, should run on all `cores`. Yes right after another AMX call while
-    the helpers are up. Yes too once such products have come on this core,
-    each within about 60 us of the one before, for 100 us: waking the pool
-    then costs less than the loop has already taken. Waking it for the second
-    call of a loop made a burst of three calls about 3x slower. No while
-    another core asks as well: its caller would share its core with a
-    helper."""
+def amx_loop(workers: Int) -> Bool:
+    """Whether a bf16 product of 2^19 to 2^21 multiply-adds, 2-6 us on one
+    core, should run on `workers` threads. Yes right after a threaded AMX call
+    while the helpers are up. Yes too once such products have come from this
+    thread, each within about 30 us of the one before, 16 times over 100 us:
+    waking the pool then costs about what the loop has already taken. Waking
+    it for the second call of a loop made a burst of three calls about 3x
+    slower. No while another thread asks as well: it would share its core
+    with a helper. (Callers of other products are not seen, as with every
+    call that threads.)
+
+    Ask once per product: an ask counts as a call."""
     var here = _ticks_and_core()
     var now = here[0]
-    var core = here[1] % 256
-    var slots = amx_core_slots(core)
-    var gap = now - slots[AMX_SLOT_LOOP_LAST]
-    slots[AMX_SLOT_LOOP_LAST] = now
-    if gap > _AMX_AWAKE_TICKS:
-        slots[AMX_SLOT_LOOP_START] = now
-        # No tile product on this core of late either: out on one cache line
-        # (the questions below cost 4% of a call after an f32 300^3).
-        if now - slots[AMX_SLOT_ASK] > _AMX_AWAKE_TICKS:
-            return False
-    if now - slots[AMX_SLOT_LOOP_START] > _LOOP_TICKS:
-        if not pool_free():
-            return False
-    elif not (amx_recent(60_000) and pool_ready(cores)):
+    var slots = loop_slots()
+    var last = slots[LOOP_LAST]
+    slots[LOOP_LAST] = now
+    # The address of the thread's errno tells callers apart; the core would
+    # not, a caller moves between cores.
+    var caller = here[1]
+    comptime if CompilationTarget.is_linux():
+        caller = external_call["__errno_location", Int]()
+    if slots[LOOP_CALLER] != caller:
+        slots[LOOP_CALLER] = caller
+        slots[LOOP_OTHER] = last
+        slots[LOOP_COUNT] = 0
+        slots[LOOP_START] = now
+    elif now - last > _LOOP_GAP_TICKS:
+        slots[LOOP_COUNT] = 0
+        slots[LOOP_START] = now
+    var count = slots[LOOP_COUNT] + 1
+    slots[LOOP_COUNT] = count
+    if now - slots[LOOP_OTHER] < _AMX_AWAKE_TICKS:
         return False
-    # Up to two hardware threads per core. Last, for the cache misses.
-    for c in range(min(2 * cores, 256)):
-        if c != core and now - amx_core_slots(c)[AMX_SLOT_LOOP_LAST] < _AMX_AWAKE_TICKS:
-            return False
-    return True
+    if count > _LOOP_CALLS and now - slots[LOOP_START] > _LOOP_TICKS:
+        return pool_free()
+    return now - slots[LOOP_AMX_END] < _AMX_AWAKE_TICKS and pool_ready(workers)
+
+
+def amx_threads_done():
+    """After a threaded AMX call, on the caller: the tile units of the cores
+    are awake (`amx_recent`, `amx_loop`)."""
+    amx_stamp()
+    loop_slots()[LOOP_AMX_END] = _ticks_and_core()[0]
 
 
 @always_inline
@@ -861,19 +881,6 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     return k * n * 2 <= l2_eff // 4
 
 
-def amx_small_split_ok(m: Int, n: Int, k: Int) -> Bool:
-    """The bf16 products of 5 * 2^17 to 2^21 multiply-adds the sweep runs on all
-    cores in a loop (`amx_loop`): whole j-tiles, so that no two workers share
-    a line of C, and at least one for each core. Emerald Rapids, 4 cores, in
-    one process against one core: 128^3 1.9x, 32x128x387 2.3x, 44x384x93
-    2.2x, 128x480x32 2.4x; with a ragged last j-tile under four row blocks
-    67x164x139 0.8x, and with short K there 59x192x64 and 72x160x38 level."""
-    var work = m * n * k
-    if work < _LOOP_MIN_WORK or n % 32 != 0 or ceildiv(n, 32) < num_physical_cores():
-        return False
-    return m > 96 or (m >= 32 and k >= 48 and work >= (3 << 18))
-
-
 def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape on: all cores, or the calling thread
     alone for a small product.
@@ -905,9 +912,7 @@ def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """
     comptime if dtype == DType.bfloat16:
         if m * n * k <= (1 << 21):
-            return num_physical_cores() if amx_small_split_ok(m, n, k) and amx_loop(
-                num_physical_cores()
-            ) else 1
+            return 1
         # From 2^21 to 2^22 all cores only right after an AMX call with the
         # pool warm. The first tile product on a core that has run no AMX
         # for ~100 us stalls 1.3-3.5 us, and a threaded call waits for the
@@ -3456,7 +3461,7 @@ def _amx_bf16_gemm_geo_impl[
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
     # (133x71x30 0.90x).
     if m * n * k > (1 << 21):
-        amx_stamp()
+        amx_threads_done()
 
 
 @no_inline

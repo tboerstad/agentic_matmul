@@ -53,10 +53,6 @@ comptime SLOT_CORES = 11
 # the tile unit is awake, and how many asks in a row came close together.
 comptime AMX_SLOT_ASK = 0
 comptime AMX_SLOT_STREAK = 1
-# When a bf16 product too small to wake the pool last asked on this core to
-# run on all cores, and when its unbroken run of asks began (`amx_loop`).
-comptime AMX_SLOT_LOOP_LAST = 2
-comptime AMX_SLOT_LOOP_START = 3
 comptime _AMX_CORES = 256
 
 
@@ -95,4 +91,32 @@ def amx_core_slots(core: Int) -> Pointer[Int, MutUntrackedOrigin]:
     return Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
         + (core % _AMX_CORES) * 64
+    )
+
+
+# `loop_slots`: the bf16 products too small to wake the pool for one call
+# (see `amx_loop` in amx.mojo). The thread of the last ask, its time, when the
+# unbroken run of asks of that thread began and how many there were, when a
+# different thread last asked, and when a threaded AMX call last returned.
+comptime LOOP_CALLER = 0
+comptime LOOP_LAST = 1
+comptime LOOP_START = 2
+comptime LOOP_COUNT = 3
+comptime LOOP_OTHER = 4
+comptime LOOP_AMX_END = 5
+
+
+@no_inline
+def loop_slots() -> Pointer[Int, MutUntrackedOrigin]:
+    """The cache line of zero-initialized words above. Several calling
+    threads race on it with plain stores, which only makes a guess about the
+    pool wrong. Not inlined, for the reason `static_slots` gives."""
+    var raw = __mlir_op.`pop.global_alloc`[
+        name="agentic_matmul_loop_slots".value,
+        count=__mlir_attr.`8:index`,
+        alignment=__mlir_attr.`64:index`,
+        _type=__mlir_type.`!kgen.pointer<index>`,
+    ]()
+    return Pointer[Int, MutUntrackedOrigin](
+        unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
     )

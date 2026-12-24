@@ -17,9 +17,7 @@ costs no extra packing.
 
 from matmul.amx import (
     _HAS_AVX512_BF16,
-    _LOOP_MIN_WORK,
-    amx_loop,
-    amx_small_split_ok,
+    _amx_geometry_bf16,
     _amx_configure,
     _amx_release,
     _tile_dpbf16ps,
@@ -27,9 +25,12 @@ from matmul.amx import (
     _tile_load_nt,
     _tile_store,
     _tile_zero,
+    amx_bf16_gemm_geo,
+    amx_loop,
+    amx_threads_done,
 )
 from matmul.cpu_cache import physical_cores
-from matmul.fork_join import amx_recent, amx_stamp, fork_join, pool_active_within, pool_ready
+from matmul.fork_join import amx_recent, fork_join, pool_active_within, pool_ready
 from matmul.hilo import _claim
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -408,7 +409,7 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
     # A call on one core says nothing about the others' tile units, and the
     # stamp cost tiny calls 10% (see `amx_bf16_gemm_geo`).
     if w > 1 or a.rows * a.cols * b.cols > (1 << 21):
-        amx_stamp()
+        amx_threads_done()
     ws.release()
 
 
@@ -420,9 +421,8 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     300^3 call) and 1.05-1.11x on one core.
 
     4 cores from 2^21: 200x400 to 2000x200 at K 70-270 read 1.0-1.3x
-    (805x216x221 1.22x, 2064x209x249 1.23x, 300x160x116 1.28x). From 2^19 to
-    2^21 the sweep runs on one core and this one, while the pool is up, on
-    all: 1.3-2.5x (122x89x80 1.98x, 391x64x108 2.2x).
+    (805x216x221 1.22x, 2064x209x249 1.23x, 300x160x116 1.28x). Up to
+    2^21 both run on one core, unless `bf16_loop_gemm` takes the product.
 
     Over a prepacked B, whose sweep skips the pack too: 0.94-1.9x, median
     1.10x (30 shapes; 391x64x108 1.9x, 112x212x221 1.24x).
@@ -437,11 +437,6 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     ragged: the sweep can then split the columns without sharing lines of C,
     and packs less B (256^3 0.74x, 320^3 0.67x, 311x320x192 0.80x). From 2^21
     fewer row blocks than cores (55x295x213 0.54x)."""
-    return _small_rows_ok(m, n, k) or _sweep_behind(m, n, k)
-
-
-def _sweep_behind(m: Int, n: Int, k: Int) -> Bool:
-    """The shapes of `bf16_rows_ok` whatever the size of the product."""
     var work = m * n * k
     if m < 48 or n < 36 or n > 400 or k < 48 or k > 248 or work < (1 << 19):
         return False
@@ -464,33 +459,14 @@ def _sweep_behind(m: Int, n: Int, k: Int) -> Bool:
     return n <= 320
 
 
-def _small_rows_ok(m: Int, n: Int, k: Int) -> Bool:
-    """From 5 * 2^17 to 2^21 on several cores, with a row block for each core:
-    shorter K and narrower N than above, where the sweep runs on one core."""
-    var work = m * n * k
-    return (
-        _LOOP_MIN_WORK <= work <= (1 << 21) and physical_cores() > 1 and m > 96
-        and ceildiv(m, 32) >= physical_cores()
-        and n >= 33 and k >= 16 and k <= 500
-    )
-
-
 def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape of `bf16_rows_ok` on at this moment, 0
-    to leave it to the main sweep. Past 2^22, where that one always threads,
-    it holds up better when calls come milliseconds apart (1477x118x250
-    0.88x). From 2^21 to 2^22 all cores only right after another AMX call, as
-    in `_amx_workers`, and only while the helpers are up: a run of three
-    122x89x80 calls that woke them took 70 us against 25. Up to 2^21 a loop
-    of calls may wake them too, but only after 100 us (`amx_loop`): 40 random
-    shapes in loops of their own, separate processes, 1.0-2.5x over one core,
-    geometric mean 1.6x. Where the columns divide, the sweep takes them
-    (`amx_small_split_ok`: 128^3 1.9x against 1.4x here). Otherwise up to
-    2^21 the calling thread, for the shapes where this kernel leads on one
-    core, and also for fewer row blocks than cores (three workers of four read
-    0.6-1.6x from run to run: 80x59x237, 68x148x185). On one thread not past
-    320 columns nor under 64 columns or K (295x37x121 0.79x, 339x58x54
-    0.89x)."""
+    to leave it to the main sweep, for products `_loop_workers` does not
+    thread. Past 2^22, where the sweep always threads, it holds up better when
+    calls come milliseconds apart (1477x118x250 0.88x). From 2^21 to 2^22 all
+    cores only right after another AMX call, as in `_amx_workers`, and only
+    while the helpers are up. Up to 2^21 the calling thread, not past 320
+    columns nor under 64 columns or K (295x37x121 0.79x, 339x58x54 0.89x)."""
     var cores = physical_cores()
     var alone = 1 if 64 <= n <= 320 and k >= 64 else 0
     if cores == 1:
@@ -498,12 +474,63 @@ def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     var work = m * n * k
     if work > (1 << 22):
         return cores if pool_active_within(200_000) else 0
-    if work > (1 << 21):
-        if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
-            return cores
-        return 0
-    if _small_rows_ok(m, n, k) and amx_loop(cores):
-        # The sweep is ahead where it splits whole j-tiles of B.
-        var columns = amx_small_split_ok(m, n, k) and (n == 128 or n >= 224 or k % 32 == 0)
-        return 0 if columns else cores
-    return alone if _sweep_behind(m, n, k) else 0
+    if work <= (1 << 21):
+        return alone
+    if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
+        return cores
+    return 0
+
+
+def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """The products up to 2^21 the row split takes in a loop: a row block for
+    each worker (three workers of four read 0.6-1.6x from run to run:
+    80x59x237, 68x148x185), from 5 * 2^17 (128x64x64 0.9x) or, where this
+    kernel leads on one core too, from 2^19."""
+    if m < 48 or ceildiv(m, 32) < workers:
+        return False
+    if m * n * k >= (5 << 17) and n > 32 and 16 <= k <= 500:
+        return True
+    return bf16_rows_ok(m, n, k)
+
+
+def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """The products up to 2^21 the main sweep takes in a loop: whole j-tiles,
+    so that no two workers share a line of C, and at least one for each
+    (67x164x139 0.8x). Against one core, in one process: 128^3 1.9x (the row
+    split 1.4x), 32x128x387 2.3x, 44x384x93 2.2x, 128x480x32 2.4x. Under four
+    row blocks and with a short K level (59x192x64, 72x160x38)."""
+    var work = m * n * k
+    if work < (5 << 17) or n % 32 != 0 or n // 32 < workers or m < 32:
+        return False
+    return ceildiv(m, 32) >= workers or (k >= 48 and work >= (3 << 18))
+
+
+def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int = 0, pre_panel: Int = 0) -> Bool:
+    """C = A * B on several cores for a product of 2^19 to 2^21 multiply-adds,
+    2-6 us on one core, if it is one of a loop of them or follows a threaded
+    AMX call (`amx_loop`). False, with nothing done, otherwise. `pre` and
+    `pre_panel` as in `bf16_rows_gemm`.
+
+    Emerald Rapids, 4 cores, against one core, 40 random shapes in loops of
+    their own, separate processes: 1.0-2.5x, geometric mean 1.6x. Spaced calls
+    and bursts of three stay on one core. At most four threads: more are not
+    measured."""
+    var m = a.rows
+    var n = b.cols
+    var k = a.cols
+    var work = m * n * k
+    if work < (1 << 19) or work > (1 << 21):
+        return False
+    var workers = min(physical_cores(), 4)
+    if workers < 2:
+        return False
+    var columns = _loop_columns_ok(m, n, k, workers)
+    var rows = _loop_rows_ok(m, n, k, workers)
+    if not (rows or columns) or not amx_loop(workers):
+        return False
+    if rows and not (columns and (n == 128 or n >= 224 or k % 32 == 0)):
+        bf16_rows_gemm(c, a, b, workers, pre, pre_panel)
+        return True
+    var g = _amx_geometry_bf16(m, k, n, True, True)
+    amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], workers, g[3], g[4], pre=pre)
+    return True

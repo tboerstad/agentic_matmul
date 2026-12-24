@@ -6,7 +6,7 @@
 # C must be the exact sum rounded once to bf16, bit for bit.
 #
 # Run from the repo root: mojo -I . tests/test_bf16rows.mojo
-from matmul import Matrix, matmul_dispatch, pack_b
+from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
 from matmul.amx import amx_bf16_usable
 from matmul.bf16rows import bf16_rows_gemm
 from std.math import isfinite, isnan
@@ -69,7 +69,7 @@ def check_special(v: BFloat16) raises:
 
 def check_loop(m: Int, n: Int, k: Int) raises:
     """A small product in a loop: the first calls run on one core, the later
-    ones wake the pool (`amx_loop`). Every call gives the exact result."""
+    ones wake the pool (`bf16_loop_gemm`). Every call gives the exact result."""
     var a = Matrix[DType.bfloat16](m, k)
     var b = Matrix[DType.bfloat16](k, n)
     fill(a, 1 + m)
@@ -91,6 +91,12 @@ def check_loop(m: Int, n: Int, k: Int) raises:
         for i in range(m * n):
             if not (cs[x].data[i] == want.data[i]):
                 raise Error("wrong in call", x, "of a loop of", m, n, k)
+    var pb = pack_b(b)
+    for x in range(300):
+        matmul_prepacked(cs[x], a, pb)
+    for i in range(m * n):
+        if not (cs[299].data[i] == want.data[i]):
+            raise Error("wrong prepacked, in a loop of", m, n, k)
     print("  loop M=", m, "N=", n, "K=", k, "| OK")
 
 
