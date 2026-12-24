@@ -2645,9 +2645,21 @@ def _amx_narrow_pieces(m: Int, n: Int, k: Int) -> Int:
     if (
         m < 256 or n < 36 or n > 208 or k < 800 or (n > 64 and k < 1536)
         or 4 * jt * ceildiv(k, 32) * 2048 > 3 * l2_eff
-        or (k > 6000 and physical_cores() == 1)
     ):
         return 0
+    var workers = num_physical_cores()
+    if workers == 1:
+        return 0 if k > 6000 else (10 if jt >= 5 else 8)
+    # At least two row blocks per worker, as on the 4 cores measured: with one,
+    # a worker does better with B in the L1 ring.
+    var mb = ceildiv(m, 32)
+    if mb < 2 * workers:
+        return 0
+    # And two j-tiles, or there is nothing to keep A for.
+    if not _amx_split_m[DType.bfloat16](m, n, k, workers) and not _amx_rows_own_c(m, n, k, workers):
+        var parts = 2 if _amx_split_2d[DType.bfloat16](False, workers, mb, jt, k) else workers
+        if ceildiv(jt, parts) < 2:
+            return 0
     return 10 if jt >= 5 else 8
 
 
