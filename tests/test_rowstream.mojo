@@ -10,6 +10,8 @@ from matmul.rowstream import (
     row_stream_l2_gemm,
     row_stream_l2_ok,
     row_stream_ok,
+    row_stream_small_gemm,
+    row_stream_small_ok,
 )
 from std.math import abs
 
@@ -77,7 +79,58 @@ def check_l2[dtype: DType](m: Int, n: Int, k: Int) raises:
     print("  ", dtype, "L2 M=", m, "N=", n, "K=", k, "OK")
 
 
+def check_small[dtype: DType](m: Int, n: Int, k: Int) raises:
+    """The K split for a B in the L2, called directly with and without
+    threads and through the dispatch 20 times in a row (the first on a pool
+    that may sleep). Every call must give the same bits."""
+    var a = Matrix[dtype](m, k)
+    var b = Matrix[dtype](k, n)
+    fill(a, 1)
+    fill(b, 2)
+    if not row_stream_small_ok[dtype](m, n, k):
+        print("  (not routed to the small K split on this host)")
+    var want = List[Float64]()
+    for i in range(m):
+        for j in range(n):
+            var dot = Float64(0)
+            for p in range(k):
+                dot += Float64(a[i, p]) * Float64(b[p, j])
+            want.append(dot)
+    var tol = (1e-6 if dtype == DType.float32 else 1e-14) * Float64(k + 16)
+    var first = Matrix[dtype](m, n)
+    row_stream_small_gemm(first, a, b, threads=False)
+    var routed = row_stream_small_ok[dtype](m, n, k)
+    for rep in range(21):
+        var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+        if rep == 0:
+            row_stream_small_gemm(c, a, b, threads=True)
+        else:
+            matmul_dispatch(c, a, b)
+        for i in range(m * n):
+            if (rep == 0 or routed) and c.data[i] != first.data[i]:
+                print("  M=", m, "N=", n, "K=", k, "rep", rep, "at", i)
+                raise Error("the bits depend on the threads")
+            # Written so that a NaN fails too.
+            if not (abs(Float64(c.data[i]) - want[i]) <= tol):
+                print("  M=", m, "N=", n, "K=", k, "rep", rep, "at", i, c.data[i], want[i])
+                raise Error("mismatch")
+    print("  ", dtype, "small M=", m, "N=", n, "K=", k, "OK")
+
+
 def run[dtype: DType]() raises:
+    # A narrow N over a deep K, split over the cores: K off the 8-row units,
+    # fewer multiply-adds than cores to feed, and a C past one core's sum.
+    check_small[dtype](2, 5, 16001)
+    check_small[dtype](3, 7, 4999)
+    check_small[dtype](7, 21, 3003)
+    check_small[dtype](4, 45, 1003)
+    check_small[dtype](9, 33, 902)
+    check_small[dtype](15, 3, 2187)
+    check_small[dtype](18, 5, 3001)
+    check_small[dtype](40, 3, 2500)
+    check_small[dtype](64, 70, 1125)
+    check_small[dtype](8, 13, 6665)
+    check_small[dtype](5, 9, 7)
     # B in the L2: narrow N, wide N, few rows over a deep K, and K around the
     # 48-row groups.
     check_l2[dtype](7, 21, 3000)

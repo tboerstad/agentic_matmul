@@ -25,7 +25,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.fork_join import pool_is_warm, pool_warm_peek
+from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_caller
 from matmul.gemv import decode_gemv
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_small_ok
@@ -50,6 +50,8 @@ from matmul.rowstream import (
     row_stream_l2_gemm,
     row_stream_l2_ok,
     row_stream_ok,
+    row_stream_small_gemm,
+    row_stream_small_ok,
 )
 from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
@@ -1224,6 +1226,8 @@ def matmul_dispatch[
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
                                                row order, K split over the cores
+        M in 2..64, narrow N     row_stream_small_gemm  B in the L2, deep K split
+                                               over the warm cores
         M in 4..128, B in L2     row_stream_l2_gemm  the same walk on one core
                                                (`row_stream_l2_ok`)
         K in 20..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
@@ -1316,6 +1320,14 @@ def matmul_dispatch[
                 small_gemm(c, a, b)
             else:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            return
+        # A narrow N and a deep K under few rows: K split over the cores while
+        # the pool is warm and no other thread is calling
+        # (matmul/rowstream.mojo). Otherwise one core does the same parts, so
+        # the result never depends on the timing of the calls.
+        if not on_amx and row_stream_small_ok[dtype](m, n, k):
+            var warm = pool_is_warm()
+            row_stream_small_gemm(c, a, b, sole_caller() and warm and pool_free())
             return
         # A B in the L2 but past the L1, on one core (matmul/rowstream.mojo).
         if not on_amx and row_stream_l2_ok[dtype](m, n, k):

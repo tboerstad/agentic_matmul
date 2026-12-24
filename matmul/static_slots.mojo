@@ -104,6 +104,11 @@ comptime LOOP_START = 2
 comptime LOOP_COUNT = 3
 comptime LOOP_OTHER = 4
 comptime LOOP_AMX_END = 5
+# `sole_caller` in fork_join.mojo: the thread of the last ask, and when a
+# different thread last asked (0 for not lately). Unrelated to the bf16 words
+# above, on their line because both change with the caller.
+comptime SOLE_CALLER = 6
+comptime SOLE_OTHER = 7
 
 
 @no_inline

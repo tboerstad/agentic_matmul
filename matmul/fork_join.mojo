@@ -72,11 +72,14 @@ from matmul.static_slots import (
     SLOT_POOL,
     SLOT_SHARED,
     SLOT_SPIN,
+    SOLE_CALLER,
+    SOLE_OTHER,
+    loop_slots,
     static_slots,
 )
 from std.atomic import Atomic
 from std.bit import count_trailing_zeros
-from std.ffi import _Global, external_call
+from std.ffi import _Global, c_int, external_call
 from std.memory.alloc import unsafe_alloc
 from std.runtime._asyncrt import TaskGroup
 from std.sys import CompilationTarget, num_physical_cores
@@ -278,6 +281,42 @@ def pool_free() -> Bool:
         return _shared()[].spin_ns != 0 and _shared()[].cells[_LOCK].load() == 0
     except:
         return False
+
+
+# How long `sole_caller` remembers another thread.
+comptime _SOLE_NS = 10_000_000
+
+
+@no_inline
+def sole_caller() -> Bool:
+    """Whether only this thread has asked lately. For products of a few
+    microseconds that gain from the pool when one thread loops over them: with
+    several such threads the cores are busy already, and each call on one core
+    gives more in total (4 threads looping over f32 4x45x1000: 200 GFLOPS
+    on one core each, 120 when they take turns in the pool). With 0.2 ms of
+    memory a caller that lost its core for a time slice made the others pass
+    for gone, and the helpers they woke took the cores (0.45x). A hand-over
+    from one thread to the next costs the next one those 10 ms on one core."""
+    comptime if CompilationTarget.is_linux():
+        var slots = loop_slots()
+        # The address of the thread's errno tells callers apart.
+        var caller = Int(external_call["__errno_location", Pointer[c_int, MutUntrackedOrigin]]())
+        var before = slots[SOLE_CALLER]
+        if before == caller:
+            var other = slots[SOLE_OTHER]
+            if other == 0:
+                return True
+            if perf_counter_ns() - other < _SOLE_NS:
+                return False
+            slots[SOLE_OTHER] = 0
+            return True
+        slots[SOLE_CALLER] = caller
+        if before == 0:
+            return True
+        slots[SOLE_OTHER] = perf_counter_ns()
+        return False
+    else:
+        return True
 
 
 @no_inline
