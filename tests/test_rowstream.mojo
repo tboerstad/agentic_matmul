@@ -53,6 +53,15 @@ def run[dtype: DType]() raises:
     var ks: List[Int] = [1, 5, 23, 24, 25, 48, 49, 72, 95, 96, 97, 385]
     for k in ks:
         check[dtype](10, 61, k)
+    # From 33 rows B goes 72 rows at a time.
+    var kd: List[Int] = [1, 71, 72, 73, 107, 108, 109, 300, 611]
+    for k in kd:
+        check[dtype](33, 61, k)
+    var md: List[Int] = [36, 47, 64, 100, 128]
+    for m in md:
+        check[dtype](m, 53, 131)
+    check[dtype, True](40, 30, 28001)
+    check[dtype, True](75, 1500, 401, step=13)
     # Past one C block of columns (512 KB / M rows).
     check[dtype](30, 9001, 50, step=7)
     check[dtype, True](10, 1201, 2003, step=13)

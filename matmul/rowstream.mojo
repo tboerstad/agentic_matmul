@@ -1,16 +1,17 @@
 """Few rows of A over a B that lives in L3 or DRAM (f32 and f64, AVX-512).
 
-With M of 2 to about 32, each B element feeds only M multiply-adds, so the
+With few rows, each B element feeds only M multiply-adds, so the
 call runs at the speed B arrives. The packed and K-split kernels sweep B in
 column panels a few vectors wide and hundreds of rows deep: every K step
 jumps a whole row of B ahead, which the hardware prefetchers follow poorly
 (10-15 GB/s on one core of an Emerald Rapids VM).
 
-This kernel reads B the way it is stored. It takes `_KC` rows of B at a time
+This kernel reads B the way it is stored. It takes 24 rows of B at a time
 and moves along them, a tile of 9 rows x 3 vectors at a step, so the core sees
-`_KC` sequential streams, within what the L2 streamer tracks (32), with
+24 sequential streams, within what the L2 streamer tracks (32), with
 a software prefetch a few lines ahead on each. C is loaded and stored once per
-`_KC` steps, from a block of columns that stays in L2.
+24 steps, from a block of columns that stays in L2. From 33 rows of A on the
+passes over C cost more than the wait for B, and it takes 72 rows of B.
 
 On several cores K is split: each core streams its own rows of B into a private
 partial C, and the cores then add the partials up, a band of columns each.
@@ -26,8 +27,11 @@ from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import masked_store
 
 
-# Rows of B read side by side.
-comptime _KC = 24
+# Rows of B read side by side. More rows of A spread the wait for B over more
+# work, and each pass over C then costs more than the extra streams.
+comptime _KC_FEW = 24
+comptime _KC_MORE = 72
+comptime _FEW_ROWS = 32
 # How far ahead of the tile each B row is prefetched.
 comptime _AHEAD_BYTES = 384
 # The C block (M rows x a run of columns) kept in L2 across the K steps.
@@ -35,6 +39,43 @@ comptime _C_BLOCK_BYTES = 512 << 10
 # The register tile: rows x vectors.
 comptime _MR = 9
 comptime _NV = 3
+
+
+def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`row_stream_ok` for 33 to 128 rows. Emerald Rapids VM, separate
+    processes against the other routes in random order, 18 random shapes per
+    mean and grids along the edges.
+
+    One core, f64: every shape with B from 0.6 L2 (1.2 MB), mean 1.12x and
+    1.6x at 33x4500x40, level past 96 rows on a deep K (128x826x2299 0.95x).
+    f32 (mean 1.14x) needs B past the L2 and a narrow N over a deep K
+    (33x250x2200 1.50x), or 69-100 rows and a wide N (85x3000x190 1.13x). Its
+    other shapes sit near 85% of the peak on their own kernels and lose here
+    (50x350x1500 0.87x).
+
+    Several cores: K at least 7 N on 4 cores and B from 0.75 of the cores' L2s
+    (6 MB), up to 50 rows, or 64 with N up to 100: mean 1.32x in f64 and 1.29x
+    in f32, and 5-12x for N around 30, where the other routes fell to 20-60
+    GFLOPS. More rows were level or behind (90x400x3000 0.93x)."""
+    var b_bytes = k * n * size_of[Scalar[dtype]]()
+    if b_bytes < (1 << 20):
+        return False
+    var l2 = l2_cache_size()
+    if l2 <= 0 or 5 * b_bytes < 3 * l2:
+        return False
+    var cores = physical_cores()
+    if cores > 1:
+        return (
+            4 * b_bytes >= 3 * cores * l2
+            and 4 * k >= 7 * n * cores
+            and (m <= 50 or (m <= 64 and n <= 100))
+        )
+    comptime if dtype == DType.float64:
+        return m <= 96 or k <= 1000
+    else:
+        return b_bytes >= l2 and (
+            (n <= 500 and k >= 8 * n) or (n >= 1300 and 69 <= m <= 100)
+        )
 
 
 def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
@@ -72,8 +113,10 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     (28x1000x2100 0.93x, 28x616x4196 1.03x in f64 and 1.15x in f32) or 4000
     over a B of 16 MB (27x8796x5296 1.23x). N within four vectors stays
     out: those shapes swing by 20% between runs on either route."""
-    if m < 2 or m > 32:
+    if m < 2 or m > 128:
         return False
+    if m > _FEW_ROWS:
+        return _more_rows_ok[dtype](m, n, k)
     # A wide N over one group of B rows, on one core, whatever the size of B.
     if n >= 4500 and m >= 9 and 8 <= k <= 32 and m * n * k >= (5 << 17):
         if physical_cores() == 1:
@@ -123,6 +166,12 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     return k >= 1000 * cores and b_bytes >= 2 * all_l2
 
 
+@always_inline
+def _group_rows(m: Int) -> Int:
+    """Rows of B read side by side under M rows of A."""
+    return _KC_FEW if m <= _FEW_ROWS else _KC_MORE
+
+
 @no_inline
 def _stream_slice[
     dtype: DType
@@ -140,6 +189,7 @@ def _stream_slice[
     var blocks = ceildiv(m, _MR)
     var base = m // blocks
     var extra = m - base * blocks
+    var group = _group_rows(m)
     var c_cols = max(NR, _C_BLOCK_BYTES // (m * ELEM) // NR * NR)
     for j0 in range(0, n, c_cols):
         var j1 = min(n, j0 + c_cols)
@@ -147,7 +197,7 @@ def _stream_slice[
         while p0 < k:
             # A short rest joins the last group: a pass over C for a few K
             # steps costs more than the extra streams.
-            var kc = _KC if k - p0 >= _KC + _KC // 2 else k - p0
+            var kc = group if k - p0 >= group + group // 2 else k - p0
             var j = j0
             while j < j1:
                 var cols = min(NR, j1 - j)
@@ -202,9 +252,10 @@ def row_stream_gemm[
     var m = a.rows
     var n = c.cols
     var k = a.cols
-    # K goes out in whole groups of _KC rows, and every worker gets one: a
+    # K goes out in whole groups of rows, and every worker gets one: a
     # worker with no rows would leave its partial C unwritten.
-    var groups = ceildiv(k, _KC)
+    var group = _group_rows(m)
+    var groups = ceildiv(k, group)
     var nw = min(num_physical_cores(), groups)
     if nw <= 1:
         _stream_slice[dtype](cp, n, ap, k, bp, n, m, n, k)
@@ -217,9 +268,9 @@ def row_stream_gemm[
     var scratch = Scratch(nw * per * ELEM)
     var parts = scratch.ptr.unsafe_bitcast[Scalar[dtype]]()
 
-    def stream(wid: Int) {imm ap, imm bp, imm parts, imm m, imm n, imm k, imm nw, imm groups, imm per, imm ldp}:
-        var k0 = (wid * groups // nw) * _KC
-        var k1 = min(k, ((wid + 1) * groups // nw) * _KC)
+    def stream(wid: Int) {imm ap, imm bp, imm parts, imm m, imm n, imm k, imm nw, imm groups, imm group, imm per, imm ldp}:
+        var k0 = (wid * groups // nw) * group
+        var k1 = min(k, ((wid + 1) * groups // nw) * group)
         _stream_slice[dtype](
             parts + wid * per, ldp, ap + k0, k, bp + k0 * n, n, m, n, k1 - k0
         )

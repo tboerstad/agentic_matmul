@@ -2459,6 +2459,14 @@ rows joins the last group. On its own it cost a pass over C for a few K steps
 (f64 28x5000x30 on one core 0.94x of the older route, 1.09x joined). With that, one
 core also takes N from 4500 at K 8-32 whatever the size of B, 1.1-1.2x on average.
 
+From 33 rows of A on, the wait for B spreads over more work and the passes over C
+cost more, so B goes 72 rows at a time (33x722x1907 f64 on one core: 60 GFLOPS with
+24, 62 with 72, 55 on the older route; 60x2133x167 55, 65 and 60). That carried the
+route to 128 rows. Random shapes, separate processes against main: one core 1.12x
+on average in f64 and 1.14x in f32, 4 cores 1.32x and 1.29x where K is at least 7 N.
+There a narrow N had been the worst case: 33x30x25000 f64 ran 5.4x faster, f32
+33x30x45000 10x.
+
 Narrow N over a very deep K gained most, since the panels there fell to 10-50
 GFLOPS: f32 10x14x525436 8.0x, 18x61x81280 4.5x, f64 23x32x61179 3.3x.
 
