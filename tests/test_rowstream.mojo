@@ -131,6 +131,14 @@ def run[dtype: DType]() raises:
     check_small[dtype](64, 70, 1125)
     check_small[dtype](8, 13, 6665)
     check_small[dtype](5, 9, 7)
+    # K of 2 to 16 N past two vectors of N.
+    check_small[dtype](3, 85, 401)
+    check_small[dtype](4, 50, 655)
+    check_small[dtype](5, 81, 701)
+    check_small[dtype](9, 45, 2001)
+    check_small[dtype](13, 60, 625)
+    check_small[dtype](15, 41, 602)
+    check_small[dtype](20, 19, 1001)
     # B in the L2: narrow N, wide N, few rows over a deep K, and K around the
     # 48-row groups.
     check_l2[dtype](7, 21, 3000)
