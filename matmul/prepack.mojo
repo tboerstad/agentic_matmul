@@ -56,7 +56,7 @@ from matmul.amx import (
 )
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.dispatch import matmul_dispatch
-from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from std.ffi import external_call
@@ -276,8 +276,13 @@ def _f16_pre_ok(m: Int, n: Int, k: Int) -> Bool:
     var work = m * n * k
     if num_physical_cores() == 1:
         if work >= (1 << 19):
-            return f16_hilo_gemm_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k)
-        var small = f16_hilo_small_ok(m, n, k)
+            if f16_hilo_gemm_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k):
+                return True
+            # As in `matmul_dispatch`, which asks again after a no.
+            if not f16_hilo_loop_ok(m, n, k) or not amx_awake[RECORD=False](m, n, k // 8):
+                return False
+            return amx_awake(m, n, k // 8)
+        var small = f16_hilo_small_ok(m, n, k) or f16_hilo_loop_ok(m, n, k)
         if not small and not _f16_pre_one_core_ok(m, n, k):
             return False
         # Two thirds of K as in `matmul_dispatch`, which asks again when this
