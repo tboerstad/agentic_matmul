@@ -18,9 +18,9 @@ dispatcher queries the L2 size on each call, and a live `cpuid` on every
 matmul would sink the tiny shapes.
 """
 
-from matmul.static_slots import SLOT_L2, SLOT_L3, static_slots
+from matmul.static_slots import SLOT_CORES, SLOT_L2, SLOT_L3, static_slots
 from std.ffi import _Global
-from std.sys import CompilationTarget
+from std.sys import CompilationTarget, num_physical_cores
 from std.sys import inlined_assembly
 
 
@@ -139,3 +139,18 @@ def _l3_cache_size_slow() -> Int:
         return v
     except:
         return 0
+
+
+@always_inline
+def physical_cores() -> Int:
+    """`num_physical_cores()` from a static slot: the runtime query costs a
+    cold call 2-3 us."""
+    var v = static_slots()[SLOT_CORES]
+    return v - 1 if v != 0 else _cores_slow()
+
+
+@no_inline
+def _cores_slow() -> Int:
+    var cores = num_physical_cores()
+    static_slots()[SLOT_CORES] = cores + 1
+    return cores

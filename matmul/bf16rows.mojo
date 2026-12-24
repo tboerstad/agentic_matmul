@@ -1,0 +1,479 @@
+"""bf16 GEMM on AMX tiles for a shallow K and a narrow N: the workers split the
+rows, and each one keeps its own copy of B.
+
+The sweep of amx.mojo spends much of its time on these shapes outside the tile
+products: storing the accumulators, rounding them into C, and moving operands
+through the L2. Here each worker packs all of B into its L2 once, copies A
+into the L1 one 32-row block at a time, and overlaps the end of a block with
+the products of the next one. The accumulator tiles are stored one by one as
+the next block first writes them, and the rows of C are rounded between its K
+steps. The core runs the vector instructions while the tile unit works.
+
+No two workers write the same row of C, so no line of C bounces between cores
+within a call. The row blocks are claimed one at a time, so a slow core hands
+its rows to the others; since each worker has all of B, taking over a block
+costs no extra packing.
+"""
+
+from matmul.amx import (
+    _HAS_AVX512_BF16,
+    _amx_configure,
+    _amx_release,
+    _tile_dpbf16ps,
+    _tile_load,
+    _tile_load_nt,
+    _tile_store,
+    _tile_zero,
+)
+from matmul.cpu_cache import physical_cores
+from matmul.fork_join import amx_recent, amx_stamp, fork_join, pool_active_within, pool_ready
+from matmul.hilo import _claim
+from matmul.matrix import Matrix
+from matmul.tile import Tile
+from matmul.workspace import Scratch
+from std.math import ceildiv
+from std.sys import CompilationTarget
+from std.sys.intrinsics import llvm_intrinsic, masked_load, masked_store, prefetch, PrefetchOptions
+
+comptime _BF = DType.bfloat16
+comptime _V32 = SIMD[DType.bfloat16, 32]
+comptime _Bytes = Pointer[UInt8, MutUntrackedOrigin]
+comptime _CPtr = Pointer[BFloat16, MutUntrackedOrigin]
+comptime _Accs = Pointer[Float32, MutUntrackedOrigin]
+# One K step of a 32-row (32-column) operand block: its two 1 KB tiles.
+comptime _STEP = 2048
+# Bytes added per 32-column panel of the packed B (see hilo.mojo).
+comptime _SKEW = 256
+
+
+@always_inline
+def _lanes32(count: Int) -> SIMD[DType.bool, 32]:
+    var lane = SIMD[DType.int16, 32]()
+    comptime for e in range(32):
+        lane[e] = Int16(e)
+    return lane.lt(SIMD[DType.int16, 32](Int16(count)))
+
+
+@always_inline
+def _narrow_row(src: _Accs) -> _V32:
+    """32 accumulators (two tiles side by side) rounded to bf16."""
+    var lo = src.unsafe_load[width=16]()
+    var hi = (src + 16).unsafe_load[width=16]()
+    comptime if _HAS_AVX512_BF16:
+        return llvm_intrinsic["llvm.x86.avx512bf16.cvtne2ps2bf16.512", _V32](hi, lo)
+    else:
+        return lo.join(hi).cast[DType.bfloat16]()
+
+
+struct _BPack(TrivialRegisterPassable):
+    """Where a pair-interleaved B lies: 32-column panels `panel` bytes apart,
+    in each the 32-deep K steps `step` apart, the second 16-column tile `hi`
+    past the first, and rows of `stride` bytes."""
+
+    var base: _Bytes
+    var panel: Int
+    var step: Int
+    var hi: Int
+    var stride: Int
+
+    @always_inline
+    def __init__(out self, base: _Bytes, panel: Int, step: Int, hi: Int, stride: Int):
+        self.base = base
+        self.panel = panel
+        self.step = step
+        self.hi = hi
+        self.stride = stride
+
+
+struct _CBlock(TrivialRegisterPassable):
+    """A block of up to 32 x 32 elements of C."""
+
+    var ptr: _CPtr
+    var step: Int
+    var rows: Int
+    var cols: Int
+
+    @always_inline
+    def __init__(out self, ptr: _CPtr, step: Int, rows: Int, cols: Int):
+        self.ptr = ptr
+        self.step = step
+        self.rows = rows
+        self.cols = cols
+
+    @no_inline
+    def store_edge(self, acc: _Accs):
+        """Round a block of any size."""
+        var mask = _lanes32(self.cols)
+        for r in range(self.rows):
+            masked_store[32](_narrow_row(acc + 32 * r), self.ptr + r * self.step, mask)
+
+
+@always_inline
+def _rows[U: Int](acc: _Accs, c: _CBlock, at: Int):
+    """Round rows `at` .. `at` + U of a block with all its 32 rows."""
+    if c.cols == 32:
+        comptime for r in range(U):
+            (c.ptr + (at + r) * c.step).unsafe_store(0, _narrow_row(acc + 32 * (at + r)))
+    else:
+        var mask = _lanes32(c.cols)
+        comptime for r in range(U):
+            masked_store[32](_narrow_row(acc + 32 * (at + r)), c.ptr + (at + r) * c.step, mask)
+
+
+@always_inline
+def _store_tiles[R: Int, N: Int](acc: _Accs):
+    """The accumulators, row after row: 32 floats (128 bytes) per C row."""
+    _tile_store[0](acc, 128)
+    comptime if N == 2:
+        _tile_store[1](acc + 16, 128)
+    comptime if R == 2:
+        _tile_store[2](acc + 512, 128)
+        comptime if N == 2:
+            _tile_store[3](acc + 528, 128)
+
+
+@always_inline
+def _kernel[
+    R: Int, N: Int, U: Int
+](
+    ab: _Bytes, bp: _Bytes, b: _BPack, steps: Int, acc: _Accs, held: Bool, prev: _CBlock,
+    cur: _CBlock, ahead: Bool,
+):
+    """R x N accumulator tiles (tmm0-3) over `steps` K steps, B's panel
+    at `bp`; the result stays in the tiles. With `held` they still hold the block before, which goes to
+    `acc` one tile at a time between the first products and is rounded into
+    `prev`, U rows after each step. That block has all 32 rows; it may be one
+    or two tiles wide, and tiles it did not use are stored too and masked off.
+    With `ahead` the lines of `cur` are prefetched for write at the same
+    pace."""
+
+    @always_inline
+    def turn[t: Int, off: Int]() {imm acc, imm held}:
+        if held:
+            _tile_store[t](acc + off, 128)
+        _tile_zero[t]()
+
+    @always_inline
+    def load_ab(s: Int) {imm ab, imm bp, imm b}:
+        var x = ab + s * _STEP
+        var y = bp + s * b.step
+        comptime if R == 2 and N == 2:
+            _tile_load_nt[6](y, b.stride)
+            _tile_load_nt[7](y + b.hi, b.stride)
+        else:
+            _tile_load[6](y, b.stride)
+            comptime if N == 2:
+                _tile_load[7](y + b.hi, b.stride)
+        _tile_load[4](x, 64)
+        comptime if R == 2:
+            _tile_load[5](x + 1024, 64)
+
+    var at = 0
+    load_ab(0)
+    turn[0, 0]()
+    _tile_dpbf16ps[0, 4, 6]()
+    comptime if N == 2:
+        turn[1, 16]()
+        _tile_dpbf16ps[1, 4, 7]()
+    comptime if R == 2:
+        turn[2, 512]()
+        _tile_dpbf16ps[2, 5, 6]()
+        comptime if N == 2:
+            turn[3, 528]()
+            _tile_dpbf16ps[3, 5, 7]()
+    comptime if R == 2 and N == 1:
+        # The block before may have been two tiles wide.
+        if held:
+            _tile_store[1](acc + 16, 128)
+            _tile_store[3](acc + 528, 128)
+    if held:
+        _rows[U](acc, prev, 0)
+        at = U
+    for s in range(1, steps):
+        load_ab(s)
+        _tile_dpbf16ps[0, 4, 6]()
+        comptime if N == 2:
+            _tile_dpbf16ps[1, 4, 7]()
+        comptime if R == 2:
+            _tile_dpbf16ps[2, 5, 6]()
+            comptime if N == 2:
+                _tile_dpbf16ps[3, 5, 7]()
+        if held and at < 32:
+            _rows[U](acc, prev, at)
+            at += U
+        if ahead and (s - 1) * U < 32:
+            comptime for r in range(U):
+                var row = (s - 1) * U + r
+                if row < cur.rows:
+                    prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
+                        cur.ptr + row * cur.step
+                    )
+    if held:
+        while at < 32:
+            _rows[U](acc, prev, at)
+            at += U
+
+
+@always_inline
+def _pack_a[a_org: ImmOrigin](a: Tile[_BF, a_org], i: Int, rows: Int, dst: _Bytes):
+    """The `rows` rows of A from row i as 1 KB tiles, two per K step, K padded
+    with zeros to whole steps and the rows to whole tiles."""
+    var k = a.cols
+    var whole = k // 32
+    var left = k - 32 * whole
+    var mask = _lanes32(left)
+    for r in range(rows):
+        var src = a.addr(i + r, 0)
+        var out = (dst + 64 * r).unsafe_bitcast[BFloat16]()
+        for s in range(whole):
+            (out + s * 1024).unsafe_store(0, (src + 32 * s).unsafe_load[width=32]())
+        if left > 0:
+            (out + whole * 1024).unsafe_store(0, masked_load[32](src + 32 * whole, mask, _V32(0)))
+    for r in range(rows, 16 * ceildiv(rows, 16)):
+        var out = (dst + 64 * r).unsafe_bitcast[BFloat16]()
+        for s in range(ceildiv(k, 32)):
+            (out + s * 1024).unsafe_store(0, _V32(0))
+
+
+@always_inline
+def _put_pair(d: _Bytes, v0: _V32, v1: _V32):
+    var iv = v0.interleave(v1)
+    var p = d.unsafe_bitcast[BFloat16]()
+    p.unsafe_store(0, iv.slice[32, offset=0]())
+    (p + 32).unsafe_store(0, iv.slice[32, offset=32]())
+
+
+@no_inline
+def _pack_b[b_org: ImmOrigin](b: Tile[_BF, b_org], panel: Int, dst: _Bytes):
+    """All of B pair-interleaved, one 32-column panel every `panel` bytes: per
+    row pair 128 bytes, the rows of its two 16-column tiles side by side. K is
+    padded with zeros to whole 32-row steps."""
+    var k = b.rows
+    var full = b.cols // 32
+    var left = b.cols - 32 * full
+    var mask = _lanes32(left)
+    for p in range(k // 2):
+        var r0 = b.addr(2 * p, 0)
+        var r1 = b.addr(2 * p + 1, 0)
+        var d = dst + 128 * p
+        for t in range(full):
+            _put_pair(d, (r0 + 32 * t).unsafe_load[width=32](), (r1 + 32 * t).unsafe_load[width=32]())
+            d = d + panel
+        if left > 0:
+            _put_pair(d, masked_load[32](r0 + 32 * full, mask, _V32(0)), masked_load[32](r1 + 32 * full, mask, _V32(0)))
+    for p in range(k // 2, 16 * ceildiv(k, 32)):
+        for t in range(ceildiv(b.cols, 32)):
+            var v = _V32(0)
+            if 2 * p < k:
+                v = masked_load[32](b.addr(2 * p, 32 * t), _lanes32(b.cols - 32 * t), _V32(0))
+            _put_pair(dst + 128 * p + t * panel, v, _V32(0))
+
+
+struct _Sweep(Movable):
+    """The block of C whose accumulators are still in the tiles."""
+
+    var held: Int  # 10 R + N of that block, 0 when there is none
+    var acc: _Accs
+    var c: _CBlock
+    var ahead: Bool
+
+    def __init__(out self, c: _CBlock, acc: _Accs, ahead: Bool):
+        self.held = 0
+        self.acc = acc
+        self.c = c
+        self.ahead = ahead
+
+    @no_inline
+    def flush(mut self):
+        if self.held == 0:
+            return
+        if self.held == 22:
+            _store_tiles[2, 2](self.acc)
+        elif self.held == 21:
+            _store_tiles[2, 1](self.acc)
+        elif self.held == 12:
+            _store_tiles[1, 2](self.acc)
+        else:
+            _store_tiles[1, 1](self.acc)
+        self.c.store_edge(self.acc)
+        self.held = 0
+
+    @always_inline
+    def block[R: Int, N: Int](mut self, ab: _Bytes, bp: _Bytes, b: _BPack, steps: Int, c: _CBlock):
+        """The products of block `c`, storing the one before on the way."""
+        if self.held != 10 * R + N and (R == 1 or self.held < 20) or self.c.rows < 32:
+            self.flush()
+        var held = self.held != 0
+
+        @always_inline
+        def go[U: Int]() {imm ab, imm bp, imm b, imm steps, imm self, imm held, imm c}:
+            _kernel[R, N, U](ab, bp, b, steps, self.acc, held, self.c, c, self.ahead)
+
+        if steps >= 9:
+            go[4]()
+        elif steps >= 5:
+            go[8]()
+        elif steps >= 3:
+            go[16]()
+        else:
+            go[32]()
+        self.held = 10 * R + N
+        self.c = c
+
+
+def _worker[
+    a_org: ImmOrigin, b_org: ImmOrigin
+](
+    c: Tile[_BF, MutUntrackedOrigin], a: Tile[_BF, a_org], b: Tile[_BF, b_org],
+    wi: Int, workers: Int, ab: _Bytes, ctrs: Pointer[Int64, MutUntrackedOrigin],
+    pre: _BPack,
+):
+    """Packs B behind the A block at `ab`, unless `pre` holds it, and takes
+    row blocks until none is left."""
+    var m = a.rows
+    var n = b.cols
+    var steps = ceildiv(a.cols, 32)
+    var tiles = ceildiv(n, 32)
+    var panel = steps * _STEP + _SKEW
+    var acc = (ab + panel).unsafe_bitcast[Float32]()
+    var own = ab + panel + 4096
+    var packed = pre.panel > 0
+    var bpk = pre if packed else _BPack(own, panel, _STEP, 64, 128)
+    # Prefetching C pays at a shallow K only (653x238x84 1.08x, 392x906x66
+    # 1.14x; level to 0.97x past K 200).
+    var sw = _Sweep(_CBlock(c.addr(0, 0), c.stride, 0, 0), acc, a.cols <= 160)
+    var next = _claim(ctrs, wi, workers, 1, 0, ceildiv(m, 32), True)
+    if next < 0:
+        return
+    _amx_configure()
+    if not packed:
+        _pack_b(b, panel, own)
+    while next >= 0:
+        var i = 32 * next
+        var rows = min(32, m - i)
+        _pack_a(a, i, rows, ab)
+        for t in range(tiles):
+            var j = 32 * t
+            var cols = min(32, n - j)
+            var cb = _CBlock(c.addr(i, j), c.stride, rows, cols)
+            var pb = bpk.base + t * bpk.panel
+            if rows > 16 and cols > 16:
+                sw.block[2, 2](ab, pb, bpk, steps, cb)
+            elif rows > 16:
+                sw.block[2, 1](ab, pb, bpk, steps, cb)
+            elif cols > 16:
+                sw.block[1, 2](ab, pb, bpk, steps, cb)
+            else:
+                sw.block[1, 1](ab, pb, bpk, steps, cb)
+        next = _claim(ctrs, wi, workers, 1, 0, ceildiv(m, 32), True)
+    sw.flush()
+    _amx_release()
+
+
+def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int, pre: Int = 0, pre_panel: Int = 0):
+    """C = A * B (see the module docstring), on up to `workers` threads. `pre`
+    is the address of B prepacked by `PackedB` with `pre_panel` bytes per
+    32-column panel (B is then read only for its shape), 0 to pack it here.
+    The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+    comptime if not CompilationTarget.has_intel_amx():
+        # The tile intrinsics cannot be selected without the feature.
+        return
+    var mb = ceildiv(a.rows, 32)
+    var w = min(mb, max(1, workers))
+    var panel = ceildiv(a.cols, 32) * _STEP + _SKEW
+    # The A block, the accumulators, the B panels, and a page between workers.
+    var per = (panel * (1 + (ceildiv(b.cols, 32) if pre == 0 else 0)) + 4096 + 8191) & ~4095
+    var ws = Scratch(per * w + 64 * w + 4096, huge=True)
+    var base = _Bytes(unsafe_from_address=(Int(ws.ptr) + 4095) & ~4095)
+    var ctrs = (base + per * w).unsafe_bitcast[Int64]()
+    for x in range(w):
+        (ctrs + 8 * x)[0] = Int64((x * mb) // w)
+    var cv = c.noalias_view()
+    var ct = Tile[_BF, MutUntrackedOrigin](
+        _CPtr(unsafe_from_address=Int(cv.ptr)), cv.rows, cv.cols, cv.stride
+    )
+    var av = a.noalias_view()
+    var bv = b.noalias_view()
+
+    # A `PackedB` tile: one whole-K panel after the other.
+    var bpk = _BPack(_Bytes(unsafe_from_address=pre if pre != 0 else Int(base)), pre_panel, 1024, pre_panel // 2, 64)
+
+    def work(x: Int) {imm ct, imm av, imm bv, imm w, imm base, imm per, imm ctrs, imm bpk}:
+        _worker(ct, av, bv, x, w, base + x * per, ctrs, bpk)
+
+    fork_join(work, w)
+    # A call on one core says nothing about the others' tile units, and the
+    # stamp cost tiny calls 10% (see `amx_bf16_gemm_geo`).
+    if w > 1 or a.rows * a.cols * b.cols > (1 << 21):
+        amx_stamp()
+    ws.release()
+
+
+def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The bf16 shapes `bf16_rows_gemm` takes from the main AMX sweep, warm
+    (see `bf16_rows_workers`). Emerald Rapids, both kernels taking turns in one
+    process, random shapes in this range: 1.08-1.20x on 4 cores (geometric
+    mean of 160, from a disturbed to a calm host; 1.09x right after an f32
+    300^3 call) and 1.05-1.11x on one core.
+
+    4 cores from 2^21: 200x400 to 2000x200 at K 70-270 read 1.0-1.3x
+    (805x216x221 1.22x, 2064x209x249 1.23x, 300x160x116 1.28x). From 2^19 to
+    2^21 the sweep runs on one core and this one, while the pool is up, on
+    all: 1.3-2.5x (122x89x80 1.98x, 391x64x108 2.2x).
+
+    Over a prepacked B, whose sweep skips the pack too: 0.94-1.9x, median
+    1.10x (30 shapes; 391x64x108 1.9x, 112x212x221 1.24x).
+
+    Out, where the sweep was level or ahead: K past 248 (1998x195x272 0.90x,
+    744x201x256 0.91x, 367x774x354 aside); N past 400, or 320 on one core (1274x429x242 0.95x, 0.85x on one core);
+    under 80 columns past K 240 (1101x53x265 0.92x), under 104 past 1200 rows
+    (2508x99x176 0.88x on one core), under 128 at a K multiple of 32
+    (1685x97x96 0.93x, 370x112x224 0.95x), under 50 from 2^21 (959x41x208
+    0.88x); N past 240 from 10^8 (2446x265x224 0.82x, 1793x365x186 0.88x).
+    On several cores also N a multiple of 32 unless M is well over N and K is
+    ragged: the sweep can then split the columns without sharing lines of C,
+    and packs less B (256^3 0.74x, 320^3 0.67x, 311x320x192 0.80x). From 2^21
+    fewer row blocks than cores (55x295x213 0.54x)."""
+    var work = m * n * k
+    if m < 48 or n < 36 or n > 400 or k < 48 or k > 248 or work < (1 << 19):
+        return False
+    if work > (1 << 21) and (k < 64 or n < 50):
+        return False
+    if work > 100_000_000 and n > 240:
+        return False
+    if k % 32 == 0 and (n > 288 or n < 128):
+        return False
+    if (n < 80 and k > 240) or (n < 104 and m > 1200):
+        return False
+    var cores = physical_cores()
+    if cores > 1:
+        if n % 32 == 0 and (k % 32 == 0 or 5 * m < 9 * n):
+            return False
+        # On more cores than measured, at least four row blocks for each copy
+        # of B, whose pack costs about two.
+        var blocks = cores if cores <= 4 else 4 * cores
+        return work <= (1 << 21) or ceildiv(m, 32) >= blocks
+    return n <= 320
+
+
+def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
+    """How many threads to run a shape of `bf16_rows_ok` on at this moment, 0
+    to leave it to the main sweep. Past 2^22, where that one always threads,
+    it holds up better when calls come milliseconds apart (1477x118x250
+    0.88x). Up to 2^22 all cores only right after another AMX call, as in
+    `_amx_workers`, and only while the helpers are up: a run of three 122x89x80
+    calls that woke them took 70 us against 25. Otherwise up to 2^21, where
+    the main sweep uses one core too, the calling thread, and also for fewer
+    row blocks than cores (three workers of four read 0.6-1.6x from run to
+    run: 80x59x237, 68x148x185). On one thread not past 320 columns nor
+    under 64 columns or K (295x37x121 0.79x, 339x58x54 0.89x)."""
+    var cores = physical_cores()
+    var alone = 1 if 64 <= n <= 320 and k >= 64 else 0
+    if cores == 1:
+        return alone
+    var work = m * n * k
+    if work > (1 << 22):
+        return cores if pool_active_within(200_000) else 0
+    if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
+        return cores
+    return alone if work <= (1 << 21) else 0

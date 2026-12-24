@@ -93,7 +93,7 @@ result against a naive f64 reference at the same tolerance as the f32
 compute path.
 """
 
-from matmul.cpu_cache import cpuid, l2_cache_size
+from matmul.cpu_cache import cpuid, l2_cache_size, physical_cores
 from matmul.fork_join import fork_join, pool_is_warm, pool_warm_peek, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -2219,6 +2219,30 @@ def _amx_ks_geometry(k: Int, ks: Int) -> Tuple[Int, Int]:
     return (kslice, max(2, ((5 * l2_eff) // 8) // (kslice * 64)))
 
 
+def _amx_kfuse_one_core(m: Int, n: Int, k: Int) -> Bool:
+    """The bf16 shapes that run in 512-deep K blocks of 16 j-tiles on one
+    core, where B is packed in the call: the packed group (512 KB) and the A
+    block's copy both stay in the L2, where a whole deep K streams both from
+    past it. Emerald Rapids, one-core build, both geometries taking turns in
+    one process, 170 random shapes: 1.1-1.4x in this range (128x512x3000
+    1.37x, 160x228x4584 1.37x, 334x384x6690 1.27x, 475x345x2643 1.17x,
+    1136x357x4118 1.16x, 512x512x2048 1.15x). Out: N under 192 with many rows
+    (976x153x2224 0.77x, 1306x178x4289 0.92x, 1200x210x3000 0.95x), K under
+    2048 (427x148x965 0.90x, 1024 rows 0.7-0.9x), K up to 3072 at N past 512
+    from 192 rows (600x600x2300 0.80x, 1000x700x3000 0.90x; past K 3072
+    1.03-1.2x up to 1536x2048x4096) and near 2048 under it (73x1774x2104
+    0.91x), and 33-48 rows up to K 3072, which run in one K block of tall
+    tiles (47x864x2871 0.65x). On 4 cores it lost (0.64-1.06x)."""
+    if m <= 32 or m > 1536 or n < 192 or (n < 224 and m > 768):
+        return False
+    if k > 3072:
+        return True
+    return m > 48 and (
+        (m >= 192 and k >= 2048 and n <= 512)
+        or (m < 192 and k >= 2400 and n <= 1600)
+    )
+
+
 def _amx_kfuse_band(m: Int, n: Int, k: Int) -> Bool:
     """The shapes the deep-K route takes once K runs past one K block (see
     `amx_bf16_gemm`)."""
@@ -2581,6 +2605,17 @@ def amx_bf16_gemm[
                 c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0, 0, 1, pre=pre
             )
             return
+        comptime if dtype == DType.bfloat16:
+            if (
+                pre == 0
+                and _amx_kfuse_one_core(a.rows, b.cols, a.cols)
+                and physical_cores() == 1
+            ):
+                amx_bf16_gemm_geo(
+                    c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0,
+                    _AMX_PIECE_STEPS, 1,
+                )
+                return
         var nt = g[4]
         # On one core, bf16 at 49-191 rows with N from 256 and K 800-1099
         # runs faster in L1 pieces of A with plain B
