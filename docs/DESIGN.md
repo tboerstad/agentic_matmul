@@ -2450,6 +2450,12 @@ random shapes inside the gate:
 | 4 | 21, B of 6-24 MB | 0.96-5.4x, median 1.2x | 1.07-4.5x, median 1.4x |
 | 1 | 18, B from 4 MB | 1.01-2.14x | 1.01-1.85x |
 
+The prefetch follows the next K rows once it runs past the end of a row. Before
+it did, a narrow N demand-missed the first lines of every group of rows
+(18x85x7562 on one core: f64 46 to 54 GFLOPS, f32 96 to 119). With that, smaller
+Bs gain too: 1.32x on average in f64 on one core from 1.2 MB of B, and on 4 cores
+1.23x in f64 and 1.17x in f32 where K is several times N.
+
 Narrow N over a very deep K gained most, since the panels there fell to 10-50
 GFLOPS: f32 10x14x525436 8.0x, 18x61x81280 4.5x, f64 23x32x61179 3.3x.
 

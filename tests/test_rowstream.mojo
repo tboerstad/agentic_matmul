@@ -56,6 +56,9 @@ def run[dtype: DType]() raises:
     # Past one C block of columns (512 KB / M rows).
     check[dtype](30, 9001, 50, step=7)
     check[dtype, True](10, 1201, 2003, step=13)
+    # Rows shorter than the prefetch distance, where it wraps to the next group.
+    check[dtype](18, 5, 1003)
+    check[dtype, True](18, 85, 15001)
 
 
 def main() raises:

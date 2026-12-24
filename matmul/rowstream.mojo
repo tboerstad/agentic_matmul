@@ -43,9 +43,12 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     process, 270 random shapes in f32 and f64 with 2-48 rows and a B of 2-200
     MB, and written here in units of the L2 and the core count.
 
-    One core: B from two L2 (4 MB) up to 24 rows, median 1.29x. With 25-32
-    rows the other routes hold until B is far past the L2 (27x5759x510 0.83x,
-    29x323x6138 0.81x, against 28x3649x2251 1.48x, 32x3554x2607 1.56x).
+    One core: B from two L2 (4 MB) up to 24 rows, median 1.29x, and past
+    12 L2 for 25-32 rows over a deep K. f64 also from 0.6 L2 (1.2 MB) at 8 or
+    more rows, or 6-7 with K from 100: 22 random shapes 0.99-2.05x, mean 1.32x.
+    f32 from 0.75 L2 gains with a narrow N over a deep K (31x150x3000 1.15x)
+    and at 4-6 rows (5x1081x403 0.96-1.46x), mean 1.20x; its 2 x 6 kernel holds
+    the rest (28x2285x266 0.84x, 20x300x2200 0.98x).
 
     Several cores: up to 20 rows once B is past the cores' L2s together (8 MB).
     Below that each core keeps its slice in its own L2 from call to call and
@@ -57,7 +60,11 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     18x8346x497 0.84x, 12x14876x230 0.85x). That cost grows with the cores and
     shrinks with each one's share of K, so the bound scales with the core
     count. 21-32 rows need K = 4000 and 16 MB (27x8796x5296 1.23x,
-    24x3882x4354 1.45x; 28x616x4196 0.95x, 32x797x2834 0.88x)."""
+    24x3882x4354 1.45x; 28x616x4196 0.95x, 32x797x2834 0.88x). With a K of at
+    least twice N per four cores, 9 or more rows gain from half the cores' L2s
+    in f64 (4 MB; 20 random shapes 0.87-3.15x, mean 1.23x) and from three
+    quarters in f32 (mean 1.17x). Past 20 rows K has to be four times N
+    (28x1000x2100 0.93x)."""
     if m < 2 or m > 32:
         return False
     # A small B leaves before the L2 lookup, whose cache line a tiny call on
@@ -68,15 +75,30 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     var l2 = l2_cache_size()
     if l2 <= 0:
         return False
-    # Every shape below needs at least this much B.
-    if b_bytes < 2 * l2:
-        return False
+    comptime F64 = dtype == DType.float64
     var cores = num_physical_cores()
     if cores == 1:
-        return k >= 200 and (m <= 24 or (b_bytes >= 12 * l2 and k >= 1024))
-    if n < 4 or k < 64 * cores or n * cores > (32 if m <= 12 else 16) * k:
-        return False
+        if b_bytes >= 2 * l2 and k >= 200 and (
+            m <= 24 or (b_bytes >= 12 * l2 and k >= 1024)
+        ):
+            return True
+        comptime if F64:
+            return 5 * b_bytes >= 3 * l2 and (m >= 8 or (m >= 6 and k >= 100))
+        else:
+            return 4 * b_bytes >= 3 * l2 and (
+                (n <= 250 and k >= 2000) or (4 <= m <= 6 and k >= 400)
+            )
     var all_l2 = cores * l2
+    if 2 * b_bytes < all_l2 or n < 4 or k < 64 * cores:
+        return False
+    # K at least twice N (four times past 20 rows): the partial Cs are cheap to
+    # add up.
+    if m >= 9 and (2 if m <= 20 else 1) * k >= n * cores and (
+        F64 or 4 * b_bytes >= 3 * all_l2
+    ):
+        return True
+    if n * cores > (32 if m <= 12 else 16) * k:
+        return False
     if m <= 20:
         return b_bytes >= all_l2 or (
             m <= 8 and n >= 256 and 4 * b_bytes >= 3 * all_l2
@@ -112,6 +134,11 @@ def _stream_slice[
                 var vecs = ceildiv(cols, W)
                 var tail = cols - (vecs - 1) * W
                 var bt = b + (p0 * ldb + j)
+                # Near the end of a row the lines ahead are the next K rows'
+                # first columns.
+                var ahead = AHEAD
+                if j + AHEAD >= j1:
+                    ahead += _KC * ldb - (j1 - j0)
                 comptime for v in range(1, _NV + 1):
                     if vecs == v:
                         var i = 0
@@ -124,11 +151,11 @@ def _stream_slice[
                             if x == 0:
                                 if p0 == 0:
                                     walk_block[dtype, _MR, v, False, True](
-                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, AHEAD
+                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, ahead
                                     )
                                 else:
                                     walk_block[dtype, _MR, v, True, True](
-                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, AHEAD
+                                        ct, ldc, at, lda, bt, ldb, kc, rows, tail, ahead
                                     )
                             elif p0 == 0:
                                 walk_block[dtype, _MR, v](
