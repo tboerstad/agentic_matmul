@@ -8,7 +8,7 @@
 #   * a shape mismatch raises.
 # Run from the repo root: mojo run -I . tests/test_prepack.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
-from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok
+from matmul.hilo import f16_hilo_gemm
 from matmul.amx import amx_f16_hilo_gemm, amx_bf16_gemm, amx_bf16_ksplit_few, amx_few_rows_ks, amx_usable
 from matmul.fork_join import pool_warm_peek
 from std.math import abs
@@ -123,8 +123,8 @@ def fill16(mut m: Matrix[DType.float16], seed: UInt64):
 
 
 def check16(m: Int, n: Int, k: Int) raises:
-    # f16: against an f64 reference, and on the hi/lo route bit-identical
-    # to `amx_f16_hilo_gemm` with B split and packed in the call.
+    # f16: against an f64 reference, and bit-identical to a route with
+    # B plain.
     comptime H = DType.float16
     var a = Matrix[H](m, k)
     var b = Matrix[H](k, n)
@@ -145,35 +145,67 @@ def check16(m: Int, n: Int, k: Int) raises:
             worst = max(worst, abs(Float64(c[i, j]) - r) / (mag + 1e-30))
     if worst > 2e-3:
         raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " rel error " + String(worst))
-    # The shapes `_f16_hilo_pre_ok` sends to the hi/lo sweep; the rest run
-    # `matmul_dispatch` on the plain copy.
-    var on_route = (
-        (m >= 16 and m * n * k >= (1 << 22))
-        or (m >= 12 and n >= 1024 and m * n * k >= (1 << 24))
-    ) and not (
-        n <= 200 and k <= 200 and m * n * k < (1 << 23)
-    )
+    # Where the split B serves the call, C has the bits of `f16_hilo_gemm`
+    # with B split in the call; elsewhere those of `matmul_dispatch`, which
+    # picks its route by whether the thread pool is warm: either is right,
+    # but not a mix of them.
     var c2 = Matrix[H](m, n)
-    if pb.hilo and on_route:
-        amx_f16_hilo_gemm(c2, a, b)
-    else:
-        matmul_dispatch(c2, a, b)
-    # A warm pool sends the shapes of `f16_hilo_gemm_ok` to that kernel
-    # instead (through `matmul_dispatch`), so there either route's bits are
-    # right, but not a mix of them.
     var c3 = Matrix[H](m, n)
-    var own = pb.hilo and f16_hilo_gemm_ok(m, n, k) and f16_hilo_gemm(c3, a, b)
-    if True:
-        var diff = 0
-        var diff3 = 0
+    matmul_dispatch(c2, a, b)
+    var own = pb.hilo and f16_hilo_gemm(c3, a, b)
+    # A B of at most 32 rows runs the older sweep.
+    if pb.sweep:
+        amx_f16_hilo_gemm(c3, a, b)
+        own = True
+    var c4 = Matrix[H](m, n)
+    if pb.hilo and own and not f16_hilo_gemm(c4, a, pb.stub, 0, Int(pb.buf)):
+        raise Error("f16_hilo_gemm declined a finite split B")
+    var diff = 0
+    var diff3 = 0
+    var diff4 = 0
+    for i in range(m):
+        for j in range(n):
+            if c[i, j] != c2[i, j]:
+                diff += 1
+            if own and c[i, j] != c3[i, j]:
+                diff3 += 1
+            if pb.hilo and own and c4[i, j] != c3[i, j]:
+                diff4 += 1
+    if diff4 > 0:
+        raise Error(String("f16 split B ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from the split in the call in " + String(diff4) + " elements")
+    if diff > 0 and not (own and diff3 == 0):
+        raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from its plain routes in " + String(diff) + " elements")
+
+
+def specials16(m: Int, n: Int, k: Int) raises:
+    # An inf or a NaN in B, then in A: column 3 (row 2) of C turns
+    # non-finite, and every other element keeps its finite value.
+    comptime H = DType.float16
+    var a = Matrix[H](m, k)
+    var b = Matrix[H](k, n)
+    fill16(a, 5)
+    fill16(b, 9)
+    var clean = Matrix[H](m, n)
+    matmul_prepacked(clean, a, pack_b(b))
+    for x in range(4):
+        var v = Scalar[H](1) / Scalar[H](0) if x % 2 == 0 else Scalar[H](0) / Scalar[H](0)
+        var keep = b[k - 1, 3] if x < 2 else a[2, k - 1]
+        if x < 2:
+            b[k - 1, 3] = v
+        else:
+            a[2, k - 1] = v
+        var c = Matrix[H](m, n)
+        matmul_prepacked(c, a, pack_b(b))
         for i in range(m):
             for j in range(n):
-                if c[i, j] != c2[i, j]:
-                    diff += 1
-                if c[i, j] != c3[i, j]:
-                    diff3 += 1
-        if diff > 0 and not (own and diff3 == 0):
-            raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from its plain route in " + String(diff) + " elements")
+                var hit = j == 3 if x < 2 else i == 2
+                var d = Float64(c[i, j]) - Float64(clean[i, j])
+                if hit != (not abs(d) < 1e30) or (not hit and abs(d) > 2e-2):
+                    raise Error(String("f16 special ") + String(x) + " at " + String(i) + "," + String(j) + ": " + String(c[i, j]))
+        if x < 2:
+            b[k - 1, 3] = keep
+        else:
+            a[2, k - 1] = keep
 
 
 def main() raises:
@@ -194,8 +226,11 @@ def main() raises:
         (1, 64, 64), (5, 33, 70), (16, 512, 512), (33, 47, 51), (69, 368, 1133),
         (100, 100, 3100), (128, 129, 4100), (300, 300, 300), (257, 500, 777),
         (512, 64, 6000), (64, 1000, 96), (24, 200, 4000), (128, 128, 128),
-        (13, 1100, 1300), (12, 1000, 1500),
+        (13, 1100, 1300), (12, 1000, 1500), (180, 30, 800), (70, 70, 1100),
+        (31, 97, 1025), (2000, 700, 40), (182, 1302, 32), (300, 500, 29), (24, 4096, 48), (300, 600, 1024), (6, 900, 600),
     ]
     for s in shapes16:
         check16(s[0], s[1], s[2])
+    specials16(256, 192, 160)
+    specials16(20, 300, 200)
     print("all passed")

@@ -417,7 +417,7 @@ def _worker[
     c: Tile[_F16, c_org], a: Tile[_F16, a_org], b: Tile[_F16, b_org],
     wi: Int, gm: Int, wj: Int, gn: Int, steps_b: Int, steps_a: Int, group: Int,
     buf: Pointer[UInt8, MutUntrackedOrigin], cu: Int, au: Int,
-    ctrs: Pointer[Int64, MutUntrackedOrigin],
+    ctrs: Pointer[Int64, MutUntrackedOrigin], pre: Int,
 ) -> Bool:
     """The work of grid cell (wi, wj): its columns of C, for its own rows and
     those it takes over from the other workers of its column range. Returns
@@ -435,7 +435,8 @@ def _worker[
     var panel = steps_b * _STEP + _SKEW
     var ablk = steps_a * _STEP + _SKEW
     var bbuf = buf + 2 * ablk
-    var sc = (bbuf + group * panel).unsafe_bitcast[Float32]()
+    var sc = (bbuf + (group * panel if pre == 0 else 0)).unsafe_bitcast[Float32]()
+    var pre_panel = hilo_panel_bytes(k)
     var kc = 32 * steps_b
     var ka = 32 * steps_a
     # The accumulators of a whole group survive from one B chunk to the next.
@@ -447,7 +448,15 @@ def _worker[
         var tiles = ceildiv(cols, 32)
         for k0 in range(0, k, kc):
             var kreal = min(kc, k - k0)
-            side.top = _split_b(b, jg, cols, k0, kreal, panel, bbuf, side.top)
+            var bp = bbuf
+            var step = panel
+            if pre == 0:
+                side.top = _split_b(b, jg, cols, k0, kreal, panel, bbuf, side.top)
+            else:
+                step = pre_panel
+                bp = Pointer[UInt8, MutUntrackedOrigin](
+                    unsafe_from_address=pre + (jg // 32) * pre_panel + (k0 // 32) * _STEP
+                )
             var aw = 0
             # Every group and B chunk hands out the rows anew. Rows whose
             # accumulators wait for the next chunk stay with their worker.
@@ -478,7 +487,7 @@ def _worker[
                         # With one K block two accumulator blocks take turns:
                         # one is rounded into C while the next fills.
                         var acc = sc + (t % 2) * 1024 if k <= ka else row_sc + t * 1024
-                        var pb = bbuf + t * panel + ((kk - k0) // 32) * _STEP
+                        var pb = bp + t * step + ((kk - k0) // 32) * _STEP
                         if rows > 16 and w > 16:
                             _kernel[2, 2, True](ab.as_imm(), pb.as_imm(), steps, acc, kk > 0, side, cu, au)
                         elif rows > 16:
@@ -502,15 +511,60 @@ def _worker[
     return not _special(side.top)
 
 
+@always_inline
+def hilo_panel_bytes(k: Int) -> Int:
+    """Bytes from one 32-column panel to the next in a B split over the whole
+    of K by `hilo_split_b`. The kernel reads K in chunks, one chunk of each
+    panel of a group at a time. From 512 rows a pad puts neighbouring panels
+    an odd multiple of 8 KB apart within the 128 KB that the L2 sets span, so
+    that those chunks do not share sets (as `amx_prepacked_tile_elems`)."""
+    var bytes = ceildiv(k, 32) * _STEP + _SKEW
+    if k >= 512:
+        bytes += (8192 + 16384 - (bytes - _SKEW) % 16384) % 16384
+    return bytes
+
+
+def hilo_split_b(b: Matrix[_F16], dst: Pointer[UInt8, MutUntrackedOrigin]) -> Bool:
+    """Splits all of B for the `pre` of `f16_hilo_gemm`, one panel of
+    `hilo_panel_bytes` after the other, 32-deep K step by K step. False when
+    B holds an inf or a NaN, which the kernel cannot take."""
+    var bv = b.noalias_view()
+    var tiles = ceildiv(b.cols, 32)
+    var panel = hilo_panel_bytes(b.rows)
+    var w = max(1, min(num_physical_cores(), tiles))
+    var ws = Scratch(64 * w)
+    var bad = ws.ptr
+
+    def work(x: Int) {imm bv, imm tiles, imm panel, imm w, imm bad, imm dst}:
+        var top = _Top(0)
+        var t1 = ((x + 1) * tiles) // w
+        for t in range((x * tiles) // w, t1, 8):
+            top = _split_b(
+                bv, 32 * t, min(32 * min(8, t1 - t), bv.cols - 32 * t), 0, bv.rows,
+                panel, dst + t * panel, top,
+            )
+        (bad + 64 * x)[0] = 1 if _special(top) else 0
+
+    fork_join(work, w)
+    var ok = True
+    for x in range(w):
+        if (bad + 64 * x)[0] != 0:
+            ok = False
+    ws.release()
+    return ok
+
+
 def hilo_gemm_grid(
     mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16],
     gm: Int, gn: Int, steps_req: Int, sa_req: Int, group_req: Int,
-    cu: Int = 4, au: Int = 2,
+    cu: Int = 4, au: Int = 2, pre: Int = 0,
 ) -> Bool:
     """`f16_hilo_gemm` on a given grid of gm x gn workers, each packing B in
     chunks of `steps_req` 32-deep K steps by `group_req` 32-column panels and
     sweeping A in blocks of `sa_req` steps. `cu` and `au` are the C rows and
-    the split pieces of A done after each group of tile products."""
+    the split pieces of A done after each group of tile products. `pre` is
+    the address of B split by `hilo_split_b` (`b` is then read only for its
+    shape), 0 to split it here."""
     comptime if not CompilationTarget.has_intel_amx():
         # The tile intrinsics cannot be selected without the feature.
         return False
@@ -522,7 +576,7 @@ def hilo_gemm_grid(
     var steps_a = min(sa_req, steps_b)
     var group = min(group_req, ceildiv(nb, gn))
     var blocks = ceildiv(mb, gm)
-    var per = 2 * (steps_a * _STEP + _SKEW) + group * (steps_b * _STEP + _SKEW) + (
+    var per = 2 * (steps_a * _STEP + _SKEW) + (group * (steps_b * _STEP + _SKEW) if pre == 0 else 0) + (
         max(2, group) * 4096 if a.cols <= 32 * steps_b else blocks * group * 4096
     )
     # Page-aligned, and one page of gap between the workers.
@@ -541,11 +595,11 @@ def hilo_gemm_grid(
     var av = a.noalias_view()
     var bv = b.noalias_view()
 
-    def work(w: Int) {imm cv, imm av, imm bv, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm ctrs}:
+    def work(w: Int) {imm cv, imm av, imm bv, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm ctrs, imm pre}:
         var ok = _worker(
             cv, av, bv,
             w // gn, gm, w % gn, gn, steps_b, steps_a, group, base + w * per,
-            cu, au, ctrs,
+            cu, au, ctrs, pre,
         )
         (bad + 64 * w)[0] = 0 if ok else 1
 
@@ -737,13 +791,18 @@ def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
 
 
 def f16_hilo_gemm(
-    mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int = 0,
+    mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int = 0, pre: Int = 0,
 ) -> Bool:
     """C = A * B (see the module docstring). False, with C undefined, when A
-    or B holds an inf or a NaN."""
+    or B holds an inf or a NaN. `pre` as in `hilo_gemm_grid`."""
     var g = _grid(a.rows, b.cols, a.cols, workers if workers > 0 else num_physical_cores())
     var kb = ceildiv(a.cols, 32)
     # K chunks of about 16 steps: the split A block (64 KB) and 16 panels of
     # B (1 MB) stay in the L2.
     var steps = ceildiv(kb, max(1, (kb + 8) // 16))
-    return hilo_gemm_grid(c, a, b, g[0], g[1], steps, steps, 16)
+    # At up to 4 steps, 32 panels of a B split beforehand take 512 KB at most,
+    # and every group splits A anew (180x1300x64 and 180x1300x96 1.05x,
+    # 600x2500x50 1.08x, 250x1000x32 0.94x).
+    return hilo_gemm_grid(
+        c, a, b, g[0], g[1], steps, steps, 32 if pre != 0 and steps <= 4 else 16, pre=pre
+    )
