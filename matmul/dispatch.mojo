@@ -28,7 +28,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
-from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_small_ok
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
 from matmul.ksplit import ksplit_gemm, widen_ksplit_gemm
@@ -1672,14 +1672,19 @@ def matmul_dispatch[
         # question only peeks: the routes below ask it themselves.
         if (
             CompilationTarget.has_intel_amx()
-            and (f16_hilo_gemm_ok(m, n, k) or f16_hilo_small_ok(m, n, k))
             and amx_bf16_usable()
             # Two thirds of K: `amx_awake` weighs bf16 products, and f16 calls
             # milliseconds apart only earn the tile unit's wake-up back from
             # about 400,000 multiply-adds (109x71x32, 53x80x69 and 28x216x49
             # 0.76-0.85x at 3 ms). At 0.12 ms and 0.3 ms 12 shapes read 1.35x
             # and 1.25x, none slower.
-            and (m * n * k >= (1 << 19) or amx_awake(m, n, 2 * k // 3))
+            # `f16_hilo_loop_ok` asks with an eighth of K, which no call
+            # milliseconds after the last one passes.
+            and (
+                f16_hilo_gemm_ok(m, n, k)
+                or (f16_hilo_small_ok(m, n, k) and amx_awake(m, n, 2 * k // 3))
+                or (f16_hilo_loop_ok(m, n, k) and amx_awake(m, n, k // 8))
+            )
             and (m * n * k >= (1 << 27) or num_physical_cores() == 1 or pool_warm_peek())
             and f16_hilo_gemm(
                 rebind[Matrix[DType.float16]](c),
