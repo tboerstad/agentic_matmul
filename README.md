@@ -480,6 +480,7 @@ bash sol/run.sh                          # measure this machine's SOL (FMA peak 
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
 mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
+mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)
 mojo -I . tests/test_nan_inf.mojo        # NaN/Inf propagation on every route and dtype, f16 overflow check

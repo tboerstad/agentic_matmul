@@ -9,6 +9,8 @@ behind every pick live in README.md and docs/DESIGN.md.
 """
 
 from matmul.amx import (
+    amx_awake,
+    amx_note_awake,
     _HAS_AMX_FP16_TARGET,
     amx_bf16_gemm,
     amx_f16_hilo_gemm,
@@ -18,6 +20,7 @@ from matmul.amx import (
     amx_few_rows_ks,
     amx_f32_shape_ok,
     amx_shape_ok_for,
+    amx_small_bf16_ok,
     amx_usable,
 )
 from matmul.cpu_cache import l2_cache_size
@@ -1510,8 +1513,18 @@ def matmul_dispatch[
                 widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
-        if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
+        var tiles = amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]()
+        # Under 2^19 bf16 takes the tiles on 9-31 rows too (and on 32 rows just
+        # under 2^15) while the tile unit is awake, up to 4.5x faster in a loop.
+        comptime if dtype == DType.bfloat16:
+            if not tiles and amx_small_bf16_ok(m, n, k):
+                tiles = amx_usable[dtype]() and amx_awake(m, n, k)
+        if tiles:
             amx_bf16_gemm(c, a, b)
+            comptime if dtype == DType.bfloat16:
+                # Not on smaller calls: the clock read costs them up to 10%.
+                if m * n * k >= (1 << 19):
+                    amx_note_awake()
             return
     # On non-AMX AVX-512, bfloat16 small boxes with f32 B fitting half L2
     # (at most 1 MiB) reuse widened inputs through nopack_gemm, matching the

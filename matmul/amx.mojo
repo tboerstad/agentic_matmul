@@ -97,7 +97,14 @@ from matmul.cpu_cache import cpuid, l2_cache_size
 from matmul.fork_join import fork_join, pool_is_warm, pool_warm_peek, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
-from matmul.static_slots import SLOT_AMX_BF16, SLOT_AMX_FP16, static_slots
+from matmul.static_slots import (
+    SLOT_AMX_ASK,
+    SLOT_AMX_BF16,
+    SLOT_AMX_FP16,
+    SLOT_AMX_STREAK,
+    static_slots,
+)
+from std.time import perf_counter_ns
 from matmul.workspace import Scratch
 from std.atomic import Atomic
 from std.ffi import _Global, external_call
@@ -298,6 +305,76 @@ def amx_shape_ok_for[
         return amx_f16_shape_ok(m, n, k)
     else:
         return amx_shape_ok(m, n, k)
+
+
+@always_inline
+def amx_small_bf16_ok(m: Int, n: Int, k: Int) -> Bool:
+    """bf16 products that `amx_shape_ok` leaves to AVX-512 and an awake tile unit
+    runs faster. The time on AVX-512 follows the multiply-adds, the time on
+    tiles the count of tile products (16 x 16 x 32, partial ones cost a full
+    one) plus a fixed part, and the line below is where the two meet. On 148
+    random shapes of 9-31 rows (Emerald Rapids, 4 cores, in a loop) it took
+    90, 2.05x faster in the geomean and 0.95x at worst."""
+    return (
+        m > 8
+        and n >= 8
+        and k >= 8
+        and m * n * k < (1 << 19)
+        and m * n * k
+        >= 20000 + 1843 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
+    )
+
+
+# A small product goes to the tiles after this many asks in a row, each within
+# `_AMX_AWAKE_NS` of the one before.
+comptime _AMX_STREAK = 2
+comptime _AMX_AWAKE_NS = 60_000
+comptime _AMX_NAP_NS = 400_000
+
+
+@no_inline
+def amx_awake(m: Int, n: Int, k: Int) -> Bool:
+    """Whether a bf16 product `amx_small_bf16_ok` lets through should run on the
+    tiles, given how long ago the last one asked.
+
+    The core powers its tile unit down when it is idle, and the first tile
+    product after that waits 2-5 us, longer than many of these calls take
+    on AVX-512. So calls in a loop go to the tiles from the third on, calls
+    up to 0.4 ms apart when they are big enough to earn the wait back in one
+    call, and calls further apart only near the 2^19 cutoff with tiles at
+    least half full. Emerald Rapids, 9-31 rows on tiles against AVX-512: right
+    after an f32 300^3 call 1.0-3.7x from 3 * 2^15 and down to 0.4x below,
+    after a 2 ms sleep 0.97-1.6x from 2^18 and 0.4-1.3x below."""
+    var slots = static_slots()
+    var now = perf_counter_ns()
+    var gap = now - slots[SLOT_AMX_ASK]
+    slots[SLOT_AMX_ASK] = now
+    var streak = slots[SLOT_AMX_STREAK]
+    if gap < _AMX_AWAKE_NS:
+        if streak >= _AMX_STREAK:
+            return True
+        streak += 1
+    else:
+        streak = 0
+    var mnk = m * n * k
+    var big = mnk >= (3 << 15) and (
+        gap < _AMX_NAP_NS
+        or (
+            mnk >= (1 << 18)
+            and 2 * mnk
+            >= 8192 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
+        )
+    )
+    slots[SLOT_AMX_STREAK] = _AMX_STREAK if big else streak
+    return big
+
+
+@no_inline
+def amx_note_awake():
+    """Record that a tile product just ran, for the next `amx_awake`."""
+    var slots = static_slots()
+    slots[SLOT_AMX_ASK] = perf_counter_ns()
+    slots[SLOT_AMX_STREAK] = _AMX_STREAK
 
 
 @always_inline
