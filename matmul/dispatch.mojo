@@ -232,6 +232,57 @@ def _box_fits_l2[dtype: DType, FAST: Bool = False](m: Int, n: Int, k: Int) -> Bo
         )
 
 
+def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
+    """f64 with 65 to 300 rows, 65 to 256 columns and a B that every core can
+    keep in its L2: split the rows and read B in place (`nopack_gemm`). The
+    routes below cut N into 16- or 32-column pieces, too few for the cores, or
+    pack B for little reuse. Emerald Rapids VM (2 MB L2), grids of about 2,500
+    shapes in one process, then random shapes in separate processes.
+
+    4 cores, B from a third (0.3 past 80 columns) to 5/8 of the L2 with N at
+    most M, under 100 rows: 2.0-3.5x (70x68x1380 77 -> 216 GFLOPS, 90x90x1500
+    2.4x); a smaller B was level (85x68x1198 0.85-0.99x). From 100 rows on
+    71-256 columns and B from 0.2 L2: 1.15x on average to 128 rows, 1.26x to 170
+    rows with 2-2.8x over 136-250 columns, 1.1x to 200 rows. At 129-200 rows
+    under a wider N a smaller B gains too (140x150x340 1.9x). Up to 96 columns
+    it holds to 300 rows (1.1x). More rows were level at best (368x126x1204
+    0.80x), as were 65-70 columns from 100 rows, and past 256 columns or that B
+    the packed routes win (130x330x480 0.79x).
+    So do the column split up to 128 rows with N above M (101x186x729 0.86x)
+    and the K split from 130 columns on a C of up to 32K elements with B past
+    half the L2 (148x205x730 0.86x). Under K = 60 it was mixed (129x206x57
+    0.90x).
+
+    More than 4 cores are unmeasured. A core with fewer than two 6-row blocks
+    would read all of B for a few rows, hence at least 12 rows per core.
+
+    One core: 65-99 rows with N of 65 to M, the same lower end of B and up to
+    half the L2, 1.0-1.4x (99x78x1657 1.30x). Past that it was level (99x65x2254
+    0.98x, 90x75x2167 0.87x)."""
+    if m < 65 or m > (300 if n <= 96 else 200) or n < 65 or n > 256:
+        return False
+    var b_bytes = 8 * k * n
+    if b_bytes < (90 << 10):
+        return False
+    var l2 = l2_cache_size()
+    if l2 <= 0 or 8 * b_bytes > 5 * l2:
+        return False
+    var cores = physical_cores()
+    if cores > 1 and m < 12 * cores:
+        return False
+    if m < 100:
+        return (
+            n <= m
+            and (3 * b_bytes > l2 or (n > 80 and 10 * b_bytes >= 3 * l2))
+            and (2 * b_bytes <= l2 or cores > 1)
+        )
+    if n < 71 or k < 60 or (m <= 128 and n > m) or cores == 1:
+        return False
+    if n >= 130 and m * n <= 32768 and 2 * b_bytes > l2:
+        return False
+    return 5 * b_bytes >= l2 or n > m
+
+
 def _split_b_max() -> Int:
     """Largest B (bytes) that the few-row split routes take: three quarters
     of the L2 summed over the cores, so each core's share stays in its L2
@@ -1234,6 +1285,8 @@ def matmul_dispatch[
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
+        M in 65..300, N 65..256  nopack_gemm   f64 on AVX-512, B in the L2: rows
+                                               split (`_row_split_ok`)
         small box  M>=N, B fits L2 _small_box  no-pack (square-ish machinery
                                                at B>384KB or a >=N/8 remainder)
         narrow-N  N<=192         packed NR=16  too few TILE_N=64 j-tiles
@@ -1335,6 +1388,10 @@ def matmul_dispatch[
         if not on_amx and row_stream_l2_ok[dtype](m, n, k):
             row_stream_l2_gemm(c, a, b)
             return
+        comptime if dtype == DType.float64:
+            if _row_split_ok(m, n, k):
+                nopack_gemm[dtype, 6, 4](c, a, b)
+                return
         if not on_amx and mnk_s < (3 << 19) and small_sweep_ok[dtype](m, n, k):
             var padded = m * ceildiv(n, NELTS) * NELTS * k
             var half_tile = (
