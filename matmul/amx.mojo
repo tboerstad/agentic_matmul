@@ -2635,15 +2635,41 @@ def _amx_narrow_pieces(m: Int, n: Int, k: Int) -> Int:
     1.17x, 4604x45x850 1.15x), in loops of separate processes 1.10x; on one
     core 1.2x (45 random shapes). Pieces of 6 or 16 steps were 1-7% slower; from
     5 j-tiles 10 steps were 1-4% faster.
-    Out: N from 230 (549x503x1407 0.86x, 531x303x859 0.95x), K under 1500 with
-    more than two j-tiles (level), K past 6000 on one core (592x89x7851 and
-    1188x92x7794 0.96x), N under 36 (4407x33x6495 1.0x) and few rows
+    Out: a wider N at these K (549x503x1407 0.86x, 531x303x859 0.95x), K
+    under 1500 with more than two j-tiles (level), K past 6000 on one core
+    (592x89x7851 and 1188x92x7794 0.96x), N under 36 (4407x33x6495 1.0x) and few rows
     (128x137x8327 0.38x: the K split's shapes)."""
     var jt = ceildiv(n, 32)
     var l2 = l2_cache_size()
     var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
-    if (
-        m < 256 or n < 36 or n > 208 or k < 800 or (n > 64 and k < 1536)
+    if n > 208:
+        # A wider B, past K 1536, where the geometry has no pieces: under 2048
+        # rows up to K 2047, and in 2048-deep K blocks past that (from 2048
+        # rows it has pieces up to K 3072). At most 7/8 of the L2 holds it.
+        # One core, against the geometry before it, 60 random shapes:
+        # 1.0-1.46x, most at 1.15-1.4x (956x237x1813 1.42x, 1957x226x2175
+        # 1.46x, 2033x246x3889 1.38x, 772x267x3301 1.27x), 0.96-1.0x while
+        # another tenant held half of the core. 4 cores to N = 224:
+        # 0.95-1.34x (720x213x3193 1.34x, 1292x213x2798 1.26x, 1822x214x1892
+        # 1.21x). Out: N over 384 (one core, 912x471x1821 0.63x, 628x397x1735
+        # 0.72x, 323x410x1681 0.70x), more than 9 j-tiles past K 2048
+        # (1866x313x2400 0.85x, 1756x302x2679 1.11x), 4 cores from 8 j-tiles
+        # (1226x245x3070 0.92x, 480x253x2855 0.88x), and fewer rows (one core
+        # 460x222x4000 0.75x, 512x214x3905 0.91x; 4 cores 582x209x1766 0.92x,
+        # and 400x215x2500 0.96x, where the columns are split).
+        var short = k < 2048
+        if (
+            k <= 1536 or n > 384 or (m >= 2048 and k <= 3072)
+            or m < (256 if short else 513)
+            or 8 * jt * ceildiv(k, 32) * 2048 > 7 * l2_eff
+        ):
+            return 0
+        if physical_cores() == 1:
+            return 10 if short or (m >= 768 and jt <= 9) else 0
+        if n > 224 or (short and m < 768):
+            return 0
+    elif (
+        m < 256 or n < 36 or k < 800 or (n > 64 and k < 1536)
         or 4 * jt * ceildiv(k, 32) * 2048 > 3 * l2_eff
     ):
         return 0
