@@ -36,7 +36,7 @@
 #                    linalg therefore diverge numerically; the ratio still measures
 #                    throughput, not accuracy.
 from matmul import Matrix, matmul_dispatch
-from matmul.amx import amx_shape_ok_for, amx_usable
+from matmul.amx import amx_shape_ok_for, amx_small_bf16_ok, amx_usable
 from matmul.microkernel import compute_dtype
 from matmul.sol import MachineSol, measure_sol
 from linalg.matmul import matmul as linalg_matmul
@@ -70,12 +70,16 @@ def round3(x: Float64) -> Float64:
 # left. A bf16 or f16 shape that the dispatch routes to the AMX tile kernel
 # is judged against the measured tdpbf16ps peak (assumed equal for
 # tdpfp16ps, which has the same issue rate on Granite Rapids; not measured), not the AVX-512 peak it would otherwise compute at (the same
-# amx_shape_ok_for + amx_usable gate the dispatch uses).
+# amx_shape_ok_for + amx_usable gate the dispatch uses, plus the small bf16
+# shapes it sends to the tiles when they are called in a loop, as they are here).
 def _uses_amx[dtype: DType](sol: MachineSol, m: Int, n: Int, k: Int) -> Bool:
     return (
         (dtype == DType.bfloat16 or dtype == DType.float16)
         and sol.amx_peak > 0.0
-        and amx_shape_ok_for[dtype](m, n, k)
+        and (
+            amx_shape_ok_for[dtype](m, n, k)
+            or (dtype == DType.bfloat16 and amx_small_bf16_ok(m, n, k))
+        )
         and amx_usable[dtype]()
     )
 

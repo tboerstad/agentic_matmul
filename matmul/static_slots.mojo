@@ -49,6 +49,12 @@ comptime SLOT_L3 = 10
 # The number of physical cores + 1 (see dispatch.mojo).
 comptime SLOT_CORES = 11
 
+# `amx_core_slots`: when a small bf16 product last asked on this core whether
+# the tile unit is awake, and how many asks in a row came close together.
+comptime AMX_SLOT_ASK = 0
+comptime AMX_SLOT_STREAK = 1
+comptime _AMX_CORES = 256
+
 
 @no_inline
 def static_slots() -> Pointer[Int, MutUntrackedOrigin]:
@@ -65,4 +71,24 @@ def static_slots() -> Pointer[Int, MutUntrackedOrigin]:
     ]()
     return Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
+    )
+
+
+@no_inline
+def amx_core_slots(core: Int) -> Pointer[Int, MutUntrackedOrigin]:
+    """The cache line of zero-initialized words that belongs to `core`, for
+    `amx_awake` in amx.mojo. One line per core, because callers write it on
+    every ask. Core numbers 256 apart share one, which only makes a guess
+    about the tile unit wrong. Not inlined, for the reason `static_slots`
+    gives."""
+    comptime assert _AMX_CORES == 256, "the count below is 8 words per core"
+    var raw = __mlir_op.`pop.global_alloc`[
+        name="agentic_matmul_amx_core_slots".value,
+        count=__mlir_attr.`2048:index`,
+        alignment=__mlir_attr.`64:index`,
+        _type=__mlir_type.`!kgen.pointer<index>`,
+    ]()
+    return Pointer[Int, MutUntrackedOrigin](
+        unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
+        + (core % _AMX_CORES) * 64
     )

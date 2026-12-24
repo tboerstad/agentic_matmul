@@ -2495,3 +2495,32 @@ What did not work: sweeping one row block across all of N for a short K (0.8-1.0
 of the column walk except on a 2 MB C), and picking the tile with a cost model.
 Its divisions took 60-90 ns of each call, and it chose 14 x 2 on a wide N, where
 that tile won by at most 4% and lost up to 18% to 6 x 4.
+
+## Small bf16 products: AMX while the tile unit is awake
+
+Under 2^19 multiply-adds the dispatch used the AMX tiles only from 32 rows, so
+24x64x64 ran on AVX-512 and took longer than 32x64x64. In a loop the tiles win
+from 9 rows once a product is large enough for its count of tile products
+(`amx_small_bf16_ok` in matmul/amx.mojo). Called on its own the same product
+loses: the core powers the tile unit down when idle, and the first tile product
+then waits 2-5 us.
+
+`amx_awake` decides from the time since the last such call. Within 60 us of the
+one before, the third call in a row goes to the tiles. Up to 0.4 ms apart, a
+product of 2^17 or more goes at once, since one call earns the wait back.
+After a longer pause only products near 2^19 with tiles at least half full do.
+Every core powers its own unit, so each keeps its own time and count on its own
+cache line.
+
+The two routes add in a different order and `tdpbf16ps` flushes subnormals, so
+the same small bf16 product can differ in its last bit from one call to the
+next. Larger products already do, when the pool goes from cold to warm.
+
+Emerald Rapids VM, separate processes against main, in a loop: 16x64x64 1.9x,
+24x64x64 2.7x, 20x100x100 3.2x, 31x128x64 4.8x, and 60 random shapes of 2^13 to
+2^21 multiply-adds 1.39x in the geomean, 0.95x at worst. Right after an f32
+300^3 call the 60 read 1.05-1.08x, after a 2 ms sleep 0.97-1.04x (A/A 1.00-1.03).
+
+Two things that did not work: asking the clock on the 32-row shapes that always
+ran on the tiles (up to 10% on a 500 ns call), and keeping those off the tiles
+after a pause (0.4-0.9x right after an f32 300^3 call).
