@@ -46,6 +46,9 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     One core, f64: B from 0.6 L2 (1.2 MB) at 8 or more rows, or 6-7 with K from
     100: 22 random shapes 0.99-2.05x, mean 1.32x. 25-32 rows read 1.0-1.34x
     (27x5759x510 level) and K of 2-30 under a wide N 1.06-1.59x; K = 1 was level.
+    With N from 4500 a K of 8-48 gains under a smaller B too: 1.16x on average in
+    a loop and 1.12x after a 300^3 call, 38 random shapes. f32 does at K up to
+    24 (1.13-1.20x, 40 shapes) and loses past that (13x16743x45 0.86x).
     f32 and 2-5 rows: B from two L2 up to 24 rows, and past 12 L2 for 25-32 rows
     over a deep K. f32 from 0.75 L2 gains with a narrow N over a deep K
     (31x150x3000 1.15x) and at 4-6 rows (5x1081x403 0.96-1.46x), mean 1.20x;
@@ -69,6 +72,10 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     out: those shapes swing by 20% between runs on either route."""
     if m < 2 or m > 32:
         return False
+    # A wide N over a short K on one core, whatever the size of B.
+    if n >= 4500 and m >= 9 and 8 <= k <= (48 if dtype == DType.float64 else 24):
+        if physical_cores() == 1:
+            return True
     # A small B leaves before the L2 lookup, whose cache line a tiny call on
     # cold caches would wait for.
     var b_bytes = k * n * size_of[Scalar[dtype]]()
