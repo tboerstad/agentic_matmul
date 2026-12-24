@@ -59,6 +59,8 @@ def run[dtype: DType]() raises:
     # Rows shorter than the prefetch distance, where it wraps to the next group.
     check[dtype](18, 5, 1003)
     check[dtype, True](18, 85, 15001)
+    # A wide N over a short K: routed here on one core.
+    check[dtype, True](12, 5233, 19, step=7)
 
 
 def main() raises:

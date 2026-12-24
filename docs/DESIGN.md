@@ -2454,7 +2454,10 @@ The prefetch follows the next K rows once it runs past the end of a row. Before
 it did, a narrow N demand-missed the first lines of every group of rows
 (18x85x7562 on one core: f64 46 to 54 GFLOPS, f32 96 to 119). With that, smaller
 Bs gain too: 1.32x on average in f64 on one core from 1.2 MB of B, and on 4 cores
-1.23x in f64 and 1.17x in f32 where K is several times N.
+1.23x in f64 and 1.17x in f32 where K is several times N. A rest of fewer than 12
+rows joins the last group. On its own it cost a pass over C for a few K steps
+(f64 28x5000x30 on one core 0.94x of the older route, 1.09x joined). With that, one
+core also takes N from 4500 at K 8-32 whatever the size of B, 1.1-1.2x on average.
 
 Narrow N over a very deep K gained most, since the panels there fell to 10-50
 GFLOPS: f32 10x14x525436 8.0x, 18x61x81280 4.5x, f64 23x32x61179 3.3x.

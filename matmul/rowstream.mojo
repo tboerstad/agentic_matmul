@@ -46,6 +46,11 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     One core, f64: B from 0.6 L2 (1.2 MB) at 8 or more rows, or 6-7 with K from
     100: 22 random shapes 0.99-2.05x, mean 1.32x. 25-32 rows read 1.0-1.34x
     (27x5759x510 level) and K of 2-30 under a wide N 1.06-1.59x; K = 1 was level.
+    With N from 4500 a K of 8-32, one group of B rows, gains under a smaller B
+    too, in both dtypes: 1.1-1.2x on average over 100 random shapes in a loop,
+    after a 300^3 call and after a pause. Two groups were level or behind (f32
+    13x16743x45 0.90x, f64 20x4700x40 0.94x), and so were products under
+    600 K multiply-adds (f32 11x6500x8 0.77x, f64 9x5700x8 0.80x).
     f32 and 2-5 rows: B from two L2 up to 24 rows, and past 12 L2 for 25-32 rows
     over a deep K. f32 from 0.75 L2 gains with a narrow N over a deep K
     (31x150x3000 1.15x) and at 4-6 rows (5x1081x403 0.96-1.46x), mean 1.20x;
@@ -69,6 +74,10 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     out: those shapes swing by 20% between runs on either route."""
     if m < 2 or m > 32:
         return False
+    # A wide N over one group of B rows, on one core, whatever the size of B.
+    if n >= 4500 and m >= 9 and 8 <= k <= 32 and m * n * k >= (5 << 17):
+        if physical_cores() == 1:
+            return True
     # A small B leaves before the L2 lookup, whose cache line a tiny call on
     # cold caches would wait for.
     var b_bytes = k * n * size_of[Scalar[dtype]]()
@@ -134,8 +143,11 @@ def _stream_slice[
     var c_cols = max(NR, _C_BLOCK_BYTES // (m * ELEM) // NR * NR)
     for j0 in range(0, n, c_cols):
         var j1 = min(n, j0 + c_cols)
-        for p0 in range(0, k, _KC):
-            var kc = min(_KC, k - p0)
+        var p0 = 0
+        while p0 < k:
+            # A short rest joins the last group: a pass over C for a few K
+            # steps costs more than the extra streams.
+            var kc = _KC if k - p0 >= _KC + _KC // 2 else k - p0
             var j = j0
             while j < j1:
                 var cols = min(NR, j1 - j)
@@ -146,7 +158,7 @@ def _stream_slice[
                 # first columns.
                 var ahead = AHEAD
                 if j + AHEAD >= j1:
-                    ahead += _KC * ldb - (j1 - j0)
+                    ahead += kc * ldb - (j1 - j0)
                 comptime for v in range(1, _NV + 1):
                     if vecs == v:
                         var i = 0
@@ -175,6 +187,7 @@ def _stream_slice[
                                 )
                             i += rows
                 j += cols
+            p0 += kc
 
 
 def row_stream_gemm[
