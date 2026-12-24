@@ -49,7 +49,8 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     With N from 4500 a K of 8-32, one group of B rows, gains under a smaller B
     too, in both dtypes: 1.1-1.2x on average over 100 random shapes in a loop,
     after a 300^3 call and after a pause. Two groups were level or behind (f32
-    13x16743x45 0.90x, f64 20x4700x40 0.94x).
+    13x16743x45 0.90x, f64 20x4700x40 0.94x), and so were products under
+    600 K multiply-adds (f32 11x6500x8 0.77x, f64 9x5700x8 0.80x).
     f32 and 2-5 rows: B from two L2 up to 24 rows, and past 12 L2 for 25-32 rows
     over a deep K. f32 from 0.75 L2 gains with a narrow N over a deep K
     (31x150x3000 1.15x) and at 4-6 rows (5x1081x403 0.96-1.46x), mean 1.20x;
@@ -74,7 +75,7 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if m < 2 or m > 32:
         return False
     # A wide N over one group of B rows, on one core, whatever the size of B.
-    if n >= 4500 and m >= 9 and 8 <= k <= 32:
+    if n >= 4500 and m >= 9 and 8 <= k <= 32 and m * n * k >= (5 << 17):
         if physical_cores() == 1:
             return True
     # A small B leaves before the L2 lookup, whose cache line a tiny call on
