@@ -241,17 +241,24 @@ def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
 
     4 cores, B from a third (0.3 past 80 columns) to 5/8 of the L2 with N at
     most M, under 100 rows: 2.0-3.5x (70x68x1380 77 -> 216 GFLOPS, 90x90x1500
-    2.4x); a smaller B was level (85x68x1198 0.85-0.99x). From 100 rows on
-    71-256 columns and B from 0.2 L2: 1.15x on average to 128 rows, 1.26x to 170
-    rows with 2-2.8x over 136-250 columns, 1.1x to 200 rows. At 129-200 rows
-    under a wider N a smaller B gains too (140x150x340 1.9x). Up to 96 columns
-    it holds to 300 rows (1.1x). More rows were level at best (368x126x1204
-    0.80x), as were 65-70 columns from 100 rows, and past 256 columns or that B
-    the packed routes win (130x330x480 0.79x).
-    So do the column split up to 128 rows with N above M (101x186x729 0.86x)
-    and the K split from 130 columns on a C of up to 32K elements with B past
-    half the L2 (148x205x730 0.86x). Under K = 60 it was mixed (129x206x57
-    0.90x).
+    2.4x); a smaller B was level (85x68x1198 0.85-0.99x).
+
+    4 cores, 100-255 rows, 71-192 columns, K under 900 (512 from 160 columns)
+    where neither the small box nor the 2D grid applies: 1.47x on average and
+    up to 2.2x, since only 16-column pieces are left (140x150x340 1.9x). From
+    129 columns this stops at 180 rows with N below M (195x157x850 0.79x).
+
+    Elsewhere from 100 rows on 71-256 columns with B from 0.2 L2: 1.2x on
+    average to 200 rows, and to 300 up to 96 columns and half the L2. Level or
+    behind, and left out: more rows (368x126x1204 0.80x, 281x79x2063 0.84x),
+    65-70 columns, more columns or a larger B (130x330x480 0.79x), and up to
+    128 rows with N above M (101x186x729 0.86x, the column split). At 121-128
+    columns N makes four even pieces for the cores, and those routes win from a
+    B of 0.4 L2 (128x123x1157 0.85-0.93x); under 0.3 L2 they do from 113 columns
+    (152x115x479 0.88x). Past 128 columns: C of up to 32K elements with B past
+    half the L2 (the K split, 148x205x730 0.86x), 171-190 columns from 0.4 L2
+    or, past 150 rows, under 0.3 (178x175x413 0.90x), and more than 180 rows
+    (190 past 190 columns). K under 60 was mixed (129x206x57 0.90x).
 
     More than 4 cores are unmeasured. A core with fewer than two 6-row blocks
     would read all of B for a few rows, hence at least 12 rows per core.
@@ -259,7 +266,7 @@ def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
     One core: 65-99 rows with N of 65 to M, the same lower end of B and up to
     half the L2, 1.0-1.4x (99x78x1657 1.30x). Past that it was level (99x65x2254
     0.98x, 90x75x2167 0.87x)."""
-    if m < 65 or m > (300 if n <= 96 else 200) or n < 65 or n > 256:
+    if m < 65 or m > 300 or n < 65 or n > 256:
         return False
     var b_bytes = 8 * k * n
     if b_bytes < (90 << 10):
@@ -278,7 +285,27 @@ def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
         )
     if n < 71 or k < 60 or (m <= 128 and n > m) or cores == 1:
         return False
-    if n >= 130 and m * n <= 32768 and 2 * b_bytes > l2:
+    # Neither the small box nor `f64_grid` takes these: they would land on the
+    # packed kernel with 16-column pieces.
+    if m < 256 and k < (900 if n < 160 else 512) and n <= 192:
+        if n > m or (
+            (n <= 128 or m <= 180) and b_bytes > (1 << 19) and 3 * b_bytes > l2
+        ):
+            return True
+    if m > 200 and (n > 96 or 2 * b_bytes > l2):
+        return False
+    if n > 128:
+        if m > (180 if n <= 190 else 190):
+            return False
+        if 170 < n <= 190 and (
+            5 * b_bytes >= 2 * l2 or (m > 150 and 10 * b_bytes < 3 * l2)
+        ):
+            return False
+        if m * n <= 32768 and 2 * b_bytes > l2:
+            return False
+    elif n > 112 and (
+        10 * b_bytes < 3 * l2 or (n > 120 and 5 * b_bytes >= 2 * l2)
+    ):
         return False
     return 5 * b_bytes >= l2 or n > m
 
