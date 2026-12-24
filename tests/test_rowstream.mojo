@@ -60,7 +60,7 @@ def run[dtype: DType]() raises:
     var md: List[Int] = [36, 47, 64, 100, 128]
     for m in md:
         check[dtype](m, 53, 131)
-    check[dtype, True](40, 30, 28001)
+    check[dtype, True](40, 30, 56001)
     check[dtype, True](75, 1500, 401, step=13)
     # Past one C block of columns (512 KB / M rows).
     check[dtype](30, 9001, 50, step=7)

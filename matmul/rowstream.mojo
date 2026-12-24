@@ -54,11 +54,18 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     (50x350x1500 0.87x).
 
     Several cores: K at least 7 N on 4 cores and B from 0.75 of the cores' L2s
-    (6 MB), up to 50 rows, or 64 with N up to 100: mean 1.32x in f64 and 1.29x
-    in f32, and 5-12x for N around 30, where the other routes fell to 20-60
-    GFLOPS. More rows were level or behind (90x400x3000 0.93x)."""
+    (6 MB), up to 50 rows, or 63 with N up to 100: mean 1.32x in f64 and 1.29x
+    in f32. More rows were level or behind (90x400x3000 0.93x).
+
+    A narrow N gains most, since under 64 rows the other routes run it at 20-60
+    GFLOPS: 4-15x on 4 cores and up to 4x on one for N of 5-33. From 64 rows
+    the M-parallel narrow-N kernel takes over and wins there (f32 64x5x120000
+    0.60x, 96x3x200000 0.38x). Whole vectors hold too: N of 4 vectors on one
+    core (0.88-0.97x) and of 3 in f32 on several (0.79-1.04x)."""
+    comptime W = simd_width_of[dtype]()
+    comptime F64 = dtype == DType.float64
     var b_bytes = k * n * size_of[Scalar[dtype]]()
-    if b_bytes < (1 << 20):
+    if n < 3 or b_bytes < (1 << 20):
         return False
     var l2 = l2_cache_size()
     if l2 <= 0 or 5 * b_bytes < 3 * l2:
@@ -68,9 +75,12 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return (
             4 * b_bytes >= 3 * cores * l2
             and 4 * k >= 7 * n * cores
-            and (m <= 50 or (m <= 64 and n <= 100))
+            and (m <= 50 or (m < 64 and n <= 100))
+            and (F64 or n != 3 * W)
         )
-    comptime if dtype == DType.float64:
+    if n == 4 * W or (n <= 3 * W and m >= (72 if F64 else 64)):
+        return False
+    comptime if F64:
         return m <= 96 or k <= 1000
     else:
         return b_bytes >= l2 and (
@@ -142,8 +152,9 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         comptime if F64:
             return m >= 8 or (m >= 6 and k >= 100)
         else:
+            # 10-12 rows by under 12 columns: 0.77-0.93x of the 2 x 6 kernel.
             return 4 * b_bytes >= 3 * l2 and (
-                (n <= 250 and k >= 2000) or (4 <= m <= 6 and k >= 400)
+                (n <= 250 and k >= 2000 and (n >= 12 or not 10 <= m <= 12)) or (4 <= m <= 6 and k >= 400)
             )
     var all_l2 = cores * l2
     if 2 * b_bytes < all_l2 or n < 4 or k < 64 * cores:
