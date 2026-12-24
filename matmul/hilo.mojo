@@ -49,7 +49,7 @@ from matmul.amx import (
     _tile_zero,
     amx_threads_done,
 )
-from matmul.cpu_cache import physical_cores
+from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -790,6 +790,32 @@ def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _whole_k_ok(m: Int, n: Int, kb: Int, gm: Int, gn: Int) -> Bool:
+    """Whether to pack B for the whole of K (`kb` steps) at once and sweep A
+    in blocks of at most 10 steps, for each worker of a gm x gn grid. With K
+    in chunks, the accumulators of all rows go out to memory and back once
+    per chunk. With all of K, each block of rows is finished before the next,
+    and a worker can take over rows from another. The split A block (40 KB)
+    then stays in the L1 between panels.
+
+    B must fit the L2 beside it: up to 3/8 of it, or 5/8 with at least 32
+    blocks of rows to share the pack. Emerald Rapids, in one process with the
+    chunks, random shapes of 330 to 5800 rows: one core 0.95-1.3x, median
+    1.05x (80 shapes; 4098x42x3123 1.30x, 3683x40x4022 1.29x, 3697x62x2543
+    1.21x); 4 cores 1.0-2.3x (36 shapes, on a host that slowed single cores,
+    which makes taking over rows count for more). Out: 654x67x4494 (1.7 MB)
+    0.77x, 611x298x1009 (1.25 MB, 20 blocks) 0.91x, and under 12 blocks
+    204x137x2616 0.93x, 102x44x1710 0.78x on 4 cores."""
+    var l2 = l2_cache_size()
+    var l2_eff = l2 if l2 > 0 else 2 * 1024 * 1024
+    var blocks = ceildiv(m, 32)
+    var panels = ceildiv(ceildiv(n, 32), gn)
+    return (
+        kb > 24 and blocks >= 12 and blocks >= 4 * gm and panels <= 16
+        and 8 * panels * kb * _STEP <= (5 if blocks >= 32 else 3) * l2_eff
+    )
+
+
 def f16_hilo_gemm(
     mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int = 0, pre: Int = 0,
 ) -> Bool:
@@ -800,6 +826,10 @@ def f16_hilo_gemm(
     # K chunks of about 16 steps: the split A block (64 KB) and 16 panels of
     # B (1 MB) stay in the L2.
     var steps = ceildiv(kb, max(1, (kb + 8) // 16))
+    if _whole_k_ok(a.rows, b.cols, kb, g[0], g[1]):
+        return hilo_gemm_grid(
+            c, a, b, g[0], g[1], kb, ceildiv(kb, ceildiv(kb, 10)), 16, pre=pre
+        )
     # At up to 4 steps, 32 panels of a B split beforehand take 512 KB at most,
     # and every group splits A anew (180x1300x64 and 180x1300x96 1.05x,
     # 600x2500x50 1.08x, 250x1000x32 0.94x).
