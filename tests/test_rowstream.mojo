@@ -5,7 +5,12 @@
 # groups than cores, then one shape per dtype that dispatch sends there.
 # Run from the repo root: mojo -I . tests/test_rowstream.mojo
 from matmul import Matrix, matmul_dispatch
-from matmul.rowstream import row_stream_gemm, row_stream_ok
+from matmul.rowstream import (
+    row_stream_gemm,
+    row_stream_l2_gemm,
+    row_stream_l2_ok,
+    row_stream_ok,
+)
 from std.math import abs
 
 
@@ -44,7 +49,47 @@ def check[
     print("  ", dtype, "M=", m, "N=", n, "K=", k, "OK")
 
 
+def check_l2[dtype: DType](m: Int, n: Int, k: Int) raises:
+    """The one-core walk for a B in the L2, called directly and through the
+    dispatch, against a naive f64 sum."""
+    var a = Matrix[dtype](m, k)
+    var b = Matrix[dtype](k, n)
+    fill(a, 1)
+    fill(b, 2)
+    var tol = (1e-6 if dtype == DType.float32 else 1e-14) * Float64(k + 16)
+    for direct in range(2):
+        var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+        if direct == 1:
+            row_stream_l2_gemm(c, a, b)
+        else:
+            if not row_stream_l2_ok[dtype](m, n, k):
+                print("  (not routed to the L2 row stream on this host)")
+            matmul_dispatch(c, a, b)
+        for i in range(m):
+            for j in range(n):
+                var dot = Float64(0)
+                for p in range(k):
+                    dot += Float64(a[i, p]) * Float64(b[p, j])
+                # Written so that a NaN fails too.
+                if not (abs(Float64(c[i, j]) - dot) <= tol):
+                    print("  M=", m, "N=", n, "K=", k, "at", i, j, c[i, j], dot)
+                    raise Error("mismatch")
+    print("  ", dtype, "L2 M=", m, "N=", n, "K=", k, "OK")
+
+
 def run[dtype: DType]() raises:
+    # B in the L2: narrow N, wide N, few rows over a deep K, and K around the
+    # 48-row groups.
+    check_l2[dtype](7, 21, 3000)
+    check_l2[dtype](4, 39, 701)
+    check_l2[dtype](4, 70, 371)
+    check_l2[dtype](14, 5, 5001)
+    check_l2[dtype](40, 1001, 41)
+    check_l2[dtype](11, 250, 555)
+    check_l2[dtype](18, 130, 1301)
+    var kl: List[Int] = [1, 23, 24, 47, 48, 49, 71, 72, 73, 97]
+    for k in kl:
+        check_l2[dtype](13, 61, k)
     for m in range(1, 33):
         check[dtype](m, 53, 131)
     var ns: List[Int] = [1, 7, 8, 9, 16, 17, 24, 47, 48, 49, 96, 1000]
