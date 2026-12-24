@@ -1,0 +1,85 @@
+# The row-split bf16 AMX kernel (matmul/bf16rows.mojo), called directly so it
+# runs whatever the pool state and the dispatch gate say. Needs AMX-BF16;
+# elsewhere it prints SKIP.
+#
+# The operands are small integers whose dot products an f32 holds exactly, so
+# C must be the exact sum rounded once to bf16, bit for bit.
+#
+# Run from the repo root: mojo -I . tests/test_bf16rows.mojo
+from matmul import Matrix, pack_b
+from matmul.amx import amx_bf16_usable
+from matmul.bf16rows import bf16_rows_gemm
+from std.math import isfinite, isnan
+from std.utils.numerics import inf, nan
+
+
+def fill(mut m: Matrix[DType.bfloat16], seed: Int):
+    var s = UInt64(seed * 2654435761 + 12345)
+    for i in range(m.rows * m.cols):
+        s = s * 6364136223846793005 + 1442695040888963407
+        m.data[i] = BFloat16(Float32(Int((s >> 33) % 201) - 100))
+
+
+def check(m: Int, n: Int, k: Int, workers: Int) raises:
+    var a = Matrix[DType.bfloat16](m, k)
+    var b = Matrix[DType.bfloat16](k, n)
+    var c = Matrix[DType.bfloat16](m, n, fill=nan[DType.bfloat16]())
+    fill(a, 1 + m)
+    fill(b, 7 + n)
+    bf16_rows_gemm(c, a, b, workers)
+    for i in range(m):
+        for j in range(n):
+            var dot = Float32(0)
+            for p in range(k):
+                dot += Float32(a[i, p]) * Float32(b[p, j])
+            if not (c[i, j] == BFloat16(dot)):
+                raise Error("wrong at", i, j, "of", m, n, k, "workers", workers)
+    # The same from a prepacked B.
+    var pb = pack_b(b)
+    var c2 = Matrix[DType.bfloat16](m, n, fill=nan[DType.bfloat16]())
+    bf16_rows_gemm(c2, a, pb.stub, workers, Int(pb.buf), pb.tile_elems * 2)
+    for i in range(m):
+        for j in range(n):
+            if c2[i, j] != c[i, j]:
+                raise Error("prepacked differs at", i, j, "of", m, n, k)
+    print("  M=", m, "N=", n, "K=", k, "workers", workers, "| OK")
+
+
+def check_special(v: BFloat16) raises:
+    """One inf or NaN in A or B reaches its row or column of C, and nothing
+    else."""
+    for in_a in [True, False]:
+        var a = Matrix[DType.bfloat16](130, 97, fill=BFloat16(1))
+        var b = Matrix[DType.bfloat16](97, 131, fill=BFloat16(0.5))
+        var c = Matrix[DType.bfloat16](130, 131)
+        if in_a:
+            a[129, 96] = v
+        else:
+            b[96, 130] = v
+        bf16_rows_gemm(c, a, b, 4)
+        for i in range(130):
+            for j in range(131):
+                var hit = i == 129 if in_a else j == 130
+                var x = c[i, j]
+                if not hit and x != BFloat16(48.5):
+                    raise Error("a special value leaked to", i, j)
+                if hit and (isfinite(x) or (isnan(v) and not isnan(x))):
+                    raise Error("a special value was lost at", i, j)
+
+
+def main() raises:
+    if not amx_bf16_usable():
+        print("SKIP: no AMX-BF16")
+        return
+    print("=== bf16 row split on AMX tiles ===")
+    var ms = [1, 16, 17, 32, 33, 64, 100, 131, 49, 260]
+    var ns = [1, 15, 32, 16, 65, 64, 37, 129, 200, 48]
+    var ks = [1, 31, 32, 64, 65, 97, 161, 257, 300, 513]
+    for i in range(len(ms)):
+        for w in [1, 2, 3, 4]:
+            check(ms[i], ns[i], ks[i], w)
+            check(ms[i], ns[(i + 3) % 10], ks[(i + 7) % 10], w)
+    for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
+        check_special(v)
+    print("  inf and NaN | OK")
+    print("ALL OK")

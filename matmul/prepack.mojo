@@ -13,8 +13,8 @@ advance; `pack_b` does the same here:
 
 `matmul_prepacked` takes the tile kernel's own route for the shape (one row of A
 runs a vdpbf16ps GEMV over the packed tiles instead), K
-splits included (`amx_bf16_gemm`, and the few-row K split ahead of it as
-`matmul_dispatch` takes it), so its C matches `matmul_dispatch`'s up to the
+splits included (`amx_bf16_gemm`, and the few-row K split and the row split
+of narrow products ahead of it as `matmul_dispatch` takes them), so its C matches `matmul_dispatch`'s up to the
 rounding of the route: `matmul_dispatch` may also pick an FMA route for
 some shapes, and its few-row ring and tail-row routes have no prepacked
 form.
@@ -50,6 +50,7 @@ from matmul.amx import (
     amx_prepacked_tile_elems,
     amx_usable,
 )
+from matmul.bf16rows import bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.dispatch import matmul_dispatch
 from matmul.hilo import f16_hilo_gemm_ok
 from matmul.fork_join import fork_join, pool_warm_peek
@@ -216,6 +217,16 @@ def matmul_prepacked[
         # one-row sweep held up better (see `_gemv_prepacked`).
         if m == 1 and (pb.kc_len * n * 2 >= (8 << 20) or pool_warm_peek()):
             _gemv_prepacked(c, a, pb)
+            return
+    # The row split of narrow products, on the same terms as in
+    # `matmul_dispatch`, over the packed B.
+    comptime if dtype == _BF16:
+        var rows_w = bf16_rows_workers(m, n, k) if bf16_rows_ok(m, n, k) else 0
+        if rows_w > 0:
+            bf16_rows_gemm(
+                rebind[Matrix[_BF16]](c), rebind[Matrix[_BF16]](a), rebind[Matrix[_BF16]](pb.stub),
+                rows_w, Int(pb.buf), pb.tile_elems * 2,
+            )
             return
     # The few-row K split, on the same terms as in `matmul_dispatch`.
     var ks_few = amx_few_rows_ks(m, n, k)

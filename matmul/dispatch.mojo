@@ -20,10 +20,11 @@ from matmul.amx import (
     amx_shape_ok_for,
     amx_usable,
 )
-from matmul.cpu_cache import l2_cache_size
+from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_is_warm, pool_warm_peek
 from matmul.gemv import decode_gemv
+from matmul.bf16rows import bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
@@ -42,7 +43,6 @@ from matmul.packed import (
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.rowstream import row_stream_gemm, row_stream_ok
 from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
-from matmul.static_slots import SLOT_CORES, static_slots
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -1136,27 +1136,7 @@ def _bf16_fma_rows_ok() -> Bool:
     25-31 rows under 2^21 on the column split (28x986x54 0.94x). The core
     count comes from a static slot: the runtime query costs a cold call
     2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold on 4 cores)."""
-    var v = static_slots()[SLOT_CORES]
-    if v == 0:
-        v = _cores_slow() + 1
-    return v > 2
-
-
-@always_inline
-def _core_count() -> Int:
-    """`num_physical_cores()` from its static slot, for calls short enough
-    to notice the runtime query."""
-    var v = static_slots()[SLOT_CORES]
-    return v - 1 if v != 0 else _cores_slow()
-
-
-@no_inline
-def _cores_slow() -> Int:
-    """Asks the runtime for the physical core count and keeps it in its
-    static slot."""
-    var cores = num_physical_cores()
-    static_slots()[SLOT_CORES] = cores + 1
-    return cores
+    return physical_cores() > 1
 
 
 def _bf16_ksplit_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -1224,7 +1204,9 @@ def matmul_dispatch[
     target walks the same cascade of gates. The kernel column is the
     32-register pick (AVX-512, NEON), tuned on a 4-core AVX-512 Xeon in f64:
 
-        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel
+        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel; while the
+                                               pool is warm bf16_rows_gemm for N <= 400,
+                                               K 48-248 (`bf16_rows_ok`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
@@ -1329,7 +1311,7 @@ def matmul_dispatch[
             if padded < (1 << (17 - F64)):
                 small_gemm(c, a, b)
                 return
-            if _core_count() == 1:
+            if physical_cores() == 1:
                 if mnk_s < (1 << 19) or (not half_tile and mnk_s < (1 << 20)):
                     small_gemm(c, a, b)
                     return
@@ -1511,6 +1493,16 @@ def matmul_dispatch[
             return
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
         if amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]():
+            comptime if dtype == DType.bfloat16:
+                var rows_w = bf16_rows_workers(m, n, k) if bf16_rows_ok(m, n, k) else 0
+                if rows_w > 0:
+                    bf16_rows_gemm(
+                        rebind[Matrix[DType.bfloat16]](c),
+                        rebind[Matrix[DType.bfloat16]](a),
+                        rebind[Matrix[DType.bfloat16]](b),
+                        rows_w,
+                    )
+                    return
             amx_bf16_gemm(c, a, b)
             return
     # On non-AMX AVX-512, bfloat16 small boxes with f32 B fitting half L2

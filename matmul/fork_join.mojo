@@ -230,6 +230,32 @@ def pool_warm_peek() -> Bool:
     return perf_counter_ns() - slots[SLOT_LAST_END] < ((spin1 - 1) * 3) // 4
 
 
+def pool_active_within(window_ns: Int) -> Bool:
+    """Whether the pool ran a call, or `pool_is_warm` was last asked, within
+    `window_ns`: the calls come back to back. Not counted as activity."""
+    return pool_warm_peek() and (
+        perf_counter_ns() - static_slots()[SLOT_LAST_END] < window_ns
+    )
+
+
+def pool_ready(workers: Int) -> Bool:
+    """Whether the helpers of a `workers`-wide call are up and the pool is
+    free, so that a call small enough to lose to a wake (30-50 us), or
+    to the plain launcher beside another caller, can thread. Unlike
+    `pool_is_warm`, which also counts questions as activity, it is never true
+    before some other call has started the helpers."""
+    var tp_addr = static_slots()[SLOT_POOL]
+    if tp_addr == 0:
+        return False
+    var tp = Pointer[_TypePool, MutUntrackedOrigin](unsafe_from_address=tp_addr)
+    if Int(tp[].live[].load()) < workers - 1:
+        return False
+    try:
+        return _shared()[].cells[_LOCK].load() == 0
+    except:
+        return False
+
+
 @no_inline
 def _spin_slot_slow() -> Int:
     """Fill the spin-window slot from the pool's shared state (value + 1)."""
