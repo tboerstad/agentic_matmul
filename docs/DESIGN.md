@@ -2465,8 +2465,8 @@ cost more, so B goes 72 rows at a time (33x722x1907 f64 on one core: 60 GFLOPS w
 route to 128 rows. Random shapes, separate processes against main: one core 1.12x
 on average in f64 and 1.14x in f32, 4 cores 1.32x and 1.29x where K is at least 7 N.
 A narrow N under 64 rows had been the worst case: 33x30x25000 f64 ran 5.4x faster
-on 4 cores and f32 33x30x45000 10x. From 64 rows the M-parallel kernel for a narrow
-N wins and keeps those.
+on 4 cores and f32 33x30x45000 10x. The drop starts where B passes half of the cores' L2s together
+(4 MB). From 64 rows the M-parallel kernel for a narrow N wins and keeps those.
 
 Narrow N over a very deep K gained most, since the panels there fell to 10-50
 GFLOPS: f32 10x14x525436 8.0x, 18x61x81280 4.5x, f64 23x32x61179 3.3x.

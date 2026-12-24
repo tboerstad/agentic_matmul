@@ -53,9 +53,14 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     other shapes sit near 85% of the peak on their own kernels and lose here
     (50x350x1500 0.87x).
 
-    Several cores: K at least 7 N on 4 cores and B from 0.75 of the cores' L2s
-    (6 MB), up to 50 rows, or 63 with N up to 100: mean 1.32x in f64 and 1.29x
-    in f32. More rows were level or behind (90x400x3000 0.93x).
+    Several cores: K at least 7 N on 4 cores, up to 50 rows, or 63 with N up to
+    200: mean 1.32x in f64 and 1.29x in f32 over B from 0.75 of the cores' L2s
+    (6 MB). From half of them (4 MB) the other routes drop to a quarter of their
+    speed at a narrow N, and f64 (0.95-13x) and f32 up to three vectors (1.6-14x)
+    start there, N of 3 and 4 included (1.6-2.9x). A wider f32 lost there
+    (57x65x16500 0.88x, 63x130x8200 0.79x) and wins from 6 MB (63x130x12200
+    1.38x). More
+    rows were level or behind (90x400x3000 0.93x).
 
     A narrow N gains most, since under 64 rows the other routes run it at 20-60
     GFLOPS: 4-15x on 4 cores and up to 4x on one for N of 5-33. From 64 rows
@@ -73,9 +78,9 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     var cores = physical_cores()
     if cores > 1:
         return (
-            4 * b_bytes >= 3 * cores * l2
+            (6 if F64 or n <= 3 * W else 4) * b_bytes >= 3 * cores * l2
             and 4 * k >= 7 * n * cores
-            and (m <= 50 or (m < 64 and n <= 100))
+            and (m <= 50 or (m < 64 and n <= 200))
             and (F64 or n != 3 * W)
         )
     if n == 4 * W or (n <= 3 * W and m >= (72 if F64 else 64)):
