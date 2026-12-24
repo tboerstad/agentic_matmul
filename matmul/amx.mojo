@@ -94,20 +94,27 @@ compute path.
 """
 
 from matmul.cpu_cache import cpuid, l2_cache_size, physical_cores
-from matmul.fork_join import fork_join, pool_is_warm, pool_warm_peek, amx_recent, amx_stamp
+from matmul.fork_join import fork_join, pool_is_warm, pool_free, pool_ready, pool_warm_peek, amx_recent, amx_stamp
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.static_slots import (
     AMX_SLOT_ASK,
     AMX_SLOT_STREAK,
+    LOOP_AMX_END,
+    LOOP_CALLER,
+    LOOP_COUNT,
+    LOOP_LAST,
+    LOOP_OTHER,
+    LOOP_START,
     SLOT_AMX_BF16,
     SLOT_AMX_FP16,
     amx_core_slots,
+    loop_slots,
     static_slots,
 )
 from matmul.workspace import Scratch
 from std.atomic import Atomic
-from std.ffi import _Global, external_call
+from std.ffi import _Global, c_int, external_call
 from std.math import ceildiv
 from std.memory import unsafe_memcpy, unsafe_memset_zero, stack_allocation, bitcast
 from std.sys import CompilationTarget, num_physical_cores, size_of
@@ -396,6 +403,68 @@ def amx_note_awake():
     var slots = amx_core_slots(here[1])
     slots[AMX_SLOT_ASK] = here[0]
     slots[AMX_SLOT_STREAK] = _AMX_STREAK
+
+
+# A run of asks this long (about 100 us) and of this many calls has earned the
+# 30-50 us that waking the pool costs.
+comptime _LOOP_TICKS = 250_000
+# The most between two asks of a run, about 30 us: 60 us let a product between
+# f32 300^3 calls thread, whose tile units had gone to sleep (128^3 0.72x).
+comptime _LOOP_GAP_TICKS = 65_000
+comptime _LOOP_CALLS = 16
+
+
+@no_inline
+def amx_loop(workers: Int) -> Bool:
+    """Whether a bf16 product of 2^19 to 2^21 multiply-adds, 2-6 us on one
+    core, should run on `workers` threads. Yes right after a threaded AMX call
+    while the helpers are up. Yes too once such products have come from this
+    thread, each within about 30 us of the one before, 16 times over 100 us:
+    waking the pool then costs about what the loop has already taken. Waking
+    it for the second call of a loop made a burst of three calls about 3x
+    slower. No while another thread asks as well: it would share its core
+    with a helper. (Callers of other products are not seen, as with every
+    call that threads.)
+
+    Ask once per product: an ask counts as a call."""
+    var here = _ticks_and_core()
+    var now = here[0]
+    var slots = loop_slots()
+    var last = slots[LOOP_LAST]
+    slots[LOOP_LAST] = now
+    if now - last > _LOOP_GAP_TICKS:
+        slots[LOOP_COUNT] = 0
+        slots[LOOP_START] = now
+        # A call after a pause leaves here, having touched one cache line.
+        if now - slots[LOOP_AMX_END] > _AMX_AWAKE_TICKS:
+            return False
+    # The address of the thread's errno tells callers apart; the core would
+    # not, a caller moves between cores.
+    var caller = here[1]
+    comptime if CompilationTarget.is_linux():
+        # The standard library's signature: two for one symbol do not build.
+        caller = Int(external_call["__errno_location", Pointer[c_int, MutUntrackedOrigin]]())
+    if slots[LOOP_CALLER] != caller:
+        slots[LOOP_CALLER] = caller
+        slots[LOOP_OTHER] = last
+        slots[LOOP_COUNT] = 0
+        slots[LOOP_START] = now
+    var count = slots[LOOP_COUNT] + 1
+    slots[LOOP_COUNT] = count
+    if now - slots[LOOP_OTHER] < _AMX_AWAKE_TICKS:
+        return False
+    if count > _LOOP_CALLS and now - slots[LOOP_START] > _LOOP_TICKS:
+        return pool_free()
+    return now - slots[LOOP_AMX_END] < _AMX_AWAKE_TICKS and pool_ready(workers)
+
+
+def amx_threads_done(threads: Int):
+    """After an AMX call on `threads` threads, on the caller, for `amx_recent`.
+    `amx_loop` only counts calls on several: one thread leaves the tile units
+    of the other cores asleep."""
+    amx_stamp()
+    if threads > 1:
+        loop_slots()[LOOP_AMX_END] = _ticks_and_core()[0]
 
 
 @always_inline
@@ -3397,8 +3466,8 @@ def _amx_bf16_gemm_geo_impl[
     # Only calls past 2^21, the smallest the recency rule threads: the
     # stamp (a global lookup and a clock read) cost tiny serial calls ~10%
     # (133x71x30 0.90x).
-    if m * n * k > (1 << 21):
-        amx_stamp()
+    if m * n * k > (1 << 21) or num_workers > 1:
+        amx_threads_done(num_workers)
 
 
 @no_inline

@@ -48,9 +48,10 @@ from matmul.amx import (
     _tile_load_nt,
     _tile_store,
     _tile_zero,
+    amx_threads_done,
 )
 from matmul.cpu_cache import physical_cores
-from matmul.fork_join import amx_stamp, fork_join
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -603,7 +604,7 @@ def hilo_gemm_grid(
         (bad + 64 * w)[0] = 0 if ok else 1
 
     fork_join(work, gm * gn)
-    amx_stamp()
+    amx_threads_done(gm * gn)
     var ok = True
     for w in range(gm * gn):
         if (bad + 64 * w)[0] != 0:

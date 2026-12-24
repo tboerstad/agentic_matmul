@@ -27,7 +27,7 @@ from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_is_warm, pool_warm_peek
 from matmul.gemv import decode_gemv
-from matmul.bf16rows import bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
+from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
@@ -1210,7 +1210,9 @@ def matmul_dispatch[
 
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel; while the
                                                pool is warm bf16_rows_gemm for N <= 400,
-                                               K 48-248 (`bf16_rows_ok`)
+                                               K 48-248 (`bf16_rows_ok`),
+                                               and loops of products up to 2^21
+                                               thread (`bf16_loop_gemm`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
@@ -1513,6 +1515,13 @@ def matmul_dispatch[
                 tiles = amx_usable[dtype]() and amx_awake(m, n, k)
         if tiles:
             comptime if dtype == DType.bfloat16:
+                if bf16_loop_gemm(
+                    rebind[Matrix[DType.bfloat16]](c),
+                    rebind[Matrix[DType.bfloat16]](a),
+                    rebind[Matrix[DType.bfloat16]](b),
+                ):
+                    amx_note_awake()
+                    return
                 var rows_w = bf16_rows_workers(m, n, k) if bf16_rows_ok(m, n, k) else 0
                 if rows_w > 0:
                     bf16_rows_gemm(
