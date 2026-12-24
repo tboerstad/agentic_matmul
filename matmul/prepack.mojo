@@ -202,8 +202,11 @@ def matmul_prepacked[
         # even with its in-call pack (`f16_hilo_gemm`; against this sweep:
         # 256x512x256 1.6x, 1024^3 and 128x300x1000 1.6-1.7x, 256x2048x2048
         # 1.5x, 96x11008x2048 1.2x, 128x1024x512 1.05x).
+        # Under 48 deep the sweep keeps the shapes the kernel's tall rule adds
+        # (2000x700x40 1.18x, 2369x257x29 1.15x over the dispatch).
         if _f16_hilo_pre_ok(m, n, k) and not (
             m >= 60
+            and k >= 48
             and f16_hilo_gemm_ok(m, n, k)
             and (m * n * k >= (1 << 27) or pool_warm_peek())
         ):

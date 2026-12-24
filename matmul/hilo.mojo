@@ -665,13 +665,18 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     2^22 (random shapes against the old routes, separate processes: 1.5x
     warm, 1.3x right after an f32 300^3 call; 57x443x1437 1.58x, 48x500x500
     1.46x, 51x1540x1227 1.5x, 44x335x456 level).
-    On one core it takes smaller shapes (`_one_core_ok`).
+    On one core it takes smaller shapes (`_one_core_ok`), and from 230 rows
+    emptier tiles, narrower N and shorter K (`_tall_ok`). Any N from 256 with
+    K from 128 needs only half tiles 3/4 full (65x390x952 and 71x337x481
+    1.4x, 65x259x4732 level).
 
-    Out: under 3 * 2^20 (140x310x55 and 306x147x50 level), under 2^14
-    elements of C (128x76x913 and 76x180x3471 level: three or four blocks do
-    not divide over the cores), under 42 rows (40x333x417 0.89x) or 48 columns
+    Out of the general rule: under 3 * 2^20 (140x310x55 and 306x147x50
+    level), under 2^14 elements of C (128x76x913 and 76x180x3471 level: three
+    or four blocks do not divide over the cores), under 42 rows (40x333x417 0.89x) or 48 columns
     or K (502x249x41 0.70x)."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
+        return True
+    if _tall_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -680,9 +685,33 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
             m >= 42 and n >= 256 and k >= 128 and m * n * k >= (1 << 22)
             and _half_tile_fill(m, n, k) >= 75
         )
+    if n >= 256 and k >= 128 and _half_tile_fill(m, n, k) >= 75:
+        return True
     # Partial tiles cost as much as whole ones.
     var padded = 32 * ceildiv(m, 32) * 32 * ceildiv(n, 32) * 32 * ceildiv(k, 32)
     return 100 * m * n * k >= 68 * padded
+
+
+def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Shapes of 230 rows and more: enough row blocks to divide over the
+    cores, so the tiles may be emptier, N narrower and K shorter. Emerald
+    Rapids, against the FMA routes in one process, shapes the general rule
+    leaves out: 4 cores, 44 random shapes 0.98-1.9x, median 1.2x
+    (3106x65x8172 1.4x, 1775x69x336 1.9x, 2003x704x44 1.5x, 1000x33x3000
+    1.3x); 1 core, 36 shapes 0.96-1.8x, median 1.3x. Cold level, right after
+    an f32 300^3 call 1.2x; an f32 128^3 call right after one of these reads
+    0.72-0.97x, a few microseconds, so K under 64 needs 2^23 (294x294x48
+    gained 4%, less than its follower lost).
+    Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), 251x21x1100
+    0.80x, 408x24x434 0.86x, 1322x36x28 0.78x, 608x85x21 0.71x."""
+    var work = m * n * k
+    if m < 230 or _half_tile_fill(m, n, k) < 57:
+        return False
+    if n >= 48 and k >= 64 and m * n >= (1 << 14) and work >= (3 << 20):
+        return True
+    return m >= 600 and work >= (1 << 23) and (
+        (n >= 19 and k >= 128) or (n >= 64 and k >= 28)
+    )
 
 
 def _half_tile_fill(m: Int, n: Int, k: Int) -> Int:
