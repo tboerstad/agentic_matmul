@@ -25,7 +25,7 @@ from matmul.amx import (
     _tile_store,
     _tile_zero,
 )
-from matmul.fork_join import amx_recent, amx_stamp, fork_join, pool_active_within, pool_is_warm
+from matmul.fork_join import amx_recent, amx_stamp, fork_join, pool_active_within, pool_ready
 from matmul.hilo import _claim
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -79,22 +79,24 @@ struct _CBlock(TrivialRegisterPassable):
         self.rows = rows
         self.cols = cols
 
-    @always_inline
-    def whole(self) -> Bool:
-        return self.cols == 32 and self.rows == 32
-
     @no_inline
     def store_edge(self, acc: _Accs):
-        """Round a block that ends inside a tile."""
+        """Round a block of any size."""
         var mask = _lanes32(self.cols)
         for r in range(self.rows):
             masked_store[32](_narrow_row(acc + 32 * r), self.ptr + r * self.step, mask)
 
 
 @always_inline
-def _rows[U: Int](acc: _Accs, c: _CPtr, step: Int):
-    comptime for r in range(U):
-        (c + r * step).unsafe_store(0, _narrow_row(acc + 32 * r))
+def _rows[U: Int](acc: _Accs, c: _CBlock, at: Int):
+    """Round rows `at` .. `at` + U of a block with all its 32 rows."""
+    if c.cols == 32:
+        comptime for r in range(U):
+            (c.ptr + (at + r) * c.step).unsafe_store(0, _narrow_row(acc + 32 * (at + r)))
+    else:
+        var mask = _lanes32(c.cols)
+        comptime for r in range(U):
+            masked_store[32](_narrow_row(acc + 32 * (at + r)), c.ptr + (at + r) * c.step, mask)
 
 
 @always_inline
@@ -114,13 +116,15 @@ def _kernel[
     R: Int, N: Int, U: Int
 ](
     ab: _Bytes, bp: _Bytes, steps: Int, acc: _Accs, held: Bool, prev: _CBlock,
-    narrow: Bool, cur: _CBlock, ahead: Bool,
+    cur: _CBlock, ahead: Bool,
 ):
     """R x N accumulator tiles (tmm0-3) over `steps` K steps; the result stays
     in the tiles. With `held` they still hold the block before, which goes to
-    `acc` one tile at a time between the first products. With `narrow` that
-    block is rounded into `prev`, U rows after each step, and with `ahead` the
-    lines of `cur` are prefetched for write at the same pace."""
+    `acc` one tile at a time between the first products and is rounded into
+    `prev`, U rows after each step. That block has all 32 rows; it may be one
+    or two tiles wide, and tiles it did not use are stored too and masked off.
+    With `ahead` the lines of `cur` are prefetched for write at the same
+    pace."""
 
     @always_inline
     def turn[t: Int, off: Int]() {imm acc, imm held}:
@@ -156,8 +160,13 @@ def _kernel[
         comptime if N == 2:
             turn[3, 528]()
             _tile_dpbf16ps[3, 5, 7]()
-    if narrow:
-        _rows[U](acc, prev.ptr, prev.step)
+    comptime if R == 2 and N == 1:
+        # The block before may have been two tiles wide.
+        if held:
+            _tile_store[1](acc + 16, 128)
+            _tile_store[3](acc + 528, 128)
+    if held:
+        _rows[U](acc, prev, 0)
         at = U
     for s in range(1, steps):
         load_ab(s)
@@ -168,8 +177,8 @@ def _kernel[
             _tile_dpbf16ps[2, 5, 6]()
             comptime if N == 2:
                 _tile_dpbf16ps[3, 5, 7]()
-        if narrow and at < 32:
-            _rows[U](acc + 32 * at, prev.ptr + at * prev.step, prev.step)
+        if held and at < 32:
+            _rows[U](acc, prev, at)
             at += U
         if ahead and (s - 1) * U < 32:
             comptime for r in range(U):
@@ -178,9 +187,9 @@ def _kernel[
                     prefetch[PrefetchOptions().for_write().high_locality().to_data_cache()](
                         cur.ptr + row * cur.step
                     )
-    if narrow:
+    if held:
         while at < 32:
-            _rows[U](acc + 32 * at, prev.ptr + at * prev.step, prev.step)
+            _rows[U](acc, prev, at)
             at += U
 
 
@@ -271,13 +280,13 @@ struct _Sweep(Movable):
     @always_inline
     def block[R: Int, N: Int](mut self, ab: _Bytes, bp: _Bytes, steps: Int, c: _CBlock):
         """The products of block `c`, storing the one before on the way."""
-        if self.held != 10 * R + N or not self.c.whole():
+        if self.held != 10 * R + N and (R == 1 or self.held < 20) or self.c.rows < 32:
             self.flush()
         var held = self.held != 0
 
         @always_inline
         def go[U: Int]() {imm ab, imm bp, imm steps, imm self, imm held, imm c}:
-            _kernel[R, N, U](ab, bp, steps, self.acc, held, self.c, held, c, self.ahead)
+            _kernel[R, N, U](ab, bp, steps, self.acc, held, self.c, c, self.ahead)
 
         if steps >= 9:
             go[4]()
@@ -369,15 +378,17 @@ def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: 
 def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     """The bf16 shapes `bf16_rows_gemm` takes from the main AMX sweep, warm
     (see `bf16_rows_workers`). Emerald Rapids, both kernels taking turns in one
-    process, random shapes: 1.13x on 4 cores (110 shapes, geometric mean;
-    1.10x right after an f32 300^3 call) and 1.11x on one core.
+    process, random shapes in this range: 1.08-1.20x on 4 cores (geometric
+    mean of 160, from a disturbed to a calm host; 1.09x right after an f32
+    300^3 call) and 1.05-1.11x on one core.
 
     4 cores from 2^21: 200x400 to 2000x200 at K 70-270 read 1.0-1.3x
     (805x216x221 1.22x, 2064x209x249 1.23x, 300x160x116 1.28x). From 2^19 to
-    2^21 the sweep runs on one core and this one on all: 1.3-2.5x (122x89x80
-    1.98x, 391x64x108 2.2x).
+    2^21 the sweep runs on one core and this one, while the pool is up, on
+    all: 1.3-2.5x (122x89x80 1.98x, 391x64x108 2.2x).
 
-    Out, where the sweep was level or ahead: K past 280, or 240 on one core;
+    Out, where the sweep was level or ahead: K past 248 (1998x195x272 0.90x,
+    744x201x256 0.91x, 367x774x354 aside);
     N past 400, or 320 on one core (1274x429x242 0.95x, 0.85x on one core);
     under 80 columns past K 240 (1101x53x265 0.92x), under 104 past 1200 rows
     (2508x99x176 0.88x on one core), under 128 at a K multiple of 32
@@ -391,7 +402,7 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     var cores = num_physical_cores()
     if m < 48 or n < 36 or k < 48 or work < (1 << 19):
         return False
-    if n > (400 if cores > 1 else 320) or k > (280 if cores > 1 else 240):
+    if n > (400 if cores > 1 else 320) or k > 248:
         return False
     if work > (1 << 21) and (k < 64 or n < 50):
         return False
@@ -411,22 +422,22 @@ def bf16_rows_ok(m: Int, n: Int, k: Int) -> Bool:
 
 def bf16_rows_workers(m: Int, n: Int, k: Int) -> Int:
     """How many threads to run a shape of `bf16_rows_ok` on at this moment, 0
-    to leave it to the main sweep, which holds up better when calls come
-    milliseconds apart (316x36x146 0.77x, 111x39x156 0.81x, 1477x118x250
+    to leave it to the main sweep. Past 2^22, where that one always threads,
+    it holds up better when calls come milliseconds apart (1477x118x250
     0.88x). Up to 2^22 all cores only right after another AMX call, as in
-    `_amx_workers`; up to 2^21, where the main sweep does not stamp its calls,
-    the calling thread runs this kernel until then, and keeps shapes with
-    fewer row blocks than cores (three workers of four read 0.6-1.6x from run
-    to run: 80x59x237, 68x148x185)."""
+    `_amx_workers`, and only while the helpers are up: a run of three 122x89x80
+    calls that woke them took 70 us against 25. Otherwise up to 2^21, where
+    the main sweep uses one core too, the calling thread, and also for fewer
+    row blocks than cores (three workers of four read 0.6-1.6x from run to
+    run: 80x59x237, 68x148x185). On one thread not under 64 columns or K
+    (295x37x121 0.79x, 339x58x54 0.89x)."""
     var cores = num_physical_cores()
+    var alone = 1 if n >= 64 and k >= 64 else 0
     if cores == 1:
-        return 1
-    var recent = pool_active_within(200_000)
-    if m * n * k > (1 << 22):
-        return cores if recent else 0
-    # The question itself keeps a run of small calls in the pool's window.
-    if not (pool_is_warm() and recent):
-        return 0
-    if amx_recent(60_000) and ceildiv(m, 32) >= cores:
+        return alone
+    var work = m * n * k
+    if work > (1 << 22):
+        return cores if pool_active_within(200_000) else 0
+    if ceildiv(m, 32) >= cores and pool_ready(cores) and amx_recent(60_000):
         return cores
-    return 1 if m * n * k <= (1 << 21) else 0
+    return alone if work <= (1 << 21) else 0

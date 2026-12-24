@@ -1218,7 +1218,7 @@ def matmul_dispatch[
 
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel; while the
                                                pool is warm bf16_rows_gemm for N <= 400,
-                                               K 48-280 (`bf16_rows_ok`)
+                                               K 48-248 (`bf16_rows_ok`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
