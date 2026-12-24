@@ -1,4 +1,5 @@
-"""Few rows of A over a B that lives in L3 or DRAM (f32 and f64, AVX-512).
+"""Few rows of A over a B past the L1, mostly in L3 or DRAM (f32 and f64,
+AVX-512).
 
 With few rows, each B element feeds only M multiply-adds, so the
 call runs at the speed B arrives. The packed and K-split kernels sweep B in
@@ -15,6 +16,9 @@ passes over C cost more than the wait for B, and it takes 72 rows of B.
 
 On several cores K is split: each core streams its own rows of B into a private
 partial C, and the cores then add the partials up, a band of columns each.
+
+A B that fits in the L2 takes the same walk on one core, 48 rows at a time,
+where the packed and panel kernels leave a gap (`row_stream_l2_ok`).
 """
 
 from matmul.cpu_cache import l2_cache_size, physical_cores
@@ -31,6 +35,9 @@ from std.sys.intrinsics import masked_store
 # work, and each pass over C then costs more than the extra streams.
 comptime _KC_FEW = 24
 comptime _KC_MORE = 72
+# With B in the L2 there is less to wait for, and fewer passes over C pay off:
+# 48 rows beat 24 by 3-8% on most shapes.
+comptime _KC_L2 = 48
 comptime _FEW_ROWS = 32
 # How far ahead of the tile each B row is prefetched.
 comptime _AHEAD_BYTES = 384
@@ -182,6 +189,92 @@ def row_stream_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     return k >= 1000 * cores and b_bytes >= 2 * all_l2
 
 
+def _l2_ragged_ok[dtype: DType](m: Int, n: Int, b_bytes: Int) -> Bool:
+    """`row_stream_l2_ok` for an N that ends in part of a vector, where the
+    panel kernels lose most of their speed on the last columns."""
+    var shallow = b_bytes < (130 << 10)
+    var deep = b_bytes >= (200 << 10)
+    comptime if dtype == DType.float64:
+        if n < 9:
+            return (n >= 5 and 7 <= m <= 40) or (
+                n >= 3 and (7 <= m <= 9 or 13 <= m <= 28)
+            )
+        if n < 16:
+            return 7 <= m <= 9 or 13 <= m <= 14
+        if n < 24:
+            if m <= 24:
+                return m <= 8 or n > 20 or b_bytes < (300 << 10)
+            return m <= 40 and shallow
+        return n < 56 and m <= 14 and deep
+    else:
+        if 32 < n < 48:
+            return m <= 8 or m == 10 or (m <= 21 and (n > 42 or shallow))
+        if 64 < n < 80:
+            return m <= 28 and (deep or not 8 <= m <= 9)
+        return 96 < n < 128 and deep and (m == 9 or 13 <= m <= 15)
+
+
+def _l2_wide_ok[
+    dtype: DType
+](m: Int, n: Int, k: Int, b_bytes: Int) -> Bool:
+    """`row_stream_l2_ok` for a wide N over 33 or more rows in f64, and for
+    9 to 18 rows with a B that fills much of the L2."""
+    comptime W = simd_width_of[dtype]()
+    var l2 = l2_cache_size()
+    comptime if dtype == DType.float64:
+        # Rows of B a multiple of 4 KB apart share their L1 sets.
+        if m > 80 and n % 512 == 0:
+            return False
+        if n >= 700 and m >= 33 and (m <= 60 or k >= 40):
+            return True
+        if n >= 420 and 33 <= m <= 40 and 10 * b_bytes >= 3 * l2:
+            return True
+    if 10 * b_bytes < 3 * l2 or n < 100 or n % (4 * W) == 0:
+        return False
+    comptime if dtype == DType.float64:
+        return 17 <= m <= 18 or (
+            9 <= m <= 14 and n >= 200 and 9 * b_bytes >= 4 * l2
+        )
+    else:
+        return 128 <= n < 7000 and (
+            9 <= m <= 12 or (17 <= m <= 18 and 5 * b_bytes <= 2 * l2)
+        )
+
+
+def row_stream_l2_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether to stream B in row order on one core although it fits in the L2.
+
+    Emerald Rapids VM (2 MB of L2), loops in separate processes against the
+    other routes, grids along the edges and random shapes with B of 90 KB to
+    1.2 MB. One core, mean over 90 random shapes each: a partial last vector
+    1.25x in f64 (7x21x3000 about 2x) and 1.16x in f32, few rows with a deep B
+    1.19x and 1.25x. A wide N in f64 gains 1.21x over 100 shapes, and 1.13x
+    at N of 512, 1024, 2048 and 4096 up to 80 rows (0.98-1.27x).
+
+    What lost and stays out: 100 or more rows over a K under about 25
+    (112x3500x12 0.56x), 10-12 rows with N of 9-15 (12x9x15644 0.78x), 23-39
+    rows with N of 9-15 (38x12x6234 0.87x), and most N of whole vectors.
+
+    Several cores: f64 loses there, since the other routes thread it
+    (38x7x1862 0.42x). f32 gains 1.33x on 4 cores up to 2^18 multiply-adds,
+    where the other routes mostly use one core too, and loses past that
+    (19x44x611 0.69x).
+    """
+    comptime W = simd_width_of[dtype]()
+    if m < 4 or m > 128 or n < 3 or k < 8:
+        return False
+    var b_bytes = k * n * size_of[Scalar[dtype]]()
+    if b_bytes < (90 << 10) or 5 * b_bytes >= 3 * l2_cache_size():
+        return False
+    if physical_cores() > 1 and (
+        dtype == DType.float64 or m * n * k >= (1 << 18)
+    ):
+        return False
+    if n % W != 0 and _l2_ragged_ok[dtype](m, n, b_bytes):
+        return True
+    return _l2_wide_ok[dtype](m, n, k, b_bytes)
+
+
 @always_inline
 def _group_rows(m: Int) -> Int:
     """Rows of B read side by side under M rows of A."""
@@ -195,9 +288,10 @@ def _stream_slice[
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
     b: WalkPtr[dtype], ldb: Int,
-    m: Int, n: Int, k: Int,
+    m: Int, n: Int, k: Int, group: Int,
 ):
-    """C = A * B for one core, M cut into even row blocks."""
+    """C = A * B for one core, M cut into even row blocks and B taken `group`
+    rows at a time."""
     comptime W = simd_width_of[dtype]()
     comptime NR = _NV * W
     comptime ELEM = size_of[Scalar[dtype]]()
@@ -205,7 +299,6 @@ def _stream_slice[
     var blocks = ceildiv(m, _MR)
     var base = m // blocks
     var extra = m - base * blocks
-    var group = _group_rows(m)
     var c_cols = max(NR, _C_BLOCK_BYTES // (m * ELEM) // NR * NR)
     for j0 in range(0, n, c_cols):
         var j1 = min(n, j0 + c_cols)
@@ -256,6 +349,18 @@ def _stream_slice[
             p0 += kc
 
 
+def row_stream_l2_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B on the calling core, for a B that fits in its L2."""
+    var cp = WalkPtr[dtype](unsafe_from_address=Int(c.data.unsafe_ptr()))
+    var ap = WalkPtr[dtype](unsafe_from_address=Int(a.data.unsafe_ptr()))
+    var bp = WalkPtr[dtype](unsafe_from_address=Int(b.data.unsafe_ptr()))
+    var n = c.cols
+    var k = a.cols
+    _stream_slice[dtype](cp, n, ap, k, bp, n, a.rows, n, k, _KC_L2)
+
+
 def row_stream_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
@@ -274,7 +379,7 @@ def row_stream_gemm[
     var groups = ceildiv(k, group)
     var nw = min(num_physical_cores(), groups)
     if nw <= 1:
-        _stream_slice[dtype](cp, n, ap, k, bp, n, m, n, k)
+        _stream_slice[dtype](cp, n, ap, k, bp, n, m, n, k, group)
         return
 
     # The partials: line-aligned rows, and a gap between workers that keeps
@@ -288,7 +393,7 @@ def row_stream_gemm[
         var k0 = (wid * groups // nw) * group
         var k1 = min(k, ((wid + 1) * groups // nw) * group)
         _stream_slice[dtype](
-            parts + wid * per, ldp, ap + k0, k, bp + k0 * n, n, m, n, k1 - k0
+            parts + wid * per, ldp, ap + k0, k, bp + k0 * n, n, m, n, k1 - k0, group
         )
 
     fork_join(stream, nw)

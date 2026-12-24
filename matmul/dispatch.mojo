@@ -45,7 +45,12 @@ from matmul.packed import (
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.colblock import row_order_gemm, row_order_ok
-from matmul.rowstream import row_stream_gemm, row_stream_ok
+from matmul.rowstream import (
+    row_stream_gemm,
+    row_stream_l2_gemm,
+    row_stream_l2_ok,
+    row_stream_ok,
+)
 from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -1219,6 +1224,8 @@ def matmul_dispatch[
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
                                                row order, K split over the cores
+        M in 4..128, B in L2     row_stream_l2_gemm  the same walk on one core
+                                               (`row_stream_l2_ok`)
         K in 20..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
@@ -1309,6 +1316,10 @@ def matmul_dispatch[
                 small_gemm(c, a, b)
             else:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            return
+        # A B in the L2 but past the L1, on one core (matmul/rowstream.mojo).
+        if not on_amx and row_stream_l2_ok[dtype](m, n, k):
+            row_stream_l2_gemm(c, a, b)
             return
         if not on_amx and mnk_s < (3 << 19) and small_sweep_ok[dtype](m, n, k):
             var padded = m * ceildiv(n, NELTS) * NELTS * k
