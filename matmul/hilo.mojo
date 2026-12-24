@@ -614,17 +614,17 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     1.46x, 51x1540x1227 1.5x, 44x335x456 level).
     On one core it takes smaller shapes (`_one_core_ok`), from 200 rows
     emptier tiles, narrower N and shorter K (`_tall_ok`), and where N is a
-    multiple of 32 smaller products (`_aligned_ok`). Any N from 256 with
+    multiple of 32 smaller products (`_aligned_ok`). 24 rows are enough for a
+    wide N (`_few_wide_ok`). Any N from 256 with
     K from 128 needs only half tiles 3/4 full (65x390x952 and 71x337x481
     1.4x, 65x259x4732 level).
 
-    Out of the general rule: under 3 * 2^20 (140x310x55 and 306x147x50
-    level), under 2^14 elements of C (128x76x913 and 76x180x3471 level: three
-    or four blocks do not divide over the cores), under 42 rows (40x333x417 0.89x) or 48 columns
-    or K (502x249x41 0.70x)."""
+    Out of the general rule: under 3 * 2^20, under 2^14 elements of C
+    (128x76x913 and 76x180x3471 level: three or four blocks do not divide over
+    the cores), under 42 rows or 48 columns (102x37x1336 0.75x) or K."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
         return True
-    if _tall_ok(m, n, k) or _aligned_ok(m, n, k):
+    if _tall_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -643,23 +643,23 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
 def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     """Shapes of 200 rows and more: enough row blocks to divide over the
     cores, so the tiles may be emptier, N narrower and K shorter. Emerald
-    Rapids, against the FMA routes in one process, shapes the general rule
-    leaves out: 4 cores, 44 random shapes 0.98-1.9x, median 1.2x
-    (3106x65x8172 1.4x, 1775x69x336 1.9x, 2003x704x44 1.5x, 1000x33x3000
-    1.3x); 1 core, 36 shapes 0.96-1.8x, median 1.3x. Cold level, right after
-    an f32 300^3 call 1.2x; an f32 128^3 call right after one of these reads
-    0.72-0.97x, a few microseconds, so K under 64 needs 2^23 (294x294x48
-    gained 4%, less than its follower lost).
-    With the faster split of A and B, from 200 rows and 2^21 with tiles 65%
-    full (18 random shapes 0.97-1.39x, median 1.2x: 496x60x95 1.38x, 377x87x72
-    1.15x, 408x103x52 0.97x).
-    Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), 251x21x1100
-    0.80x, 408x24x434 0.86x, 1322x36x28 0.78x, 608x85x21 0.71x."""
+    Rapids, 4 cores, against the FMA routes in one process: 44 random shapes
+    from 2^21 1.0-1.7x, median 1.2x (496x60x95 1.38x, 1290x86x48 1.3x,
+    294x294x48 1.2x, 652x76x61 1.55x, 377x87x72 1.15x; K 28 to 47: 502x256x32
+    1.3x, 236x1507x47 1.2x, 331x273x31 1.1x), and on one core 36 shapes
+    0.96-1.8x. Spaced calls level; an f32 128^3 call right after one of these
+    0.93-1.05x.
+    Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), under 40
+    columns below 2^23 (276x31x827 0.93x, 1349x24x80 0.89x), under 32 columns
+    at a K under 128, K of 27 and less (level) and half-empty tiles
+    (246x1073x33 0.89x)."""
     var work = m * n * k
     var fill = _half_tile_fill(m, n, k)
     if m < 200 or fill < 57:
         return False
-    if fill >= 65 and n >= 40 and k >= 48 and work >= (2 << 20):
+    if n >= 40 and k >= 48 and fill >= 65 and work >= (2 << 20):
+        return True
+    if n >= 96 and k >= 28 and fill >= 60 and work >= (5 << 19):
         return True
     if m < 230:
         return False
@@ -667,6 +667,18 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
         return True
     return m >= 600 and work >= (1 << 23) and (
         (n >= 19 and k >= 128) or (n >= 64 and k >= 28)
+    )
+
+
+def _few_wide_ok(m: Int, n: Int, k: Int) -> Bool:
+    """24 to 59 rows, one or two row blocks, with an N wide enough to divide
+    over the cores. Emerald Rapids, 4 cores, against the FMA routes in one
+    process: 27x2497x856 1.5x, 40x975x994 1.4x, 28x1419x412 1.3x, 26x399x1223
+    1.1x, 47x312x537 level. Out: narrower N (26x89x1735 0.58x, 36x91x1214
+    0.7x) and less work with one block (23x1317x162 0.96x)."""
+    return (
+        24 <= m < 60 and n >= 256 and k >= 100 and m * n * k >= (7 << 20)
+        and _half_tile_fill(m, n, k) >= 63
     )
 
 
@@ -683,8 +695,10 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     with tiles that may be little more than half full. Emerald Rapids, one-core
     build, in one process with the FMA routes: 130 random shapes from 2^19 to
     40M 1.0-2.0x, median 1.3x (139x179x103 1.95x, 57x226x84 1.8x, 524x87x46
-    1.6x, 60x96x92 1.4x). Level or behind: under 40 columns at the small end
-    (267x28x76 0.95x, 295x31x81 0.98x)."""
+    1.6x, 60x96x92 1.4x, 438x56x47 1.5x, 84x290x70 1.5x, 38x78x1015 1.4x).
+    Level or behind: under 40 columns at the small end
+    (267x28x76 0.95x, 295x31x81 0.98x);
+    40x40x340 0.92x once."""
     var work = m * n * k
     return (
         m >= 28 and n >= 24 and k >= 28 and work >= (1 << 19)
@@ -693,11 +707,14 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
 
 
 def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
-    """Shapes below the general rule's size whose N is a multiple of 32, so
-    that a grid can split the columns without sharing lines of C. Emerald
+    """Shapes whose N is a multiple of 32, so that a grid can split the
+    columns without sharing lines of C, below the general rule's size, with
+    fewer rows or a K down to 32. Emerald
     Rapids, 4 cores, against the FMA routes in one process: 128^3 1.45x,
-    128x192x96 1.5x, 96x192x128 1.35x, 136x416x32 1.1x. Out: under 128 columns
-    (113x96x152 0.92x, 204x64x148 0.96x), 77x192x78 0.86x, 171x192x71 0.93x."""
+    128x192x96 1.5x, 96x192x128 1.35x, 136x416x32 1.1x, 48x8192x32,
+    56x1024x60, 128x512x32 and 200x512x40 1.3-1.4x. Out: under 128 columns
+    (113x96x152 0.92x, 204x64x148 0.96x), 77x192x78 0.86x, 171x192x71
+    0.93x, 256x128x40 0.9x once."""
     return (
         n % 32 == 0 and n >= 128 and m >= 48 and k >= 32
         and m * n * k >= (3 << 19) and _half_tile_fill(m, n, k) >= 75
