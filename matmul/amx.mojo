@@ -432,6 +432,12 @@ def amx_loop(workers: Int) -> Bool:
     var slots = loop_slots()
     var last = slots[LOOP_LAST]
     slots[LOOP_LAST] = now
+    if now - last > _LOOP_GAP_TICKS:
+        slots[LOOP_COUNT] = 0
+        slots[LOOP_START] = now
+        # A call after a pause leaves here, having touched one cache line.
+        if now - slots[LOOP_AMX_END] > _AMX_AWAKE_TICKS:
+            return False
     # The address of the thread's errno tells callers apart; the core would
     # not, a caller moves between cores.
     var caller = here[1]
@@ -440,9 +446,6 @@ def amx_loop(workers: Int) -> Bool:
     if slots[LOOP_CALLER] != caller:
         slots[LOOP_CALLER] = caller
         slots[LOOP_OTHER] = last
-        slots[LOOP_COUNT] = 0
-        slots[LOOP_START] = now
-    elif now - last > _LOOP_GAP_TICKS:
         slots[LOOP_COUNT] = 0
         slots[LOOP_START] = now
     var count = slots[LOOP_COUNT] + 1
