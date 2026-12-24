@@ -40,7 +40,6 @@ run another route.
 """
 
 from matmul.amx import (
-    _HAS_AVX512_BF16,
     _amx_configure,
     _amx_release,
     _tile_dpbf16ps,
@@ -63,7 +62,10 @@ from std.sys.intrinsics import llvm_intrinsic, masked_load, masked_store, prefet
 
 comptime _F16 = DType.float16
 comptime _V16 = SIMD[DType.float16, 16]
+comptime _V32 = SIMD[DType.float16, 32]
 comptime _U16 = SIMD[DType.uint32, 16]
+# The largest magnitude bits seen, lane by lane.
+comptime _Top = SIMD[DType.uint16, 32]
 # One K step of a 32-row (32-column) operand block: hi and lo parts of its
 # two 1 KB tiles.
 comptime _STEP = 4096
@@ -73,27 +75,27 @@ comptime _SKEW = 256
 
 
 @always_inline
-def _load16[
+def _load32[
     org: ImmOrigin
-](p: Pointer[Float16, org], count: Int) -> _V16:
-    """The first `count` of 16 values at `p`, zeros in the other lanes."""
-    if count >= 16:
-        return p.unsafe_load[width=16]()
+](p: Pointer[Float16, org], count: Int) -> _V32:
+    """The first `count` of 32 values at `p`, zeros in the other lanes."""
+    if count >= 32:
+        return p.unsafe_load[width=32]()
     if count <= 0:
-        return _V16(0)
-    var lane = SIMD[DType.int32, 16]()
-    comptime for e in range(16):
-        lane[e] = Int32(e)
-    return masked_load[16](p, lane.lt(SIMD[DType.int32, 16](Int32(count))), _V16(0))
+        return _V32(0)
+    var lane = SIMD[DType.int16, 32]()
+    comptime for e in range(32):
+        lane[e] = Int16(e)
+    return masked_load[32](p, lane.lt(SIMD[DType.int16, 32](Int16(count))), _V32(0))
 
 
 @always_inline
-def _exp_max(top: SIMD[DType.uint16, 16], v: _V16) -> SIMD[DType.uint16, 16]:
-    return max(top, bitcast[DType.uint16, 16](v) & 0x7FFF)
+def _exp_max(top: _Top, v: _V32) -> _Top:
+    return max(top, bitcast[DType.uint16, 32](v) & 0x7FFF)
 
 
 @always_inline
-def _special(top: SIMD[DType.uint16, 16]) -> Bool:
+def _special(top: _Top) -> Bool:
     """Whether a magnitude seen by `_exp_max` is an inf or a NaN."""
     return top.reduce_max() >= 0x7C00
 
@@ -107,18 +109,9 @@ def _round_hi(x: SIMD[DType.float32, 16]) -> _U16:
 
 
 @always_inline
-def _split_pair[
-    b_org: ImmOrigin, d_org: MutOrigin
-](
-    r0: Pointer[Float16, b_org], r1: Pointer[Float16, b_org],
-    c0: Int, c1: Int, d: Pointer[UInt8, d_org],
-    mut top: SIMD[DType.uint16, 16],
-):
-    """One packed row of a B tile: 16 columns of two B rows pair-interleaved,
-    the hi parts at `d` and the lo parts 2 KB on."""
-    var v0 = _load16(r0, c0)
-    var v1 = _load16(r1, c1)
-    top = _exp_max(_exp_max(top, v0), v1)
+def _split_pair(v0: _V16, v1: _V16, d: Pointer[UInt8, MutUntrackedOrigin]):
+    """One packed tile row, `v0` and `v1` pair-interleaved: the hi parts at
+    `d` and the lo parts 2 KB on."""
     var x0 = v0.cast[DType.float32]()
     var x1 = v1.cast[DType.float32]()
     var h0 = _round_hi(x0)
@@ -129,45 +122,64 @@ def _split_pair[
     (d + 2048).unsafe_bitcast[UInt32]().unsafe_store(0, l1 | (l0 >> 16))
 
 
+@no_inline
+def _split_b[
+    b_org: ImmOrigin
+](
+    b: Tile[_F16, b_org], j0: Int, cols: Int, k0: Int, kreal: Int, panel: Int,
+    dst: Pointer[UInt8, MutUntrackedOrigin], seen: _Top,
+) -> _Top:
+    """Columns j0 .. j0 + cols of the rows k0 .. k0 + kreal of B as split
+    32-column panels, `panel` bytes apart, zeros past the end of B. Returns
+    `seen` with their magnitudes."""
+    var top = seen
+    var tiles = ceildiv(cols, 32)
+    for p in range(16 * ceildiv(kreal, 32)):
+        var q = 2 * p
+        var out = dst + (p // 16) * _STEP + (p % 16) * 64
+        var live0 = q < kreal
+        var live1 = q + 1 < kreal
+        var r0 = b.addr(k0 + (q if live0 else 0), j0)
+        var r1 = b.addr(k0 + (q + 1 if live1 else 0), j0)
+        var ahead = q + 17 < kreal
+        for t in range(tiles):
+            var o = 32 * t
+            if ahead:
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](r0 + 16 * b.stride + o)
+                prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](r1 + 16 * b.stride + o)
+            var v0 = _load32(r0 + o, cols - o if live0 else 0)
+            var v1 = _load32(r1 + o, cols - o if live1 else 0)
+            top = _exp_max(_exp_max(top, v0), v1)
+            var d = out + t * panel
+            _split_pair(v0.slice[16](), v1.slice[16](), d)
+            _split_pair(v0.slice[16, offset=16](), v1.slice[16, offset=16](), d + 1024)
+    return top
+
+
 @always_inline
 def _split_row[
-    a_org: ImmOrigin, d_org: MutOrigin
+    a_org: ImmOrigin
 ](
-    p: Pointer[Float16, a_org], count: Int, d: Pointer[UInt8, d_org],
-    mut top: SIMD[DType.uint16, 16],
+    p: Pointer[Float16, a_org], count: Int, d: Pointer[UInt8, MutUntrackedOrigin],
+    mut top: _Top,
 ):
     """One row of an A tile: 32 values of an A row (zeros past `count`), the
     hi parts at `d` and the lo parts 2 KB on."""
-    var v0 = _load16(p, count)
-    var v1 = _load16(p + min(16, max(count - 1, 0)), count - 16)
-    top = _exp_max(_exp_max(top, v0), v1)
-    var x0 = v0.cast[DType.float32]()
-    var x1 = v1.cast[DType.float32]()
-    var h0 = bitcast[DType.float32, 16](_round_hi(x0))
-    var h1 = bitcast[DType.float32, 16](_round_hi(x1))
-    d.unsafe_bitcast[BFloat16]().unsafe_store(0, _narrow2(h0, h1))
-    (d + 2048).unsafe_bitcast[BFloat16]().unsafe_store(0, _narrow2(x0 - h0, x1 - h1))
+    var v = _load32(p, count)
+    top = _exp_max(top, v)
+    # The even and the odd values are the two halves of the packed pairs.
+    var w = v.shuffle[
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+        1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+    ]()
+    _split_pair(w.slice[16](), w.slice[16, offset=16](), d)
 
 
-@always_inline
-def _narrow2(
-    lo: SIMD[DType.float32, 16], hi: SIMD[DType.float32, 16]
-) -> SIMD[DType.bfloat16, 32]:
-    """32 f32 values that are exact in bf16, as bf16."""
-    comptime if _HAS_AVX512_BF16:
-        return llvm_intrinsic[
-            "llvm.x86.avx512bf16.cvtne2ps2bf16.512", SIMD[DType.bfloat16, 32]
-        ](hi, lo)
-    else:
-        return lo.join(hi).cast[DType.bfloat16]()
-
-
-struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
+struct _Side[c_org: MutOrigin, a_org: ImmOrigin](Movable):
     """Vector work done between the tile products of a sweep: a tile product
     is one uop per 16 cycles, so the vector ports are nearly free meanwhile.
     In this order: the rows of the accumulator block stored last are rounded
-    into C, rows of the next A block are split, rows of the next B group are
-    split."""
+    into C, rows of the next A block are split."""
 
     var c_row: Pointer[Float16, Self.c_org]
     var c_step: Int
@@ -185,23 +197,11 @@ struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
     var a_live: Int
     var a_s: Int
     var a_steps: Int
-    # B: packed rows b_p .. b_ps, 16-column tiles b_t .. b_ts of each.
-    var b: Tile[_F16, Self.b_org]
-    var b_j: Int
-    var b_cols: Int
-    var b_k: Int
-    var b_kreal: Int
-    var b_panel: Int
-    var b_dst: Pointer[UInt8, MutUntrackedOrigin]
-    var b_p: Int
-    var b_ps: Int
-    var b_t: Int
-    var b_ts: Int
-    var top: SIMD[DType.uint16, 16]
+    var top: _Top
 
     def __init__(
         out self, c: Tile[_F16, Self.c_org], a: Tile[_F16, Self.a_org],
-        b: Tile[_F16, Self.b_org], buf: Pointer[UInt8, MutUntrackedOrigin],
+        buf: Pointer[UInt8, MutUntrackedOrigin],
     ):
         self.c_row = c.ptr
         self.c_step = c.stride
@@ -218,18 +218,7 @@ struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
         self.a_live = 0
         self.a_s = 0
         self.a_steps = 0
-        self.b = b.copy()
-        self.b_j = 0
-        self.b_cols = 0
-        self.b_k = 0
-        self.b_kreal = 0
-        self.b_panel = 0
-        self.b_dst = buf
-        self.b_p = 0
-        self.b_ps = 0
-        self.b_t = 0
-        self.b_ts = 0
-        self.top = SIMD[DType.uint16, 16](0)
+        self.top = _Top(0)
 
     @always_inline
     def set_a(mut self, i: Int, live: Int, k0: Int, kreal: Int, dst: Pointer[UInt8, MutUntrackedOrigin]):
@@ -244,19 +233,6 @@ struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
         self.a_s = 0
 
     @always_inline
-    def set_b(mut self, j0: Int, cols: Int, k0: Int, kreal: Int, panel: Int, dst: Pointer[UInt8, MutUntrackedOrigin]):
-        self.b_j = j0
-        self.b_cols = cols
-        self.b_k = k0
-        self.b_kreal = kreal
-        self.b_panel = panel
-        self.b_dst = dst
-        self.b_p = 0
-        self.b_ps = 16 * ceildiv(kreal, 32)
-        self.b_t = 0
-        self.b_ts = 2 * ceildiv(cols, 32)
-
-    @always_inline
     def run(mut self, c_units: Int, a_units: Int):
         if self.c_at < self.c_end:
             var e = min(self.c_end, self.c_at + c_units)
@@ -268,55 +244,40 @@ struct _Side[c_org: MutOrigin, a_org: ImmOrigin, b_org: ImmOrigin](Movable):
             self.c_at = e
             return
         if self.a_row < self.a_rows:
-            var r = self.a_row
-            var live = r < self.a_live
-            var src = self.a.addr(self.a_i + (r if live else 0), self.a_k)
-            var out = self.a_dst + (r // 16) * 1024 + (r % 16) * 64
-            var e = min(self.a_steps, self.a_s + a_units)
-            for s in range(self.a_s, e):
-                _split_row(src + 32 * s, (self.a_kreal - 32 * s) if live else 0, out + s * _STEP, self.top)
-            if e >= self.a_steps:
-                self.a_s = 0
-                self.a_row = r + 1
-            else:
-                self.a_s = e
-            return
-        if self.b_p < self.b_ps:
-            var p = self.b_p
-            var q = 2 * p
-            var off = (p // 16) * _STEP + (p % 16) * 64
-            var one = q < self.b_kreal
-            var two = q + 1 < self.b_kreal
-            var r0 = self.b.addr(self.b_k + (q if one else 0), self.b_j)
-            var r1 = self.b.addr(self.b_k + (q + 1 if two else 0), self.b_j)
-            if self.b_t == 0 and q + 17 < self.b_kreal:
-                for o in range(0, self.b_cols, 32):
-                    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](r0 + 16 * self.b.stride + o)
-                    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](r1 + 16 * self.b.stride + o)
-            var e = min(self.b_ts, self.b_t + a_units)
-            for t in range(self.b_t, e):
-                var left = self.b_cols - 16 * t
-                var o = min(16 * t, self.b_cols - 1)
-                _split_pair(
-                    r0 + o, r1 + o, left if one else 0, left if two else 0,
-                    self.b_dst + (t // 2) * self.b_panel + (t % 2) * 1024 + off, self.top,
-                )
-            if e >= self.b_ts:
-                self.b_t = 0
-                self.b_p = p + 1
-            else:
-                self.b_t = e
+            self.split_a(a_units)
+
+    @always_inline
+    def split_a(mut self, units: Int):
+        """Up to `units` pieces of 32 values of the current A row."""
+        var r = self.a_row
+        var live = r < self.a_live
+        var src = self.a.addr(self.a_i + (r if live else 0), self.a_k)
+        var out = self.a_dst + (r // 16) * 1024 + (r % 16) * 64
+        var e = min(self.a_steps, self.a_s + units)
+        var top = self.top
+        for s in range(self.a_s, e):
+            _split_row(src + 32 * s, (self.a_kreal - 32 * s) if live else 0, out + s * _STEP, top)
+        self.top = top
+        if e >= self.a_steps:
+            self.a_s = 0
+            self.a_row = r + 1
+        else:
+            self.a_s = e
 
     @no_inline
     def finish_a(mut self):
-        while self.c_at < self.c_end or self.a_row < self.a_rows:
-            self.run(32, 64)
-
-    @no_inline
-    def finish_b(mut self):
-        self.finish_a()
-        while self.b_p < self.b_ps:
-            self.run(32, 1024)
+        self.finish_c()
+        if self.a_s > 0:
+            self.split_a(self.a_steps)
+        var top = self.top
+        for r in range(self.a_row, self.a_rows):
+            var live = r < self.a_live
+            var src = self.a.addr(self.a_i + (r if live else 0), self.a_k)
+            var out = self.a_dst + (r // 16) * 1024 + (r % 16) * 64
+            for s in range(self.a_steps):
+                _split_row(src + 32 * s, (self.a_kreal - 32 * s) if live else 0, out + s * _STEP, top)
+        self.top = top
+        self.a_row = self.a_rows
 
     @always_inline
     def finish_c(mut self):
@@ -348,11 +309,11 @@ def _claim(
 @always_inline
 def _kernel[
     R: Int, N: Int, NT: Bool, a_org: ImmOrigin, b_org: ImmOrigin, s_org: MutOrigin,
-    sc_org: MutOrigin, sa_org: ImmOrigin, sb_org: ImmOrigin,
+    sc_org: MutOrigin, sa_org: ImmOrigin,
 ](
     ab: Pointer[UInt8, a_org], bp: Pointer[UInt8, b_org], steps: Int,
     acc: Pointer[Float32, s_org], load: Bool,
-    mut side: _Side[sc_org, sa_org, sb_org], cu: Int, au: Int,
+    mut side: _Side[sc_org, sa_org], cu: Int, au: Int,
 ):
     """R x N accumulator tiles (tmm0-3) over `steps` K steps, resumed from
     `acc` when `load` and stored back to it (tile (r, n) 256 * (2r + n)
@@ -455,7 +416,7 @@ def _worker[
 ](
     c: Tile[_F16, c_org], a: Tile[_F16, a_org], b: Tile[_F16, b_org],
     wi: Int, gm: Int, wj: Int, gn: Int, steps_b: Int, steps_a: Int, group: Int,
-    buf: Pointer[UInt8, MutUntrackedOrigin], cu: Int, au: Int, bside: Bool,
+    buf: Pointer[UInt8, MutUntrackedOrigin], cu: Int, au: Int,
     ctrs: Pointer[Int64, MutUntrackedOrigin],
 ) -> Bool:
     """The work of grid cell (wi, wj): its columns of C, for its own rows and
@@ -473,32 +434,20 @@ def _worker[
     var k = a.cols
     var panel = steps_b * _STEP + _SKEW
     var ablk = steps_a * _STEP + _SKEW
-    var nbuf = 2 if bside else 1
     var bbuf = buf + 2 * ablk
-    var sc = (bbuf + nbuf * group * panel).unsafe_bitcast[Float32]()
+    var sc = (bbuf + group * panel).unsafe_bitcast[Float32]()
     var kc = 32 * steps_b
     var ka = 32 * steps_a
     # The accumulators of a whole group survive from one B chunk to the next.
     var keep = k > kc
-    var side = _Side(c, a, b, buf)
+    var side = _Side(c, a, buf)
     _amx_configure()
-    var bw = 0
-    side.set_b(j0, min(32 * group, j1 - j0), 0, min(kc, k), panel, bbuf)
     for jg in range(j0, j1, 32 * group):
         var cols = min(32 * group, j1 - jg)
         var tiles = ceildiv(cols, 32)
         for k0 in range(0, k, kc):
             var kreal = min(kc, k - k0)
-            side.finish_b()
-            var bp = bbuf + bw * group * panel
-            var more = k0 + kreal < k or jg + cols < j1
-            if more and bside:
-                bw = 1 - bw
-            var nb = bbuf + bw * group * panel
-            var nk = k0 + kreal if k0 + kreal < k else 0
-            var nj = jg if k0 + kreal < k else jg + cols
-            if more and bside:
-                side.set_b(nj, min(32 * group, j1 - nj), nk, min(kc, k - nk), panel, nb)
+            side.top = _split_b(b, jg, cols, k0, kreal, panel, bbuf, side.top)
             var aw = 0
             # Every group and B chunk hands out the rows anew. Rows whose
             # accumulators wait for the next chunk stay with their worker.
@@ -529,7 +478,7 @@ def _worker[
                         # With one K block two accumulator blocks take turns:
                         # one is rounded into C while the next fills.
                         var acc = sc + (t % 2) * 1024 if k <= ka else row_sc + t * 1024
-                        var pb = bp + t * panel + ((kk - k0) // 32) * _STEP
+                        var pb = bbuf + t * panel + ((kk - k0) // 32) * _STEP
                         if rows > 16 and w > 16:
                             _kernel[2, 2, True](ab.as_imm(), pb.as_imm(), steps, acc, kk > 0, side, cu, au)
                         elif rows > 16:
@@ -549,8 +498,6 @@ def _worker[
                                 _store_c(c, acc.as_imm(), i, jg + 32 * t, rows, w)
             side.finish_c()
             ctr = ctr + 8 * gm * gn
-            if more and not bside:
-                side.set_b(nj, min(32 * group, j1 - nj), nk, min(kc, k - nk), panel, nb)
     _amx_release()
     return not _special(side.top)
 
@@ -558,13 +505,12 @@ def _worker[
 def hilo_gemm_grid(
     mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16],
     gm: Int, gn: Int, steps_req: Int, sa_req: Int, group_req: Int,
-    cu: Int = 4, au: Int = 2, bside: Bool = False,
+    cu: Int = 4, au: Int = 2,
 ) -> Bool:
     """`f16_hilo_gemm` on a given grid of gm x gn workers, each packing B in
     chunks of `steps_req` 32-deep K steps by `group_req` 32-column panels and
     sweeping A in blocks of `sa_req` steps. `cu` and `au` are the C rows and
-    the split pieces done after each group of tile products; `bside` also
-    splits the next B group there, which needs a second B buffer."""
+    the split pieces of A done after each group of tile products."""
     comptime if not CompilationTarget.has_intel_amx():
         # The tile intrinsics cannot be selected without the feature.
         return False
@@ -576,7 +522,7 @@ def hilo_gemm_grid(
     var steps_a = min(sa_req, steps_b)
     var group = min(group_req, ceildiv(nb, gn))
     var blocks = ceildiv(mb, gm)
-    var per = 2 * (steps_a * _STEP + _SKEW) + (2 if bside else 1) * group * (steps_b * _STEP + _SKEW) + (
+    var per = 2 * (steps_a * _STEP + _SKEW) + group * (steps_b * _STEP + _SKEW) + (
         max(2, group) * 4096 if a.cols <= 32 * steps_b else blocks * group * 4096
     )
     # Page-aligned, and one page of gap between the workers.
@@ -595,11 +541,11 @@ def hilo_gemm_grid(
     var av = a.noalias_view()
     var bv = b.noalias_view()
 
-    def work(w: Int) {imm cv, imm av, imm bv, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm bside, imm ctrs}:
+    def work(w: Int) {imm cv, imm av, imm bv, imm gm, imm gn, imm steps_b, imm steps_a, imm group, imm base, imm per, imm bad, imm cu, imm au, imm ctrs}:
         var ok = _worker(
             cv, av, bv,
             w // gn, gm, w % gn, gn, steps_b, steps_a, group, base + w * per,
-            cu, au, bside, ctrs,
+            cu, au, ctrs,
         )
         (bad + 64 * w)[0] = 0 if ok else 1
 
@@ -666,8 +612,9 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     2^22 (random shapes against the old routes, separate processes: 1.5x
     warm, 1.3x right after an f32 300^3 call; 57x443x1437 1.58x, 48x500x500
     1.46x, 51x1540x1227 1.5x, 44x335x456 level).
-    On one core it takes smaller shapes (`_one_core_ok`), and from 230 rows
-    emptier tiles, narrower N and shorter K (`_tall_ok`). Any N from 256 with
+    On one core it takes smaller shapes (`_one_core_ok`), from 200 rows
+    emptier tiles, narrower N and shorter K (`_tall_ok`), and where N is a
+    multiple of 32 smaller products (`_aligned_ok`). Any N from 256 with
     K from 128 needs only half tiles 3/4 full (65x390x952 and 71x337x481
     1.4x, 65x259x4732 level).
 
@@ -677,7 +624,7 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     or K (502x249x41 0.70x)."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
         return True
-    if _tall_ok(m, n, k):
+    if _tall_ok(m, n, k) or _aligned_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -694,7 +641,7 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
 
 
 def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
-    """Shapes of 230 rows and more: enough row blocks to divide over the
+    """Shapes of 200 rows and more: enough row blocks to divide over the
     cores, so the tiles may be emptier, N narrower and K shorter. Emerald
     Rapids, against the FMA routes in one process, shapes the general rule
     leaves out: 4 cores, 44 random shapes 0.98-1.9x, median 1.2x
@@ -703,10 +650,18 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     an f32 300^3 call 1.2x; an f32 128^3 call right after one of these reads
     0.72-0.97x, a few microseconds, so K under 64 needs 2^23 (294x294x48
     gained 4%, less than its follower lost).
+    With the faster split of A and B, from 200 rows and 2^21 with tiles 65%
+    full (18 random shapes 0.97-1.39x, median 1.2x: 496x60x95 1.38x, 377x87x72
+    1.15x, 408x103x52 0.97x).
     Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), 251x21x1100
     0.80x, 408x24x434 0.86x, 1322x36x28 0.78x, 608x85x21 0.71x."""
     var work = m * n * k
-    if m < 230 or _half_tile_fill(m, n, k) < 57:
+    var fill = _half_tile_fill(m, n, k)
+    if m < 200 or fill < 57:
+        return False
+    if fill >= 65 and n >= 40 and k >= 48 and work >= (2 << 20):
+        return True
+    if m < 230:
         return False
     if n >= 48 and k >= 64 and m * n >= (1 << 14) and work >= (3 << 20):
         return True
@@ -724,15 +679,28 @@ def _half_tile_fill(m: Int, n: Int, k: Int) -> Int:
 
 
 def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
-    """Further shapes for one core, where no grid has to divide: from 32 rows
-    and 2^20, with tiles at least 3/4 full. Emerald Rapids, one-core build, in
-    one process with the FMA routes: 110 random shapes 1.0-2.2x, median 1.4x
-    (69x368x1133 2.2x, 128^3 1.86x, 56x126x176 1.35x, 377x87x72 1.37x); under
-    4096 elements of C it lost (38x78x1015 0.92x, 32x43 to 42x103 0.7-0.96x),
-    and so did emptier tiles (84x290x70 0.88x, 438x56x47 0.77x)."""
+    """Further shapes for one core, where no grid has to divide: from 2^19,
+    with tiles that may be little more than half full. Emerald Rapids, one-core
+    build, in one process with the FMA routes: 130 random shapes from 2^19 to
+    40M 1.0-2.0x, median 1.3x (139x179x103 1.95x, 57x226x84 1.8x, 524x87x46
+    1.6x, 60x96x92 1.4x). Level or behind: under 40 columns at the small end
+    (267x28x76 0.95x, 295x31x81 0.98x)."""
+    var work = m * n * k
     return (
-        m >= 32 and n >= 64 and k >= 48 and m * n >= 4096
-        and m * n * k >= (1 << 20) and _half_tile_fill(m, n, k) >= 75
+        m >= 28 and n >= 24 and k >= 28 and work >= (1 << 19)
+        and (n >= 40 or work >= (1 << 20)) and _half_tile_fill(m, n, k) >= 57
+    )
+
+
+def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Shapes below the general rule's size whose N is a multiple of 32, so
+    that a grid can split the columns without sharing lines of C. Emerald
+    Rapids, 4 cores, against the FMA routes in one process: 128^3 1.45x,
+    128x192x96 1.5x, 96x192x128 1.35x, 136x416x32 1.1x. Out: under 128 columns
+    (113x96x152 0.92x, 204x64x148 0.96x), 77x192x78 0.86x, 171x192x71 0.93x."""
+    return (
+        n % 32 == 0 and n >= 128 and m >= 48 and k >= 32
+        and m * n * k >= (3 << 19) and _half_tile_fill(m, n, k) >= 75
     )
 
 
