@@ -386,16 +386,18 @@ def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
         return 0
     if m > 8 and k <= 48 and n >= 4000:
         return 0
-    # From 32 rows the route this kernel takes over runs on tiles anyway.
-    if work < (1 << 19) and m < 32:
+    # From 32 rows and 2^15 multiply-adds the route this kernel takes over runs
+    # on tiles anyway.
+    if work < (1 << 19) and (m < 32 or work < (1 << 15)):
         if asks_again and amx_small_bf16_ok(m, n, k):
             if not amx_awake[RECORD=False](m, n, k):
                 return 0
         elif not amx_awake(m, n, k):
             return 0
-    # The time follows the size of B, whatever the rows: about 2 us for 2^15
-    # elements on one core. Under 3 * 2^14 four threads were slower than one.
-    var elems = n * k
+    # Up to 16 rows the time follows the size of B, whatever the rows: about
+    # 2 us for 2^15 elements on one core. Under 3 * 2^14 four threads were
+    # slower than one. Each further block of rows adds about half of that.
+    var elems = (n * k * (1 + _blocks(m))) // 2
     # At least 3 * 2^12 elements of B for each thread (measured on 4 cores).
     var cores = min(physical_cores(), elems // (3 << 12))
     if cores <= 1 or elems < (3 << 14):
