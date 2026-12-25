@@ -50,7 +50,8 @@ def run[dtype: DType]() raises:
     for k in ks:
         check[dtype](29, 47, k)
         check[dtype](101, 96, k)
-    # B past the L2: the next tile is fetched ahead, in both chunk sizes of K.
+    # B past the L2: the next tile is fetched ahead (or the next
+    # K chunk, where the cores split C), in both chunk sizes of K.
     check[dtype](31, 1003, 601)
     check[dtype](43, 1001, 603)
     print("  ", dtype, "OK")
