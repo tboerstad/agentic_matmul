@@ -1,9 +1,9 @@
 # Correctness of the copy-as-you-go tiles (matmul/packtile.mojo) in f32 and
-# f64: the kernel called directly on every row-block height and ragged column
+# f64: both entry points called directly on every row-block height and ragged column
 # tile, over one and several K chunks. Run from the repo root:
 # mojo -I . tests/test_packtile.mojo
 from matmul import Matrix
-from matmul.packtile import pack_tile_gemm
+from matmul.packtile import pack_tile_gemm, pack_tile_split_gemm
 from std.math import abs
 
 
@@ -27,13 +27,18 @@ def check[dtype: DType](m: Int, n: Int, k: Int) raises:
             for j in range(n):
                 want.data[i * n + j] += x * Float64(b[p, j])
     var tol = (1e-6 if dtype == DType.float32 else 1e-14) * Float64(k + 16)
-    var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
-    pack_tile_gemm(c, a, b)
-    for i in range(m * n):
-        # Written so that a NaN fails too.
-        if not (abs(Float64(c.data[i]) - want.data[i]) <= tol):
-            print("  M=", m, "N=", n, "K=", k, "at", i)
-            raise Error("mismatch")
+    # On the calling core, then split with 1, 2 and 4 bands of rows.
+    for way in range(4):
+        var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+        if way == 0:
+            pack_tile_gemm(c, a, b)
+        else:
+            pack_tile_split_gemm(c, a, b, 1 << (way - 1))
+        for i in range(m * n):
+            # Written so that a NaN fails too.
+            if not (abs(Float64(c.data[i]) - want.data[i]) <= tol):
+                print("  way", way, "M=", m, "N=", n, "K=", k, "at", i)
+                raise Error("mismatch")
 
 
 def run[dtype: DType]() raises:
@@ -45,6 +50,9 @@ def run[dtype: DType]() raises:
     for k in ks:
         check[dtype](29, 47, k)
         check[dtype](101, 96, k)
+    # B past the L2: the next tile is fetched ahead, in both chunk sizes of K.
+    check[dtype](31, 1003, 601)
+    check[dtype](43, 1001, 603)
     print("  ", dtype, "OK")
 
 

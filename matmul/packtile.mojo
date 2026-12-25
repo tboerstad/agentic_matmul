@@ -1,18 +1,24 @@
-"""Medium f32 and f64 products with a B inside the L2 (AVX-512).
+"""Medium f32 and f64 products, B copied as the tiles run (AVX-512).
 
-Reading such a B in place takes one short strided run per K step from the L2,
-which costs a tile a fifth of its speed, and a packing pass ahead of the tiles
+Reading a B past the L1 in place takes one short strided run per K step, which
+costs a tile a fifth of its speed, and a packing pass ahead of the tiles
 costs about as much on a few dozen rows. Here the first row block of each
 column tile reads B in place and stores what it loads, so the copy is written
 under the arithmetic. The row blocks below run on that copy, which stays in the
 L1: K is cut into chunks of at most `_KC` steps, 38 KB of a 3-vector tile.
+
+`pack_tile_gemm` runs on the calling core and `pack_tile_split_gemm` on all.
 """
 
-from matmul.cpu_cache import l2_cache_size
+from matmul.cpu_cache import l2_cache_size, physical_cores
+from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
+from matmul.rowstream import row_stream_ok
 from matmul.walktile import WalkPtr, _lane_mask, walk_block
 from matmul.workspace import Scratch
+from std.atomic import Atomic
 from std.math import ceildiv
+from std.memory import stack_allocation
 from std.sys import simd_width_of, size_of
 from std.sys.intrinsics import (
     PrefetchOptions,
@@ -27,23 +33,29 @@ comptime _MR = 9
 comptime _NV = 3
 # How many K steps ahead the first row block asks for B.
 comptime _AHEAD = 8
+# Bytes per core for the copy of a tile: 200 x 3 vectors, on whole pages.
+comptime _SLOT = 40960
+comptime _MAX_PIECES = 64
 
 
 @no_inline
-def _copy_tile[
-    dtype: DType, R: Int, V: Int, MASK: Bool, ACC: Bool
+def _pack_tile[
+    dtype: DType, R: Int, V: Int, MASK: Bool, ACC: Bool, COPY: Bool
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
     b: WalkPtr[dtype], ldb: Int,
     k: Int, tail: Int, copy: WalkPtr[dtype],
 ):
-    """`_walk_tile` (walktile.mojo) that also writes the tile's K x V vectors
-    of B to `copy`, the last vector zero padded under MASK."""
+    """`_walk_tile` (walktile.mojo) with a second job. Under COPY it reads B in
+    place, rows `ldb` apart, and writes the tile's K x V vectors to `copy`, the
+    last vector zero padded under MASK. Otherwise it reads the copy and fetches
+    the K x V vectors at `b`, the next tile's, into the L2."""
     comptime W = simd_width_of[dtype]()
     comptime GROUPS = (R + 2) // 3
     comptime Vec = SIMD[dtype, W]
-    comptime HINT = PrefetchOptions().for_read().high_locality().to_data_cache()
+    comptime NEAR = PrefetchOptions().for_read().high_locality().to_data_cache()
+    comptime FAR = PrefetchOptions().for_read().medium_locality().to_data_cache()
     var mask = _lane_mask[W](tail)
     var acc = Array[Vec, R * V](fill=Vec(0))
     comptime if ACC:
@@ -62,13 +74,18 @@ def _copy_tile[
     for _ in range(k):
         var bv = Array[Vec, V](uninitialized=True)
         comptime for v in range(V):
-            comptime if MASK and v == V - 1:
-                bv[v] = masked_load[W](bp + v * W, mask, Vec(0))
+            comptime if not COPY:
+                bv[v] = (to + v * W).unsafe_load[width=W]()
+                prefetch[FAR](bp + v * W)
             else:
-                bv[v] = (bp + v * W).unsafe_load[width=W]()
-            (to + v * W).unsafe_store(bv[v])
-            prefetch[HINT](bp + (_AHEAD * ldb + v * W))
-        prefetch[HINT](bp + (_AHEAD * ldb + V * W - 1))
+                comptime if MASK and v == V - 1:
+                    bv[v] = masked_load[W](bp + v * W, mask, Vec(0))
+                else:
+                    bv[v] = (bp + v * W).unsafe_load[width=W]()
+                (to + v * W).unsafe_store(bv[v])
+                prefetch[NEAR](bp + (_AHEAD * ldb + v * W))
+        comptime if COPY:
+            prefetch[NEAR](bp + (_AHEAD * ldb + V * W - 1))
         comptime for r in range(R):
             var x = Vec((ap[r // 3] + (r % 3) * lda)[unsafe_offset=0])
             comptime for v in range(V):
@@ -93,9 +110,10 @@ def _column_tile[
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
     b: WalkPtr[dtype], ldb: Int,
-    m: Int, k: Int, tail: Int, copy: WalkPtr[dtype],
+    m: Int, k: Int, tail: Int, copy: WalkPtr[dtype], fetch: Bool,
 ):
-    """One column tile of V vectors over all M rows and K steps."""
+    """One column tile of V vectors over all M rows and K steps. Under `fetch`
+    the last row block brings the next tile's columns of B closer."""
     comptime W = simd_width_of[dtype]()
     var blocks = ceildiv(m, _MR)
     var base = m // blocks
@@ -105,21 +123,27 @@ def _column_tile[
         var rows = base + (1 if x < extra else 0)
         var ct = c + i * ldc
         var at = a + i * lda
-        if x == 0:
-            comptime for r in range(1, _MR + 1):
-                if rows == r:
-                    if tail == W:
-                        _copy_tile[dtype, r, V, False, ACC](
-                            ct, ldc, at, lda, b, ldb, k, tail, copy
-                        )
-                    else:
-                        _copy_tile[dtype, r, V, True, ACC](
-                            ct, ldc, at, lda, b, ldb, k, tail, copy
-                        )
-        else:
+        if x > 0 and not (fetch and x == blocks - 1):
             walk_block[dtype, _MR, V, ACC](
                 ct, ldc, at, lda, copy, V * W, k, rows, tail
             )
+        else:
+            comptime for r in range(1, _MR + 1):
+                if rows == r:
+                    @always_inline
+                    def run[COPY: Bool](from_b: WalkPtr[dtype]) {imm}:
+                        if tail == W:
+                            _pack_tile[dtype, r, V, False, ACC, COPY](
+                                ct, ldc, at, lda, from_b, ldb, k, tail, copy
+                            )
+                        else:
+                            _pack_tile[dtype, r, V, True, ACC, COPY](
+                                ct, ldc, at, lda, from_b, ldb, k, tail, copy
+                            )
+                    if x == 0:
+                        run[True](b)
+                    else:
+                        run[False](b + ((V - 1) * W + tail))
         i += rows
 
 
@@ -130,8 +154,17 @@ def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     up to 1.2-1.3x (f64 34x207x260, 103x135x412, 32x1500x100 1.16x; f32
     49x95x301, 90x90x292).
 
+    A B past the L2, with the next tile's columns fetched ahead, gains at 28 to
+    63 rows: mean 1.07x in f64 and f32 on a grid of 250 to 3000 columns and K of
+    500 to 2000 (f64 33x722x1907 1.14x, 33x1500x1000 1.22x, f32 45x250x2000
+    1.29x), and about as much out to 16000 columns or a K of 12000. From 70 rows
+    `colband_gemm` is level. Past 12 L2s of B it lost at times (f32 28x8000x1500
+    0.75x), and so did f64 under 33 rows with a wide N (28x3000x1000 0.87x),
+    under 40 rows where the rows of B are a multiple of 4 KB apart
+    (33x1024x1000 0.91x) and at 60 rows past 3000 columns (60x6001x500 0.91x).
+
     What lost and stays out: under 20 rows, where the copy serves too few row
-    blocks (15x1000x400 0.84x in f64); a B past 0.7 of the L2, or half of it
+    blocks (15x1000x400 0.84x in f64); a B of half the L2 or more
     over 100 rows of f64 (130x732x204 0.93x); a K under 200 on most N under 400
     to 500 columns, where B is near the L1 (f64 36x60x90 0.96x); and f32 on whole
     vectors of columns with a short K (27x400x140 0.95x)."""
@@ -140,7 +173,16 @@ def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return False
     var b_bytes = n * k * size_of[Scalar[dtype]]()
     if 10 * b_bytes > 7 * l2_cache_size():
-        return False
+        if m < 28 or m > 63 or n < 250 or k < 500:
+            return False
+        if b_bytes > 12 * l2_cache_size():
+            return False
+        comptime if dtype == DType.float64:
+            if m < 40 and (n % 512 == 0 or (m < 33 and n > 1000)):
+                return False
+            return m < 54 or n <= 3000
+        else:
+            return True
     comptime if dtype == DType.float64:
         if m > 100 and 2 * b_bytes > l2_cache_size():
             return False
@@ -159,20 +201,71 @@ def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return k >= (200 if n < 500 else 90)
 
 
-def pack_tile_gemm[
+def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
+    """How many bands to cut the rows into for `pack_tile_split_gemm` on 4
+    cores, or 0 to leave the shape to the other kernels.
+
+    Granite Rapids VM, separate processes in turns. Bands of rows win where N is
+    narrow, and one band where M is: over fewer than about 12 rows per core the
+    copy serves too few row blocks. In a loop f64 / f32 200x200x200 1.09x /
+    1.12x, 103x135x412 1.2x / 1.14x, 392x183x331 1.10x / 1.20x, and in f64
+    39x1324x192 1.24x and 22x542x738 1.5x. Over 55-70 random shapes each: 1.13x
+    (f64) and 1.09x (f32) in a loop, 1.12x and 1.2x right after an f32 300^3
+    call, 1.08x and 1.10x after a 2 ms pause.
+
+    What was level or lost and stays out: more than about 800 columns from 64
+    rows (f64 400x1000x700 0.83x); f64 on 44-63 rows with 700-1800 columns (level
+    in a loop, 53x864x271 0.88x after a pause) or with a narrow N under 2^21
+    multiply-adds (55x120x200 0.88x); f32 under 90 rows with up to 300 columns
+    (51x199x134, 83x163x144 0.93x) or 80 with more; and a K past 700
+    to 1000 (f32 1000x1000x1500 0.95x). Other core counts are unmeasured."""
+    if (
+        physical_cores() != 4
+        or k < 100 or k > 1000
+        or n < 72
+        or m < 18 or m > 1600
+        or row_stream_ok[dtype](m, n, k)
+    ):
+        return 0
+    comptime if dtype == DType.float64:
+        if m < 64:
+            if m >= 44 and 700 <= n < 1800:
+                return 0
+            if n >= 300:
+                if m < 24:
+                    return 1 if k >= (250 if n < 1000 else 140) else 0
+                return 1 if k >= 140 or (m >= 38 and n >= 420) else 0
+            return 2 if m >= 45 and n >= 110 and m * n * k >= (1 << 21) else 0
+        if n <= 330:
+            if n < 100 and m < 150:
+                return 0
+            if m >= 80:
+                return 4 if k <= (700 if m <= 600 else 400) else 0
+            return 2 if k <= 700 else 0
+        return 2 if m <= 130 and n <= 800 and k <= 540 else 0
+    else:
+        if n <= 300:
+            if m < 90:
+                return 0
+            return 4 if k <= (1000 if m <= 600 else 500) else 0
+        if m >= 80 and n <= (750 if m < 700 else 420):
+            return 4 if k <= 700 else 0
+        return 4 if 150 <= m < 300 and n <= 1100 and k <= 700 else 0
+
+
+def _sweep[
     dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """C = A * B on the calling core."""
+](
+    c: WalkPtr[dtype], ldc: Int,
+    a: WalkPtr[dtype], lda: Int,
+    b: WalkPtr[dtype], ldb: Int,
+    m: Int, n: Int, k: Int, copy: WalkPtr[dtype], kc_max: Int = _KC,
+    fetch: Bool = False,
+):
+    """C = A * B on one core in chunks of up to `kc_max` K steps (at most `_KC`),
+    with room for `_KC` x `_NV` vectors at `copy`."""
     comptime W = simd_width_of[dtype]()
-    var cp = WalkPtr[dtype](unsafe_from_address=Int(c.data.unsafe_ptr()))
-    var ap = WalkPtr[dtype](unsafe_from_address=Int(a.data.unsafe_ptr()))
-    var bp = WalkPtr[dtype](unsafe_from_address=Int(b.data.unsafe_ptr()))
-    var m = a.rows
-    var n = c.cols
-    var k = a.cols
-    var kc = ceildiv(k, ceildiv(k, _KC))
-    var scratch = Scratch(kc * _NV * 64)
-    var copy = WalkPtr[dtype](unsafe_from_address=Int(scratch.ptr))
+    var kc = ceildiv(k, ceildiv(k, kc_max))
     var vecs = ceildiv(n, W)
     var tiles = ceildiv(vecs, _NV)
     var width = vecs // tiles
@@ -188,12 +281,86 @@ def pack_tile_gemm[
                 if tv == v:
                     if p0 == 0:
                         _column_tile[dtype, v, False](
-                            cp + j, n, ap, k, bp + j, n, m, kw, tail, copy
+                            c + j, ldc, a, lda, b + j, ldb, m, kw, tail, copy, fetch
                         )
                     else:
                         _column_tile[dtype, v, True](
-                            cp + j, n, ap + p0, k, bp + (p0 * n + j), n, m, kw,
-                            tail, copy,
+                            c + j, ldc, a + p0, lda, b + (p0 * ldb + j), ldb, m,
+                            kw, tail, copy, fetch,
                         )
             j += cols
+
+
+@always_inline
+def _ptr[dtype: DType](m: Matrix[dtype]) -> WalkPtr[dtype]:
+    return WalkPtr[dtype](unsafe_from_address=Int(m.data.unsafe_ptr()))
+
+
+def pack_tile_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B on the calling core. A B past the L2 is fetched one tile ahead,
+    and few rows take a shorter K chunk, which leaves the copy more of the L1."""
+    var scratch = Scratch(_SLOT)
+    var copy = WalkPtr[dtype](unsafe_from_address=Int(scratch.ptr))
+    var far = 10 * c.cols * a.cols * size_of[Scalar[dtype]]() > 7 * l2_cache_size()
+    _sweep[dtype](
+        _ptr(c), c.cols, _ptr(a), a.cols, _ptr(b), b.cols, a.rows, c.cols,
+        a.cols, copy, 120 if a.rows <= 32 and far else _KC, far,
+    )
+    scratch.release()
+
+
+def pack_tile_split_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], row_bands: Int):
+    """C = A * B over the cores. Each core owns a piece of C: one of `row_bands`
+    bands of rows, cut into bands of whole vectors of columns. It takes the
+    piece's column tiles one by one from a shared cursor, each over all of K,
+    and copies the tile's B into its own L1. A core that runs out takes tiles
+    from the other pieces, so a slow core holds the call up by one tile at most.
+    The result doesn't depend on who runs a tile."""
+    comptime W = simd_width_of[dtype]()
+    var cp = _ptr(c)
+    var ap = _ptr(a)
+    var bp = _ptr(b)
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var vecs = ceildiv(n, W)
+    var rb = min(row_bands, m, _MAX_PIECES)
+    var cb = max(1, min(physical_cores() // rb, vecs))
+    var pieces = rb * cb
+    var scratch = Scratch(pieces * _SLOT)
+    var copies = Int(scratch.ptr)
+    # One cursor per piece, each on its own cache line.
+    var cells = stack_allocation[_MAX_PIECES * 8, Int64, alignment=64]()
+    for t in range(pieces):
+        cells[t * 8] = 0
+    var cursors = cells.unsafe_bitcast[Atomic[Int64]]()
+
+    def work(me: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm vecs, imm rb, imm cb, imm pieces, imm copies, imm cursors}:
+        var copy = WalkPtr[dtype](unsafe_from_address=copies + me * _SLOT)
+        for s in range(pieces):
+            var t = (me + s) % pieces
+            var i0 = m * (t // cb) // rb
+            var rows = m * (t // cb + 1) // rb - i0
+            var v0 = vecs * (t % cb) // cb
+            var v1 = vecs * (t % cb + 1) // cb
+            var tiles = ceildiv(v1 - v0, _NV)
+            var width = (v1 - v0) // tiles
+            var more = v1 - v0 - width * tiles
+            var cursor = cursors + t * 8
+            while Int(cursor[].load()) < tiles:
+                var y = Int(cursor[].fetch_add(1))
+                if y >= tiles:
+                    break
+                var tv = width + (1 if y < more else 0)
+                var j = (v0 + y * width + min(y, more)) * W
+                _sweep[dtype](
+                    cp + (i0 * n + j), n, ap + i0 * k, k, bp + j, n, rows,
+                    min(tv * W, n - j), k, copy,
+                )
+
+    fork_join(work, pieces)
     scratch.release()
