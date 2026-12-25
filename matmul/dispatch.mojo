@@ -270,6 +270,35 @@ def _one_core_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     )
 
 
+def _one_core_band_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether `colband_gemm` with 6 x 4-vector tiles and 512-deep K chunks
+    beats the other f32 and f64 kernels on one core. It packs B a tile at a time
+    under the first row block's FMAs, so the misses on B overlap the
+    arithmetic, and reads A in place. Granite Rapids VM, separate processes in
+    turns.
+
+    f64: 40 to 300 rows, N from 300 (600 under 45 rows) and K from 200 read
+    1.02-1.2x (69x368x1133 1.05x, 64x500x1000 1.11x, 100x1500x300 1.17x). f32
+    gains 1.02-1.2x from 640 columns, or 300 if they fill whole vectors: a
+    ragged last panel runs on a copy, which costs most on a narrow N (69x200x500
+    0.82x). From 33 rows a wide N and a deep K left the other kernels at half
+    speed (33x6000x2048 1.7x). Up to 32 rows the row stream wins, past 300 rows
+    the packed kernels are level, and so they are on a B of about 90 MB in f64
+    (96x11008x2048 0.94x)."""
+    comptime W = simd_width_of[dtype]()
+    comptime F64 = dtype == DType.float64
+    if m < 33 or m > 300 or k < 200 or n < 300:
+        return False
+    if n * k * size_of[Scalar[dtype]]() > (24 if F64 else 48) * l2_cache_size():
+        return False
+    if m < 40:
+        return n >= 4000 and k >= 900
+    comptime if F64:
+        return m >= 45 or n >= 600
+    else:
+        return n >= 1400 or (m >= 45 and (n >= 640 or n % W == 0))
+
+
 @always_inline
 def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
     """f64 with 65 to 300 rows, 65 to 256 columns and a B that every core can
@@ -1351,6 +1380,8 @@ def matmul_dispatch[
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
+        M in 33..300, one core   colband_gemm  f32/f64 on AVX-512, B near or past
+                                               the L2 (`_one_core_band_ok`)
         M in 65..300, N 65..256  nopack_gemm   f64 on AVX-512, B in the L2: rows
                                                split (`_row_split_ok`)
         small box  M>=N, B fits L2 _small_box  no-pack (square-ish machinery
@@ -1439,6 +1470,15 @@ def matmul_dispatch[
                 small_gemm(c, a, b)
             else:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            return
+        # Medium M on one core, B packed under the first row block's FMAs.
+        if (
+            not on_amx
+            and m >= 33
+            and physical_cores() == 1
+            and _one_core_band_ok[dtype](m, n, k)
+        ):
+            colband_gemm[dtype, 6, 4, 4](c, a, b, 512)
             return
         # A narrow N and a deep K under few rows: K split over the cores while
         # the pool is warm and no other thread is in such a call
