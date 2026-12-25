@@ -54,6 +54,7 @@ from matmul.amx import (
     amx_prepacked_tile_elems,
     amx_usable,
 )
+from matmul.bf16few import bf16_few_try
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.dispatch import matmul_dispatch
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
@@ -235,6 +236,12 @@ def matmul_prepacked[
     # The row split of narrow products, on the same terms as in
     # `matmul_dispatch`, over the packed B.
     comptime if dtype == _BF16:
+        # 2 to 16 rows (matmul/bf16few.mojo).
+        if m >= 2 and m <= 16 and k >= 16 and bf16_few_try(
+            rebind[Matrix[_BF16]](c), rebind[Matrix[_BF16]](a), rebind[Matrix[_BF16]](pb.stub),
+            Int(pb.buf), pb.tile_elems,
+        ):
+            return
         if bf16_loop_gemm(
             rebind[Matrix[_BF16]](c), rebind[Matrix[_BF16]](a), rebind[Matrix[_BF16]](pb.stub),
             Int(pb.buf), pb.tile_elems * 2,

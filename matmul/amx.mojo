@@ -463,6 +463,12 @@ def amx_loop(workers: Int) -> Bool:
     return now - slots[LOOP_AMX_END] < _AMX_AWAKE_TICKS and pool_ready(workers)
 
 
+def amx_one_caller() -> Bool:
+    """Whether no second thread was seen in `amx_loop` lately, for a caller that
+    has just asked it."""
+    return _ticks_and_core()[0] - loop_slots()[LOOP_OTHER] >= _AMX_AWAKE_TICKS
+
+
 def amx_threads_done(threads: Int):
     """After an AMX call on `threads` threads, on the caller, for `amx_recent`.
     `amx_loop` only counts calls on several: one thread leaves the tile units
@@ -2764,6 +2770,20 @@ def amx_bf16_gemm[
                     c, a, b, _AMX_KFUSE_KC, _AMX_KFUSE_GROUP, 64, 0,
                     _AMX_PIECE_STEPS, 1,
                 )
+                return
+        # On one core, up to 48 rows over a K past 3072: all of K in one
+        # block, so the L1 ring (`_amx_ring_steps`, `_amx_tall_tile`) serves
+        # these shapes too (Emerald Rapids, single-core build, 24 shapes in
+        # loops 1.25x: 18x85x7562 1.8x, 32x68x5121 1.64x, 19x1364x8973 1.6x,
+        # 48x128x6000 1.23x, 42x1122x7390 level, 38x469x4010 0.91x).
+        comptime if dtype == DType.bfloat16:
+            if (
+                pre == 0
+                and a.rows <= 48
+                and g[0] < a.cols
+                and physical_cores() == 1
+            ):
+                amx_bf16_gemm_geo(c, a, b, a.cols, 1, 64)
                 return
         var nt = g[4]
         # On one core, bf16 at 49-191 rows with N from 256 and K 800-1099

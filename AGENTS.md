@@ -78,7 +78,8 @@ The code targets Mojo 1.4.0 (it was ported from 1.0.0b3 in December 2026).
   (all f64 dispatch branches and edge cases) and
   `mojo -I . tests/test_dtypes.mojo` (f32/bf16 routes, incl. AMX shapes), and
   `mojo -I . tests/test_hilo.mojo` for the f16 kernel on bf16 AMX tiles, and
-  `mojo -I . tests/test_bf16rows.mojo` for the bf16 row-split kernel
+  `mojo -I . tests/test_bf16rows.mojo` and `mojo -I . tests/test_bf16few.mojo`
+  for the bf16 row-split and few-row kernels
 
 ## Judging a perf change (read before you claim a win or a loss)
 
