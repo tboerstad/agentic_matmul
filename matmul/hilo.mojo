@@ -665,7 +665,9 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     From 42 to 59 rows, two row blocks, it needs N from 256, K from 128 and
     2^22 (random shapes against the old routes, separate processes: 1.5x
     warm, 1.3x right after an f32 300^3 call; 57x443x1437 1.58x, 48x500x500
-    1.46x, 51x1540x1227 1.5x, 44x335x456 level).
+    1.46x, 51x1540x1227 1.5x, 44x335x456 level). From 700 columns a K from 48
+    will do (12 random shapes 0.95-1.4x, geometric mean 1.13x: 53x1118x90 1.4x,
+    47x927x111 1.26x, 47x2732x117 level).
     On one core it takes smaller shapes (`_one_core_ok`), from 200 rows
     emptier tiles, narrower N and shorter K (`_tall_ok`), and where N is a
     multiple of 32 smaller products (`_aligned_ok`). 24 rows are enough for a
@@ -674,18 +676,20 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     1.4x, 65x259x4732 level).
 
     Out of the general rule: under 3 * 2^20, under 2^14 elements of C
-    (128x76x913 and 76x180x3471 level: three or four blocks do not divide over
-    the cores), under 42 rows or 48 columns (102x37x1336 0.75x) or K."""
+    unless `_small_c_ok` takes them, under 42 rows or 48 columns
+    (102x37x1336 0.75x) or K."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
         return True
     if _tall_ok(m, n, k) or _narrow_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
+        return True
+    if _small_c_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
     if m < 60:
         return (
-            m >= 42 and n >= 256 and k >= 128 and m * n * k >= (1 << 22)
-            and _half_tile_fill(m, n, k) >= 75
+            m >= 42 and n >= 256 and m * n * k >= (1 << 22)
+            and (k >= 128 or n >= 700) and _half_tile_fill(m, n, k) >= 75
         )
     if n >= 256 and k >= 128 and _half_tile_fill(m, n, k) >= 75:
         return True
@@ -731,6 +735,20 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
         return True
     return m >= 600 and work >= (1 << 23) and (
         (n >= 19 and k >= 128) or (n >= 64 and k >= 28)
+    )
+
+
+def _small_c_ok(m: Int, n: Int, k: Int) -> Bool:
+    """49 rows and more over 80 and more columns with under 2^14 elements of C
+    and a deep K. Emerald Rapids, 4 cores, separate processes against the FMA
+    routes: 26 random shapes in loops 1.0-1.6x, geometric mean 1.25x
+    (51x122x1082 1.6x, 62x201x1166 1.6x, 73x129x629 1.4x, 60x192x976 level),
+    right after an f32 300^3 call the same, 4 ms apart level. Out: up to 48
+    rows (47x86x997 0.66x), and smaller products (54x248x183 0.89x,
+    50x51x491 0.79x). More cores are unmeasured."""
+    return (
+        physical_cores() <= 4 and m >= 49 and n >= 80 and m * n < (1 << 14) and k >= 250 and m * n * k >= (3 << 20)
+        and _half_tile_fill(m, n, k) >= 60
     )
 
 
