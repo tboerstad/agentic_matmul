@@ -81,10 +81,15 @@ def _workspace_slow(huge: Bool) raises -> Pointer[_Workspace, MutUntrackedOrigin
     return ws
 
 
+# The address in a `Scratch` of 0 bytes.
+comptime _NO_BYTES = 64
+
+
 struct Scratch:
     """A 64-byte-aligned scratch region for the duration of one GEMM call.
     `release()` hands it back (or frees it when it was a private allocation:
-    the workspace was busy, or the request was above `_MAX_KEPT_BYTES`)."""
+    the workspace was busy, or the request was above `_MAX_KEPT_BYTES`).
+    With 0 bytes it takes nothing, and `ptr` must not be read."""
 
     var ptr: Pointer[UInt8, MutUntrackedOrigin]
     var shared: Bool
@@ -94,6 +99,9 @@ struct Scratch:
     def __init__(out self, bytes: Int, huge: Bool = False):
         self.shared = False
         self.huge = huge
+        if bytes == 0:
+            self.ptr = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=_NO_BYTES)
+            return
         if bytes <= _MAX_KEPT_BYTES:
             try:
                 var ws = _workspace(huge)
@@ -127,6 +135,8 @@ struct Scratch:
         self.ptr = unsafe_alloc[UInt8](bytes, alignment=64)
 
     def release(self):
+        if Int(self.ptr) == _NO_BYTES:
+            return
         if self.shared:
             try:
                 _workspace(self.huge)[].busy[].store(0)

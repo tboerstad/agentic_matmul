@@ -40,7 +40,7 @@ def same(c: Matrix[BF], want: Matrix[BF], what: String) raises:
 
 
 def check(m: Int, n: Int, k: Int) raises:
-    """Every split on 1 to 4 threads, B packed in the call and before it, and
+    """Every split on 1 to 4 threads, K whole and in pieces, B packed in the call and before it, and
     the dispatch."""
     var a = Matrix[BF](m, k)
     var b = Matrix[BF](k, n)
@@ -51,10 +51,11 @@ def check(m: Int, n: Int, k: Int) raises:
     for w in [1, 2, 3, 4]:
         for split_k in [False, True]:
             var c = Matrix[BF](m, n, fill=nan[BF]())
-            bf16_few_gemm(c, a, b, w, split_k)
+            # K in pieces of 1 and 2 steps too.
+            bf16_few_gemm(c, a, b, w, split_k, piece=w % 3)
             same(c, want, String("K=", k, " threads=", w, " split_k=", split_k))
             var c2 = Matrix[BF](m, n, fill=nan[BF]())
-            bf16_few_gemm(c2, a, pb.stub, w, split_k, Int(pb.buf), pb.tile_elems)
+            bf16_few_gemm(c2, a, pb.stub, w, split_k, Int(pb.buf), pb.tile_elems, (w + 1) % 3)
             same(c2, want, String("prepacked K=", k, " threads=", w, " split_k=", split_k))
     # Often enough for the dispatch to find the tile unit awake.
     var c3 = Matrix[BF](m, n, fill=nan[BF]())
@@ -108,6 +109,8 @@ def main() raises:
     # Deep and narrow, where the dispatch splits K.
     check(9, 20, 5001)
     check(13, 100, 3100)
+    # K in pieces of 32 steps.
+    check(18, 201, 3601)
     for v in [inf[BF](), -inf[BF](), nan[BF]()]:
         check_special(v)
     print("  inf and NaN | OK")
