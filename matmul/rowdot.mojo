@@ -1,12 +1,13 @@
 """Matrix times a few vectors (N = 1..4): dot products along A's rows."""
 
-from matmul.fork_join import fork_join
+from matmul.fork_join import fork_join, pool_is_warm
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
 from std.collections import Array
 from std.math import ceildiv
-from std.sys import num_physical_cores, simd_width_of, size_of
+from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
+from std.sys.intrinsics import masked_load
 
 
 comptime ROWDOT_MAX_N = 4
@@ -17,6 +18,14 @@ def _acc_dtype[dtype: DType]() -> DType:
     """f64 accumulates in f64, everything else in f32 (bf16 and f16 widen
     on load, and an f32 sum keeps a long dot product accurate)."""
     return DType.float64 if dtype == DType.float64 else DType.float32
+
+
+@always_inline
+def _lanes[W: Int]() -> SIMD[DType.int32, W]:
+    var v = SIMD[DType.int32, W](0)
+    comptime for i in range(W):
+        v[i] = Int32(i)
+    return v
 
 
 @always_inline
@@ -57,6 +66,23 @@ def _rowdot_rows[
                     comptime q = (r * NC + j) * U + u
                     acc[q] = x.fma(bv[j], acc[q])
         p += STEP
+    # The rest of K, one vector at a time and the last one masked. A scalar
+    # loop over up to 31 steps took longer than the vectors before it
+    # (614x2x52 7x, 1192x2x26 14x behind the 12x1 tile).
+    comptime if CompilationTarget.has_avx512f():
+        var u = 0
+        while p < k:
+            var mask = _lanes[W]().lt(SIMD[DType.int32, W](Int32(k - p)))
+            var bv = Array[SIMD[ACC, W], NC](fill=SIMD[ACC, W](0))
+            comptime for j in range(NC):
+                bv[j] = masked_load[W](bt + j * bs + p, mask, SIMD[dtype, W](0)).cast[ACC]()
+            comptime for r in range(R):
+                var x = masked_load[W](a.addr(i0 + r, 0) + p, mask, SIMD[dtype, W](0)).cast[ACC]()
+                comptime for j in range(NC):
+                    comptime q = (r * NC + j) * U
+                    acc[q + u] = x.fma(bv[j], acc[q + u])
+            u = (u + 1) % U
+            p += W
     comptime for r in range(R):
         var ar = a.addr(i0 + r, 0)
         var cr = c.addr(i0 + r, 0)
@@ -89,8 +115,14 @@ def _rowdot_run[
     # 128K at N = 3 and 4, where each A load feeds more FMAs and the work
     # runs faster per multiply-add (32x4x1024 2.5x faster on one core than
     # on two; 128x2x700 1.5x faster on two than on one).
-    comptime PER = 65536 if NC <= 2 else 131072
+    # f16 and bf16 widen every load, so half of that is enough for them, but
+    # only while the pool is up.
+    comptime HALF = size_of[Scalar[dtype]]() == 2
+    comptime PER = (32768 if HALF else 65536) if NC <= 2 else (49152 if HALF else 131072)
     var nw = max(1, min(num_physical_cores(), (m * k * NC) // PER, groups))
+    comptime if HALF:
+        if nw > 1 and m * k * NC < (1 << 18) and not pool_is_warm():
+            nw = 1
 
     def worker(wid: Int) {imm c_view, imm a_view, imm bt, imm bs, imm m, imm groups, imm nw}:
         var g0 = (wid * groups) // nw
@@ -100,8 +132,9 @@ def _rowdot_run[
             if i0 + R <= m:
                 _rowdot_rows[R=R, NC=NC, U=U](c_view, a_view, bt, bs, i0)
             else:
-                for i in range(i0, m):
-                    _rowdot_rows[R=1, NC=NC, U=U](c_view, a_view, bt, bs, i)
+                comptime for r in range(1, R):
+                    if m - i0 == r:
+                        _rowdot_rows[R=r, NC=NC, U=U](c_view, a_view, bt, bs, i0)
 
     if nw == 1:
         worker(0)
