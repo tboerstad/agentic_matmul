@@ -520,6 +520,31 @@ def bf16_short_ok(m: Int, n: Int, k: Int) -> Bool:
     return m * n * k >= 20000 + 1000 * (ceildiv(m, 16) * ceildiv(n, 16))
 
 
+def bf16_short_sweep_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The products with K from 8 to 15 and a C smaller than `amx_shape_ok` asks
+    for, that the main sweep (`amx_bf16_gemm`) still runs faster than AVX-512
+    and than `bf16_rows_gemm`. Under 2^20 the caller also asks whether the tile
+    unit is awake (90x700x9 0.83x when calls are 60 ms apart).
+
+    Emerald Rapids, one core, 25 random shapes with 20000 elements of C and
+    more, in loops against the faster of those two: 1.0-2.0x (63x1905x12 2.0x,
+    149x792x12 1.6x, 1348x163x11 1.5x, 27x712x13 level). Out: a smaller C
+    (0.8-1.0x), fewer than 96 columns (506x84x15 0.92x) and nearly empty tiles
+    (18x1300x9 0.89x, 20x1100x8 0.91x).
+
+    On four cores AVX-512 uses all of them from 2^19 and leads up to 2^21
+    (229x471x10 0.66x). From there the sweep reads 1.3-1.8x in loops
+    (382x467x13 1.8x, 1235x225x11 1.3x) and 1.0-2.2x with calls 60 ms apart
+    (16 shapes, geometric mean 1.6x), also where it stays on one thread. More
+    than four cores are unmeasured."""
+    if k < 8 or k > 15 or m < 17 or n < 32 or m * n < 20000 or amx_shape_ok(m, n, k):
+        return False
+    var work = m * n * k
+    if work >= (1 << 19) and physical_cores() > 1:
+        return work >= (1 << 21) and m >= 128 and physical_cores() <= 4
+    return n >= 96 and work >= 20000 + 1250 * (ceildiv(m, 16) * ceildiv(n, 16))
+
+
 def bf16_small_ok(m: Int, n: Int, k: Int) -> Bool:
     """The products on tiles that one thread of `bf16_rows_gemm` runs faster than
     one of the main sweep, besides those of `bf16_rows_ok`. Emerald Rapids, 60
@@ -530,7 +555,7 @@ def bf16_small_ok(m: Int, n: Int, k: Int) -> Bool:
     N or a longer K (562x13x218 0.91x, 739x29x197 0.87x), from 2^20 also 33 to
     48 columns (512x36x96 0.87x, 470x43x96 0.77x)."""
     if k < 16:
-        return bf16_short_ok(m, n, k)
+        return bf16_short_ok(m, n, k) and not bf16_short_sweep_ok(m, n, k)
     if m < 17 or n > 420:
         return False
     if k <= 32:
@@ -616,7 +641,9 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
     var least = (1 << 17) if k < 16 else (1 << 18)
     if pre != 0:
         least = 1 << 19
-    if work < least or work > ((1 << 22) if k < 16 else (1 << 21)):
+    # Past 2^21 the main sweep leads at K under 16, apart from a narrow C.
+    var most = (1 << 22) if k < 16 and not bf16_short_sweep_ok(m, n, k) else (1 << 21)
+    if work < least or work > most:
         return False
     var workers = min(physical_cores(), 4)
     if workers < 2:
