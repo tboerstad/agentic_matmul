@@ -309,6 +309,71 @@ def _one_core_band_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 
 @always_inline
+def _tiny_split[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], mnk: Int) -> Bool:
+    """Run a small f32/f64 product that would stay on one core on all of them,
+    if its shape gains from that and the pool is up. Returns whether it ran the
+    product.
+    The test on `mnk` keeps the tiniest products free of a function call."""
+    if mnk < (1 << 12):
+        return False
+    return _tiny_split_try[dtype](c, a, b)
+
+
+@no_inline
+def _tiny_split_try[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
+    """See `_tiny_split`. Work is counted in vectors of C times K + 6, the 6
+    for the loads and stores of C. Measured on Granite Rapids with 4 cores on
+    random products of 2^12.5 to 2^19.5 multiply-adds, against one core.
+
+    Rows are split from 12000 units of work with 16 rows or more, from 16000
+    with 12-15 (a band is then 3 rows) and from 8000 with 300 or more, where C
+    is long and N is short: 1.25x on average in f64 and 1.29x in f32, up to
+    4x. Columns are split when C is wide, 120 vectors or more and at least 8
+    per row: 1.36x and 1.27x. Under 12000 units a wide product still gained in
+    a loop, but lost up to 20% right after a large one.
+
+    With N in one vector the same sweep also runs when one core has to do: at
+    K 2-7 it is 1.5x as fast as the serial kernel that would run otherwise."""
+    var m = c.rows
+    var k = a.cols
+    var vecs = ceildiv(c.cols, simd_width_of[dtype]())
+    # The floors are for 4 cores: with more, each needs its share of work.
+    var work = m * vecs * (k + 6) * 4 // max(physical_cores(), 4)
+    if work < 8000:
+        return False
+    var cols = vecs >= 120 and vecs >= 8 * m
+    if cols:
+        if work < 12000:
+            return False
+    elif not (
+        m >= 300 or (m >= 16 and work >= 12000) or (m >= 12 and work >= 16000)
+    ):
+        return False
+    var split = False
+    # Waking a sleeping pool costs more than the product, except in a loop.
+    if physical_cores() > 1 and (
+        pool_ready(physical_cores()) or loop_under_way()
+    ):
+        # Several threads calling at once each keep to their own core.
+        var alone = sole_begin()
+        split = alone and pool_free()
+        if split:
+            if cols:
+                small_cols_gemm(c, a, b)
+            else:
+                small_rows_gemm(c, a, b)
+        sole_end()
+    if not split and vecs == 1:
+        small_gemm(c, a, b)
+        return True
+    return split
+
+
+@always_inline
 def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """f32 and f64 from 2^19 multiply-adds with K up to 160: a band of rows per
     core, B read in place in tall tiles. The routes below pack B, or read it in
@@ -1535,6 +1600,8 @@ def matmul_dispatch[
         if not on_amx and mnk_s < (1 << 15) and m >= 2:
             # Straight to a serial kernel: the walk down this cascade cost
             # 70-100 ns on calls of a few hundred.
+            if _tiny_split[dtype](c, a, b, mnk_s):
+                return
             if small_sweep_ok[dtype](m, n, k):
                 small_gemm(c, a, b)
             else:
@@ -1613,7 +1680,8 @@ def matmul_dispatch[
                 else (16 < n <= 24) or (32 < n <= 48)
             )
             if padded < (1 << (17 - F64)):
-                small_gemm(c, a, b)
+                if not _tiny_split[dtype](c, a, b, mnk_s):
+                    small_gemm(c, a, b)
                 return
             if physical_cores() == 1:
                 if mnk_s < (1 << 19) or (not half_tile and mnk_s < (1 << 20)):
@@ -2853,6 +2921,8 @@ def matmul_dispatch[
                 (dtype == DType.float32 or dtype == DType.float64)
                 and CompilationTarget.has_avx512f()
             ):
+                if m >= 2 and _tiny_split[dtype](c, a, b, m * n * k):
+                    return
                 if small_sweep_ok[dtype](m, n, k):
                     small_gemm(c, a, b)
                     return

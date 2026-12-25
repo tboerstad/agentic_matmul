@@ -2548,6 +2548,30 @@ of the column walk except on a 2 MB C), and picking the tile with a cost model.
 Its divisions took 60-90 ns of each call, and it chose 14 x 2 on a wide N, where
 that tile won by at most 4% and lost up to 18% to 6 x 4.
 
+### Products of 1 to 20 us that stayed on one core
+
+A short K, half a tile of columns and N in one vector ran on one core on every
+machine. `_tiny_split` in dispatch.mojo now splits their rows, or the columns of
+a wide C, when the pool is up. Granite Rapids VM, 4 cores, separate processes
+against main in random order, 25-40 random shapes per cell:
+
+| | f64 | f32 |
+|---|---|---|
+| in a loop, rows split | mean 1.25x | mean 1.29x |
+| in a loop, columns split | mean 1.36x | mean 1.27x |
+| right after an f32 300^3 | mean 1.05x | mean 1.20x |
+| 2 ms idle before each call | level | level |
+| 1 core, N in one vector, in a loop | mean 1.09x | mean 1.09x |
+
+The first try lost up to 3x on one shape in ten, always the same ones. With a K
+of 2-7 the split got only 2 or 3 workers, since the share per worker counted
+multiply-adds alone. An item without a core of its own goes to whichever helper
+is first, so its rows of C moved between cores from call to call. The share now
+counts the loads and stores of C as 12 more steps of K, and so does the head
+start in rows that the caller gets while the helpers wake up (1.07x). A few
+shapes of 1-3 us still lose, f32 357x18x6 0.8x in a loop and f64 11x985x3 0.8x
+after a big call.
+
 ## Small bf16 products: AMX while the tile unit is awake
 
 Under 2^19 multiply-adds the dispatch used the AMX tiles only from 32 rows, so
