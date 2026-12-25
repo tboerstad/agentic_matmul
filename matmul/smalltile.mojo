@@ -173,10 +173,14 @@ def _band_start(w: Int, total: Int, nw: Int, extra: Int) -> Int:
 def _band_workers[dtype: DType](blocks: Int, m: Int, n: Int, k: Int) -> Int:
     """Workers for a split into `blocks` pieces: at most one per piece, and at
     least 2^15 multiply-adds each (2^14 in f64, N counted in whole vectors),
-    the share the dispatch gate gives a core where it was tuned, on 4 cores."""
+    the share the dispatch gate gives a core where it was tuned, on 4 cores.
+    K counts 12 more than it is, for the loads and stores of C. A short K got 2
+    or 3 workers on 4 cores before that: any idle core then takes the second
+    band, its rows of C move between cores from call to call, and one shape in
+    ten ran up to 3x slower than on one core (Granite Rapids, K 2-7)."""
     comptime W = simd_width_of[dtype]()
     comptime SHARE = 1 << (15 if size_of[Scalar[dtype]]() == 4 else 14)
-    var work = m * ceildiv(n, W) * W * k
+    var work = m * ceildiv(n, W) * W * (k + 12)
     return max(1, min(num_physical_cores(), min(blocks, work // SHARE)))
 
 
@@ -191,8 +195,10 @@ def small_rows_gemm[
     var m = a.rows
     var n = c.cols
     var k = a.cols
-    var nw = _band_workers[dtype](m // 4, m, n, k)
-    var extra = min(HEAD * (nw - 1) // (2 * n * k * nw), m // 4)
+    # Four bands from 12 rows on.
+    var nw = _band_workers[dtype](m // 4 if m >= 16 else m // 3, m, n, k)
+    var row = ceildiv(n, simd_width_of[dtype]()) * simd_width_of[dtype]() * (k + 12)
+    var extra = min(HEAD * (nw - 1) // (2 * row * nw), m // 4)
 
     def worker(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm extra}:
         var i0 = _band_start(w, m, nw, extra)
@@ -277,7 +283,7 @@ def small_cols_gemm[
     var k = a.cols
     var vecs = ceildiv(n, W)
     var nw = _band_workers[dtype](ceildiv(vecs, 2), m, n, k)
-    var extra = min(HEAD * (nw - 1) // (2 * m * W * k * nw), vecs // 4)
+    var extra = min(HEAD * (nw - 1) // (2 * m * W * (k + 12) * nw), vecs // 4)
 
     def worker(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm vecs, imm extra}:
         var j0 = _band_start(w, vecs, nw, extra) * W
