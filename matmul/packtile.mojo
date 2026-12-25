@@ -110,10 +110,11 @@ def _column_tile[
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
     b: WalkPtr[dtype], ldb: Int,
-    m: Int, k: Int, tail: Int, copy: WalkPtr[dtype], fetch: Bool,
+    m: Int, k: Int, tail: Int, copy: WalkPtr[dtype], ahead: Int,
 ):
-    """One column tile of V vectors over all M rows and K steps. Under `fetch`
-    the last row block brings the next tile's columns of B closer."""
+    """One column tile of V vectors over all M rows and K steps. The last
+    row block fetches the B of the tile that comes next, `ahead` elements on
+    from this one's, unless that is 0."""
     comptime W = simd_width_of[dtype]()
     var blocks = ceildiv(m, _MR)
     var base = m // blocks
@@ -123,7 +124,7 @@ def _column_tile[
         var rows = base + (1 if x < extra else 0)
         var ct = c + i * ldc
         var at = a + i * lda
-        if x > 0 and not (fetch and x == blocks - 1):
+        if x > 0 and not (ahead != 0 and x == blocks - 1):
             walk_block[dtype, _MR, V, ACC](
                 ct, ldc, at, lda, copy, V * W, k, rows, tail
             )
@@ -143,7 +144,7 @@ def _column_tile[
                     if x == 0:
                         run[True](b)
                     else:
-                        run[False](b + ((V - 1) * W + tail))
+                        run[False](b + ahead)
         i += rows
 
 
@@ -213,6 +214,12 @@ def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     (f64) and 1.09x (f32) in a loop, 1.12x and 1.2x right after an f32 300^3
     call, 1.08x and 1.10x after a 2 ms pause.
 
+    One band of 18-62 rows also gains on a K of 700 to 1300 (f64) or 2500 (f32),
+    with B fetched one K chunk ahead: 1.06x and 1.05x over 50 random shapes each
+    (33x722x1907 1.18x in f32), about 1.07x after a pause. Past that each core's
+    band of A leaves its L2 (f64 36x300x5000 0.68x), and in f64 the row stream
+    keeps under 30 rows with a B past 8 MB (28x1416x1180 0.94x).
+
     What was level or lost and stays out: more than about 800 columns from 64
     rows (f64 400x1000x700 0.83x); f64 on 44-63 rows with 700-1800 columns (level
     in a loop, 53x864x271 0.88x after a pause) or with a narrow N under 2^21
@@ -221,11 +228,24 @@ def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     to 1000 (f32 1000x1000x1500 0.95x). Other core counts are unmeasured."""
     if (
         physical_cores() != 4
-        or k < 100 or k > 1000
+        or k < 100 or k > 2500
         or n < 72
         or m < 18 or m > 1600
-        or row_stream_ok[dtype](m, n, k)
     ):
+        return 0
+    # A deeper K under one band of rows, B fetched one K chunk ahead. Rows of B
+    # a multiple of 4 KB apart share their cache sets.
+    if n * size_of[Scalar[dtype]]() % 4096 == 0 and k >= 700:
+        return 0
+    comptime if dtype == DType.float64:
+        if m < 63 and 300 <= n <= (1600 if m < 44 else 700) and 700 <= k <= 1300:
+            # Few rows leave a B past the cores' L2s to the row stream.
+            if m >= 30 or n * k * 8 <= 4 * l2_cache_size():
+                return 1
+    else:
+        if 28 <= m < 63 and 300 <= n <= 1600 and k >= 700:
+            return 1
+    if k > 1000 or row_stream_ok[dtype](m, n, k):
         return 0
     comptime if dtype == DType.float64:
         if m < 64:
@@ -277,16 +297,20 @@ def _sweep[
             var tv = width + (1 if y < more else 0)
             var cols = min(tv * W, n - j)
             var tail = cols - (tv - 1) * W
+            # A lone tile goes on with its next K chunk.
+            var ahead = 0
+            if fetch:
+                ahead = cols if tiles > 1 else (kw * ldb if p0 + kw < k else 0)
             comptime for v in range(1, _NV + 1):
                 if tv == v:
                     if p0 == 0:
                         _column_tile[dtype, v, False](
-                            c + j, ldc, a, lda, b + j, ldb, m, kw, tail, copy, fetch
+                            c + j, ldc, a, lda, b + j, ldb, m, kw, tail, copy, ahead
                         )
                     else:
                         _column_tile[dtype, v, True](
                             c + j, ldc, a + p0, lda, b + (p0 * ldb + j), ldb, m,
-                            kw, tail, copy, fetch,
+                            kw, tail, copy, ahead,
                         )
             j += cols
 
@@ -330,6 +354,8 @@ def pack_tile_split_gemm[
     var vecs = ceildiv(n, W)
     var rb = min(row_bands, m, _MAX_PIECES)
     var cb = max(1, min(physical_cores() // rb, vecs))
+    # Whether the columns of B that one core reads crowd its L2.
+    var fetch = 3 * n * k * size_of[Scalar[dtype]]() > cb * l2_cache_size()
     var pieces = rb * cb
     var scratch = Scratch(pieces * _SLOT)
     var copies = Int(scratch.ptr)
@@ -339,7 +365,7 @@ def pack_tile_split_gemm[
         cells[t * 8] = 0
     var cursors = cells.unsafe_bitcast[Atomic[Int64]]()
 
-    def work(me: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm vecs, imm rb, imm cb, imm pieces, imm copies, imm cursors}:
+    def work(me: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm vecs, imm rb, imm cb, imm pieces, imm copies, imm cursors, imm fetch}:
         var copy = WalkPtr[dtype](unsafe_from_address=copies + me * _SLOT)
         for s in range(pieces):
             var t = (me + s) % pieces
@@ -359,7 +385,7 @@ def pack_tile_split_gemm[
                 var j = (v0 + y * width + min(y, more)) * W
                 _sweep[dtype](
                     cp + (i0 * n + j), n, ap + i0 * k, k, bp + j, n, rows,
-                    min(tv * W, n - j), k, copy,
+                    min(tv * W, n - j), k, copy, _KC, fetch,
                 )
 
     fork_join(work, pieces)

@@ -260,6 +260,7 @@ def main() raises:
     # The same tiles split over 4 cores (`pack_tile_bands`): one, two and four
     # bands of rows.
     check(22, 542, 738)
+    check(35, 501, 1203)          # K past 1000, fetched ahead
     check(50, 201, 160)
     check(111, 501, 333)
     check(201, 203, 199)
