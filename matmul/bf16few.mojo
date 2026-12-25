@@ -1,14 +1,18 @@
-"""bf16 GEMM on AMX tiles for up to 16 rows.
+"""bf16 GEMM on AMX tiles for up to 48 rows.
 
-With so few rows each B element takes part in at most 16 products, and the
+With so few rows each B element takes part in only a few products, and the
 time goes into reading B. The sweep of amx.mojo works on 32 columns of B at a
 time, so it crosses all K rows of B once per 32 columns, and four of its eight
 tiles stand ready for 32 rows that these shapes do not have. Here one tile
 holds all rows of A, and the four accumulators cover 64 columns: half as many
 passes over B, each reading two whole lines of a row.
 
+17 to 32 rows take two such blocks of A over 48 columns, and 33 to 48 rows
+three over 32: six accumulators, one tile for A and one for B. The blocks have
+equally many rows, and the last one may overlap the one before.
+
 Each 32-deep step of B is pair-interleaved into a 4 KB buffer in the L1 right
-before its four tile products, so the packed B is never written to the L2.
+before its tile products, so the packed B is never written to the L2.
 The tiles for A and C are configured with as many rows as A has, which makes
 a tile product on 4 rows take a quarter of the time of one on 16.
 
@@ -48,32 +52,36 @@ comptime _BF = DType.bfloat16
 comptime _BPtr = Pointer[BFloat16, MutUntrackedOrigin]
 comptime _Accs = Pointer[Float32, MutUntrackedOrigin]
 comptime _READ = PrefetchOptions().for_read().high_locality().to_data_cache()
-# The accumulators of one strip of 64 columns: four 16x16 tiles.
-comptime _STRIP = 1024
+# The sums of one strip: up to six 16x16 tiles.
+comptime _STRIP = 1536
 
 
 @always_inline
-def _configure(rows: Int):
-    """Tiles 0-3 (accumulators) and 4 (A) get `rows` rows, tiles 5-7 (B) 16."""
+def _blocks(m: Int) -> Int:
+    """How many tiles the rows of A fill: 1 to 3."""
+    return ceildiv(m, 16)
+
+
+@always_inline
+def _panels(blocks: Int) -> Int:
+    """How many 16-column panels of B a strip covers: the sums, one tile of A
+    and one of B have to fit eight tiles."""
+    return 4 if blocks == 1 else (3 if blocks == 2 else 2)
+
+
+@always_inline
+def _configure(rows: Int, blocks: Int):
+    """Tile 6 (A) and the sums, from tile 0 on, get `rows` rows, the others (B)
+    16."""
     var cfg = stack_allocation[64, UInt8, alignment=64]()
     for i in range(64):
         cfg[i] = 0
     cfg[0] = 1
-    comptime for t in range(8):
+    var sums = 4 if blocks == 1 else 6
+    for t in range(8):
         cfg[16 + 2 * t] = 64
-        cfg[48 + t] = UInt8(rows) if t < 5 else 16
+        cfg[48 + t] = UInt8(rows) if t < sums or t == 6 else 16
     llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
-
-
-@always_inline
-def _pack_pair[
-    b_org: ImmOrigin
-](row: Pointer[BFloat16, b_org], stride: Int, dst: _BPtr):
-    """Two rows of B by 32 columns, pair-interleaved into one row of each of the
-    two 1 KB tiles at `dst`."""
-    var iv = row.unsafe_load[width=32]().interleave((row + stride).unsafe_load[width=32]())
-    dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
-    (dst + 512).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
 
 
 @always_inline
@@ -86,91 +94,111 @@ def _load_b[t: Int, HINT: Bool](p: _BPtr):
 
 
 @always_inline
+def _pack_step[
+    P: Int, FAR: Bool, b_org: ImmOrigin
+](b: Tile[_BF, b_org], buf: _BPtr, k0: Int, j0: Int):
+    """Pair-interleave the B rows k0 .. k0 + 32 by the P panels from column j0
+    into 1 KB tiles, one after the other."""
+    var row = b.addr(k0, j0)
+    comptime for p in range(16):
+        comptime for h in range(ceildiv(P, 2)):
+            comptime if FAR:
+                comptime for r in range(2):
+                    prefetch[_READ](row + 32 * h + (32 + r) * b.stride)
+            var r0 = row + 32 * h
+            var dst = buf + 1024 * h + 32 * p
+            comptime if 2 * h + 2 <= P:
+                var iv = r0.unsafe_load[width=32]().interleave(
+                    (r0 + b.stride).unsafe_load[width=32]()
+                )
+                dst.unsafe_store(offset=0, val=iv.slice[32, offset=0]())
+                (dst + 512).unsafe_store(offset=0, val=iv.slice[32, offset=32]())
+            else:
+                dst.unsafe_store(
+                    offset=0,
+                    val=r0.unsafe_load[width=16]().interleave(
+                        (r0 + b.stride).unsafe_load[width=16]()
+                    ),
+                )
+        row = row.unsafe_offset(2 * b.stride)
+
+
+@always_inline
 def _strip[
-    WIDE: Bool, FAR: Bool, PRE: Bool, b_org: ImmOrigin, a_org: ImmOrigin
+    R: Int, P: Int, FAR: Bool, PRE: Bool, b_org: ImmOrigin, a_org: ImmOrigin
 ](
     b: Tile[_BF, b_org], a: Tile[_BF, a_org], a_tail: _BPtr, buf: _BPtr,
-    accs: _Accs, s0: Int, s1: Int, j0: Int, cols: Int, pre: _BPtr, panel: Int,
+    accs: _Accs, rows: Int, s0: Int, s1: Int, j0: Int, cols: Int, pre: _BPtr, panel: Int,
 ):
-    """The products of the 32-deep K steps s0 .. s1 with the columns
-    j0 .. j0 + cols of B, summed into `accs`: up to 64 columns with WIDE, else
-    up to 32. `a_tail` holds the last K step of A padded with zeros, for a K
-    that is not a multiple of 32. With PRE the tiles of B come from `pre`,
-    prepacked by `PackedB` with `panel` elements per 32 columns, and `b` is
-    read only for its shape. FAR is for a B past the caches near the core: it
-    is fetched 32 rows early, or loaded with the hint if prepacked."""
-    comptime HALVES = 2 if WIDE else 1
+    """The products of R blocks of `rows` rows of A, over the 32-deep K steps
+    s0 .. s1, with the columns j0 .. j0 + cols of B (P panels of 16), summed
+    into `accs`, one tile after the other, all panels of a block first. The last
+    block ends with the last row of A, so it repeats rows of the one before it
+    when the blocks hold more rows than A. `a_tail` holds the last K step of A
+    padded with zeros, for a K that is not a multiple of 32. With PRE the tiles
+    of B come from `pre`, prepacked by `PackedB` with `panel` elements per 32
+    columns, and `b` is read only for its shape. FAR is for a B past the caches
+    near the core: it is fetched 32 rows early, or loaded with the hint if
+    prepacked."""
     var k = b.rows
     var whole = k // 32
-    _tile_zero[0]()
-    _tile_zero[1]()
-    comptime if WIDE:
-        _tile_zero[2]()
-        _tile_zero[3]()
+    var first = j0 // 16
+    comptime for t in range(R * P):
+        _tile_zero[t]()
     for s in range(s0, s1):
-        # Where this step's tiles lie, and how far apart those of the two
-        # halves and those within a half are.
-        var at = buf
-        var next = 1024
-        var hi = 512
-        comptime if PRE:
-            at = pre + (j0 // 32) * panel + 512 * s
-            next = panel
-            hi = panel // 2
-        else:
-            if s < whole and cols == 32 * HALVES:
-                var row = b.addr(32 * s, j0)
-                comptime for p in range(16):
-                    comptime for h in range(HALVES):
-                        comptime if FAR:
-                            comptime for r in range(2):
-                                prefetch[_READ](row + 32 * h + (32 + r) * b.stride)
-                        _pack_pair(row + 32 * h, b.stride, buf + 1024 * h + 32 * p)
-                    row = row.unsafe_offset(2 * b.stride)
+        comptime if not PRE:
+            if s < whole and cols == 16 * P:
+                _pack_step[P, FAR](b, buf, 32 * s, j0)
             else:
-                comptime for h in range(HALVES):
+                comptime for h in range(ceildiv(P, 2)):
                     _amx_pack_step_ragged(
                         b, buf + 1024 * h, 32 * s, k, j0 + 32 * h, min(32, cols - 32 * h)
                     )
-        if s < whole:
-            _tile_load[4](a.addr(0, 32 * s), a.stride * 2)
-        else:
-            _tile_load[4](a_tail, 64)
-        _load_b[5, PRE and FAR](at)
-        _tile_dpbf16ps[0, 4, 5]()
-        _load_b[6, PRE and FAR](at + hi)
-        _tile_dpbf16ps[1, 4, 6]()
-        comptime if WIDE:
-            _load_b[7, PRE and FAR](at + next)
-            _tile_dpbf16ps[2, 4, 7]()
-            _load_b[5, PRE and FAR](at + next + hi)
-            _tile_dpbf16ps[3, 4, 5]()
-    _tile_store[0](accs, 64)
-    _tile_store[1](accs + 256, 64)
-    comptime if WIDE:
-        _tile_store[2](accs + 512, 64)
-        _tile_store[3](accs + 768, 64)
+        comptime for x in range(R * P):
+            # Panel by panel, the blocks up and down in turn, so that each
+            # tile of A or B stays for two products where it can.
+            comptime q = x // R if R > 1 else x
+            comptime r = x % R if q % 2 == 0 else R - 1 - x % R
+            comptime T = (4 + x % 2 if x % 3 != 2 else 7) if R == 1 else 7
+            comptime if x == 0 or (R > 1 and x % R != 0):
+                var i = min(r * rows, a.rows - rows)
+                if s < whole:
+                    _tile_load[6](a.addr(i, 32 * s), a.stride * 2)
+                else:
+                    _tile_load[6](a_tail + 32 * i, 64)
+            comptime if R == 1 or x % R == 0:
+                comptime if PRE:
+                    var h = first + q
+                    _load_b[T, FAR](pre + (h // 2) * panel + (h % 2) * (panel // 2) + 512 * s)
+                else:
+                    _load_b[T, False](buf + 512 * q)
+            _tile_dpbf16ps[r * P + q, 6, T]()
+    comptime for t in range(R * P):
+        _tile_store[t](accs + 256 * t, 64)
 
 
 @always_inline
 def _round_strip[
     c_org: MutOrigin
-](c: Tile[_BF, c_org], accs: _Accs, j0: Int, cols: Int):
-    """Round the `cols` columns of a strip into C from column j0 on."""
-    for h in range(ceildiv(cols, 32)):
-        var live = min(32, cols - 32 * h)
-        var j = j0 + 32 * h
-        if live == 32:
-            _amx_store_c_pair(c, accs + 512 * h, 0, j, c.rows)
-        else:
-            _amx_store_c_tile(c, accs + 512 * h, 0, j, c.rows, min(16, live))
-            if live > 16:
-                _amx_store_c_tile(c, accs + 512 * h + 256, 0, j + 16, c.rows, live - 16)
+](c: Tile[_BF, c_org], accs: _Accs, rows: Int, blocks: Int, panels: Int, j0: Int, cols: Int):
+    """Round a strip of `cols` columns into C from column j0 on."""
+    for r in range(blocks):
+        var i = min(r * rows, c.rows - rows)
+        for h in range(0, ceildiv(cols, 16), 2):
+            var live = min(32, cols - 16 * h)
+            var j = j0 + 16 * h
+            var src = accs + 256 * (r * panels + h)
+            if live == 32:
+                _amx_store_c_pair(c, src, i, j, rows)
+            else:
+                _amx_store_c_tile(c, src, i, j, rows, min(16, live))
+                if live > 16:
+                    _amx_store_c_tile(c, src + 256, i, j + 16, rows, live - 16)
 
 
 @no_inline
 def _few_worker[
-    FAR: Bool, PRE: Bool, b_org: ImmOrigin, a_org: ImmOrigin, c_org: MutOrigin
+    R: Int, FAR: Bool, PRE: Bool, b_org: ImmOrigin, a_org: ImmOrigin, c_org: MutOrigin
 ](
     b: Tile[_BF, b_org], a: Tile[_BF, a_org], c: Tile[_BF, c_org],
     s0: Int, s1: Int, j0: Int, j1: Int, parts: _Accs, to_c: Bool,
@@ -178,10 +206,11 @@ def _few_worker[
 ):
     """The columns j0 .. j1 of the product, j0 a multiple of 32, over the K
     steps s0 .. s1: rounded into C with `to_c`, else left in `parts`, one
-    `_STRIP` after the other."""
+    `_STRIP` after the other. R is `_blocks` of the rows."""
+    comptime P = _panels(R)
     var buf = stack_allocation[2048, BFloat16, alignment=64]()
     var own = stack_allocation[_STRIP, Float32, alignment=64]()
-    var a_tail = stack_allocation[512, BFloat16, alignment=64]()
+    var a_tail = stack_allocation[1536, BFloat16, alignment=64]()
     var k = a.cols
     var rem = k % 32
     if rem > 0 and 32 * s1 > k:
@@ -189,26 +218,28 @@ def _few_worker[
             var src = a.addr(i, k - rem)
             for e in range(32):
                 a_tail[32 * i + e] = src[e] if e < rem else BFloat16(0)
-    _configure(a.rows)
+    var rows = ceildiv(a.rows, R)
+    _configure(rows, R)
     var accs = own if to_c else parts
     var j = j0
     while j < j1:
-        var cols = min(64, j1 - j)
-        if cols > 32:
-            _strip[True, FAR, PRE](b, a, a_tail, buf, accs, s0, s1, j, cols, pre, panel)
-        else:
-            _strip[False, FAR, PRE](b, a, a_tail, buf, accs, s0, s1, j, cols, pre, panel)
+        var cols = min(16 * P, j1 - j)
+        var full = P
+        comptime for q in range(1, P + 1):
+            if ceildiv(cols, 16) == q:
+                full = q
+                _strip[R, q, FAR, PRE](b, a, a_tail, buf, accs, rows, s0, s1, j, cols, pre, panel)
         if to_c:
-            _round_strip(c, accs, j, cols)
+            _round_strip(c, accs, rows, R, full, j, cols)
         else:
             accs = accs + _STRIP
-        j += 64
+        j += 16 * P
     _amx_release()
 
 
 @no_inline
 def _few_run[
-    FAR: Bool, PRE: Bool
+    R: Int, FAR: Bool, PRE: Bool
 ](
     mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int, split_k: Bool,
     pre: Int, panel: Int,
@@ -225,7 +256,7 @@ def _few_run[
     var none = _Accs(unsafe_from_address=64)
     var pp = _BPtr(unsafe_from_address=pre if PRE else 64)
     if w == 1:
-        _few_worker[FAR, PRE](bv, av, cv, 0, steps, 0, n, none, True, pp, panel)
+        _few_worker[R, FAR, PRE](bv, av, cv, 0, steps, 0, n, none, True, pp, panel)
         # As in `bf16_rows_gemm`: small calls skip the stamp.
         if a.rows * a.cols * n > (1 << 21):
             amx_threads_done(1)
@@ -233,7 +264,7 @@ def _few_run[
 
     if not split_k:
         def columns(x: Int) {imm cv, imm av, imm bv, imm n, imm w, imm units, imm steps, imm none, imm pp, imm panel}:
-            _few_worker[FAR, PRE](
+            _few_worker[R, FAR, PRE](
                 bv, av, cv, 0, steps, 32 * ((x * units) // w),
                 min(n, 32 * (((x + 1) * units) // w)), none, True, pp, panel,
             )
@@ -242,7 +273,9 @@ def _few_run[
         amx_threads_done(w)
         return
 
-    var strips = ceildiv(n, 64)
+    var width = 16 * _panels(R)
+    var strips = ceildiv(n, width)
+    var rows = ceildiv(a.rows, R)
     # A spare line after each worker's sums, so that those of two workers do
     # not lie a whole number of pages apart.
     var per = strips * _STRIP + 16
@@ -250,7 +283,7 @@ def _few_run[
     var base = _Accs(unsafe_from_address=(Int(ws.ptr) + 63) & ~63)
 
     def slices(x: Int) {imm cv, imm av, imm bv, imm n, imm w, imm units, imm base, imm per, imm pp, imm panel}:
-        _few_worker[FAR, PRE](
+        _few_worker[R, FAR, PRE](
             bv, av, cv, (x * units) // w, ((x + 1) * units) // w, 0, n,
             base + x * per, False, pp, panel,
         )
@@ -259,15 +292,15 @@ def _few_run[
     amx_threads_done(w)
     for t in range(strips):
         var sums = base + t * _STRIP
-        var cols = min(64, n - 64 * t)
-        for q in range(ceildiv(cols, 16)):
-            for i in range(a.rows):
+        var cols = min(width, n - width * t)
+        for q in range(R * ceildiv(cols, 16)):
+            for i in range(rows):
                 var at = sums + 256 * q + 16 * i
                 var v = at.unsafe_load[width=16]()
                 for x in range(1, w):
                     v += (at + x * per).unsafe_load[width=16]()
                 at.unsafe_store(offset=0, val=v)
-        _round_strip(cv, sums, 64 * t, cols)
+        _round_strip(cv, sums, rows, R, ceildiv(cols, 16), width * t, cols)
     ws.release()
 
 
@@ -275,7 +308,7 @@ def bf16_few_gemm(
     mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int,
     split_k: Bool = False, pre: Int = 0, panel: Int = 0,
 ):
-    """C = A * B for up to 16 rows of A, on up to `workers` threads that split
+    """C = A * B for up to 48 rows of A, on up to `workers` threads that split
     the columns, or K with `split_k`. `pre` is the address of B prepacked by
     `PackedB` with `panel` elements per 32 columns (B is then read only for its
     shape), 0 to pack it here. The caller guarantees AMX-BF16
@@ -284,23 +317,48 @@ def bf16_few_gemm(
         # The tile intrinsics cannot be selected without the feature.
         return
     var elems = a.cols * b.cols
-    if pre != 0:
-        # The hinted loads read 1.1-1.27x on 15 shapes with 2^18 to 2^22
-        # elements, and 0.81x on 13x179x297.
-        if elems >= (1 << 17):
-            _few_run[True, True](c, a, b, workers, split_k, pre, panel)
+    comptime for R in range(1, 4):
+        if _blocks(a.rows) != R:
+            continue
+        if pre != 0:
+            # The hinted loads read 1.1-1.27x on 15 shapes with 2^18 to 2^22
+            # elements, and 0.81x on 13x179x297.
+            if elems >= (1 << 17):
+                _few_run[R, True, True](c, a, b, workers, split_k, pre, panel)
+            else:
+                _few_run[R, False, True](c, a, b, workers, split_k, pre, panel)
+        elif elems >= (1 << 19):
+            # Fetching B early gains 1.05x once it comes from past the L2 (28
+            # shapes with 1-44 MB of B on one Emerald Rapids core, 0.95-1.27x).
+            _few_run[R, True, False](c, a, b, workers, split_k, 0, 0)
         else:
-            _few_run[False, True](c, a, b, workers, split_k, pre, panel)
-    elif elems >= (1 << 19):
-        # Fetching B early gains 1.05x once it comes from past the L2 (28
-        # shapes with 1-44 MB of B on one Emerald Rapids core, 0.95-1.27x).
-        _few_run[True, False](c, a, b, workers, split_k, 0, 0)
-    else:
-        _few_run[False, False](c, a, b, workers, split_k, 0, 0)
+            _few_run[R, False, False](c, a, b, workers, split_k, 0, 0)
+
+
+def _some_rows_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The shapes of 17 to 48 rows for this kernel. More rows share the cost of
+    reading B, so the sweeps with 32-row blocks close the gap as the rows grow.
+
+    Emerald Rapids, 110 random shapes against the routes it takes over: one
+    core in loops 1.40x (geometric mean), 4 cores in loops 1.47x, right after
+    an f32 300^3 call 1.45x, 4 ms apart 1.45x (60 shapes).
+
+    Out, where it lost: 29 to 32 rows at a middling K, more than 32 rows with
+    a short K (0.65-0.9x), more than 40 rows, a K under 200 with a wide N
+    (24x1589x112 0.83x on one core), small products with 25 rows and more
+    (26x22x104 0.86-0.95x), and on 4 cores a narrow N with a deep K from 33
+    rows (39x33x4161 0.84x)."""
+    if m <= 28:
+        return (k >= 200 or n < 1000) and k >= (128 if m > 24 and n < 64 else 64)
+    if m <= 32:
+        return (n >= 2000 and k >= 250) or (n >= 256 and k >= 4000) or (n <= 24 and m < 32 and k >= 64)
+    if m > 40 or k < 330:
+        return False
+    return n >= 64 or k < 4000 or physical_cores() == 1
 
 
 def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
-    """How many threads this kernel should run a shape of up to 16 rows on at
+    """How many threads this kernel should run a shape of up to 48 rows on at
     this moment, 0 to leave it to the other routes. Asks the pool and the tile
     unit's clock, so once per call. `asks_again` says that a route further on
     asks the clock too.
@@ -320,21 +378,26 @@ def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
 
     Under 2^19 multiply-adds only while the tile unit is awake (`amx_awake`)."""
     var work = m * n * k
-    if m < 2 or m > 16 or k < 16:
+    if m < 2 or m > 48 or k < 16:
+        return 0
+    if m > 16 and not _some_rows_ok(m, n, k):
         return 0
     if work < (22000 if k < 64 else (14000 if k < 128 else 6000)):
         return 0
     if m > 8 and k <= 48 and n >= 4000:
         return 0
-    if work < (1 << 19):
+    # From 32 rows and 2^15 multiply-adds the route this kernel takes over runs
+    # on tiles anyway.
+    if work < (1 << 19) and (m < 32 or work < (1 << 15)):
         if asks_again and amx_small_bf16_ok(m, n, k):
             if not amx_awake[RECORD=False](m, n, k):
                 return 0
         elif not amx_awake(m, n, k):
             return 0
-    # The time follows the size of B, whatever the rows: about 2 us for 2^15
-    # elements on one core. Under 3 * 2^14 four threads were slower than one.
-    var elems = n * k
+    # Up to 16 rows the time follows the size of B, whatever the rows: about
+    # 2 us for 2^15 elements on one core. Under 3 * 2^14 four threads were
+    # slower than one. Each further block of rows adds about half of that.
+    var elems = (n * k * (1 + _blocks(m))) // 2
     # At least 3 * 2^12 elements of B for each thread (measured on 4 cores).
     var cores = min(physical_cores(), elems // (3 << 12))
     if cores <= 1 or elems < (3 << 14):
@@ -359,6 +422,11 @@ def bf16_few_try(
     # Over a prepacked B the other routes were level or ahead there (13x179x297
     # 0.7x, 14x336x110 0.93x).
     if pre != 0 and a.rows > 10 and a.cols * b.cols < (1 << 17):
+        return False
+    # 17 to 24 rows gain there for a middling N: 1.21x on one core (20 random
+    # shapes) and 1.2x on four. Out: 25 to 28 rows (25x523x283 0.7x,
+    # 28x245x1491 0.85x) and a wide N (24x1589x112 0.8x, 22x5834x467 0.76x).
+    if pre != 0 and a.rows > 16 and (a.rows > 24 or b.cols < 100 or b.cols > 640 or a.cols < 200):
         return False
     var threads = _few_threads(a.rows, b.cols, a.cols, pre == 0)
     if threads == 0:
