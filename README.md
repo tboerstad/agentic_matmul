@@ -57,8 +57,8 @@ defaults: f64 and f32 compute in their own dtype, and f16 and bf16 accumulate
 in f32 on every route (the packed kernel keeps a narrow C's partial sums in an
 f32 staging copy across K-panels). f16 max_rel against an f64 reference is
 about 5e-4 at any K, the same as torch. `Precision.FAST` is opt-in: on an AMX
-part f32 runs through the bf16 tile kernel (A rounded to bf16 per block inside
-each worker, B as it packs, f32 accumulation), like
+part f32 past 8 columns runs through the bf16 tile kernel (A rounded to bf16 per
+block inside each worker, B as it packs, f32 accumulation), like
 `torch.set_float32_matmul_precision("medium")`, with the same error as torch
 there (max_rel 1e-3 to 6e-3); and f16 keeps native f16 accumulation on
 avx512fp16 targets (max_rel ~1% at K=3072, ~8% at K=8192). On the 4-core
@@ -145,6 +145,7 @@ matmul/           the library (a Mojo package)
   rowstream.mojo    few rows over a B past the L1 or L2, read in row order (f32, f64)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
+  dotrows.mojo      f32/f64 with 1-8 columns, dot products in whole vectors
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
@@ -487,6 +488,7 @@ mojo -I . tests/test_packtile.mojo       # copy-as-you-go tiles vs naive, f32 an
 mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
 mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
+mojo -I . tests/test_dotrows.mojo       # dot products for 1-8 columns vs naive, f32 and f64
 mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)

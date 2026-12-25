@@ -1,0 +1,98 @@
+"""matmul/dotrows.mojo: 1 to 8 columns against a naive product, the same bits
+from any number of workers. Run from the repo root:
+mojo -I . tests/test_dotrows.mojo"""
+
+from matmul import Matrix, matmul_dispatch
+from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok
+from std.sys import simd_width_of
+
+
+def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
+    var s = UInt64(seed)
+    for i in range(m.rows * m.cols):
+        s = s * 6364136223846793005 + 1442695040888963407
+        m.data[i] = Scalar[dtype](Float64(Int((s >> 40) % 2001)) / 1000.0 - 1.0)
+
+
+def check[dtype: DType](m: Int, n: Int, k: Int) raises -> Int:
+    """Returns 1 when the dispatch sends this shape to the kernel."""
+    var a = Matrix[dtype](m, k)
+    var b = Matrix[dtype](k, n)
+    fill(a, m + 1)
+    fill(b, n + k)
+    var one = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+    var four = Matrix[dtype](m, n, fill=Scalar[dtype](-1e30))
+    var routed = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+    dot_rows_gemm(one, a, b, 1)
+    dot_rows_gemm(four, a, b, 4)
+    matmul_dispatch(routed, a, b)
+    var ours = dot_rows_ok[dtype](m, n, k)
+    var tol = Float64(k + 4) * (1e-15 if dtype == DType.float64 else 5e-7)
+    for i in range(m):
+        for j in range(n):
+            var want = Float64(0)
+            for p in range(k):
+                want += Float64(a.data[i * k + p]) * Float64(b.data[p * n + j])
+            var at = i * n + j
+            if abs(Float64(one.data[at]) - want) > tol or abs(
+                Float64(routed.data[at]) - want
+            ) > tol:
+                print("  M=", m, "N=", n, "K=", k, "at", i, j, one.data[at], want)
+                raise Error("wrong value")
+            if one.data[at] != four.data[at]:
+                print("  M=", m, "N=", n, "K=", k, "at", i, j)
+                raise Error("workers change the result")
+    return 1 if ours else 0
+
+
+def special[dtype: DType]() raises:
+    """Inf and NaN stay in their own row and column, also in the masked end."""
+    var inf = Scalar[dtype](1) / Scalar[dtype](0)
+    for n in range(1, DOT_MAX_N + 1):
+        var a = Matrix[dtype](9, 85, fill=Scalar[dtype](1))
+        var b = Matrix[dtype](85, n, fill=Scalar[dtype](1))
+        a.data[4 * 85 + 84] = inf
+        b.data[83 * n + n - 1] = inf - inf
+        var c = Matrix[dtype](9, n)
+        dot_rows_gemm(c, a, b, 2)
+        for i in range(9):
+            for j in range(n):
+                var v = c.data[i * n + j]
+                var good = v == 85
+                if j == n - 1:
+                    good = v != v
+                elif i == 4:
+                    good = v == inf
+                if not good:
+                    print("  N=", n, "at", i, j, v)
+                    raise Error("Inf or NaN went astray")
+
+
+def run[dtype: DType]() raises:
+    var taken = 0
+    # Every K up to three double steps, and every tile height with a rest.
+    for n in range(1, DOT_MAX_N + 1):
+        for k in range(1, 100):
+            taken += check[dtype](13 + k % 7, n, k)
+        for m in range(1, 27):
+            taken += check[dtype](m, n, 85)
+        # Several K blocks (one block is 6144 steps of f32 at N = 1).
+        for k in [767, 768, 769, 3100, 6145, 13001]:
+            taken += check[dtype](17, n, k)
+        taken += check[dtype](1003, n, 90)
+        taken += check[dtype](300, n, 1100)
+        # A past 2.5 MB: longer K blocks.
+        taken += check[dtype](71, n, 13001)
+    special[dtype]()
+    if taken == 0:
+        raise Error("the dispatch never took the kernel")
+    print("  ", dtype, "OK,", taken, "shapes on the dispatch route")
+
+
+def main() raises:
+    # f64 on AVX2 has 4 lanes, too few for this kernel.
+    comptime if simd_width_of[DType.float32]() >= DOT_MAX_N:
+        run[DType.float32]()
+    comptime if simd_width_of[DType.float64]() >= DOT_MAX_N:
+        run[DType.float64]()
+    print("All row-dot checks passed.")

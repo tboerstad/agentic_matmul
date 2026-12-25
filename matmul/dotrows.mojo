@@ -1,0 +1,368 @@
+"""f32 and f64 products with 1 to 8 columns: dot products along A's rows, in
+whole vectors.
+
+The other kernels hold a row of C in vectors, so with 3 columns of f32 an FMA
+does 3 useful multiply-adds out of 16. Here each element of C is the dot product
+of a row of A with a column of B, and every FMA is full but the last of a row,
+which is masked. B is first turned so that a vector holds W consecutive elements
+of one column. matmul/rowdot.mojo does the same with a scalar loop for the end
+of each row, for bf16, f16 and targets without AVX-512.
+
+A tile takes R rows and NC columns. The R * NC sums end as one vector each, and
+`_sums` adds up W of them at a time, in 1.5 shuffles and adds per sum where one
+by one they take about 8.
+"""
+
+from matmul.fork_join import fork_join
+from matmul.matrix import Matrix
+from matmul.smalltile import _ptr
+from matmul.walktile import WalkPtr, _lane_mask
+from std.math import ceildiv
+from std.memory import stack_allocation
+from std.sys import simd_width_of, size_of
+from std.sys.intrinsics import masked_load
+
+
+comptime DOT_MAX_N = 8
+# B's K block, for the columns of one call: half the L1. When A is past
+# `_BIG_A` it comes from the L3 or from memory, and fewer breaks in reading its
+# rows matter more (f64 744x2x1490 right after a large call 0.55x -> 1.07x of
+# the kernel before). On a smaller A the longer block loses 5%.
+comptime _B_BYTES = 24 << 10
+comptime _B_BYTES_BIG = 64 << 10
+comptime _BIG_A = 5 << 19
+
+
+@always_inline
+@always_inline
+def dot_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`_fits`, after one comparison with a K below which it never passes.
+    Every small product asks this, and a call of `_fits` took 6 ns of 36."""
+    if n < 1 or n > DOT_MAX_N or k < 7 * n + 4:
+        return False
+    return _fits[dtype](m, n, k)
+
+
+@no_inline
+def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether dot products beat the kernels that hold C's rows in vectors.
+    Granite Rapids VM, random shapes and grids over M and K, on 4 cores and on
+    one: from a K that grows with the columns, 1.5-2x on average and up to 13x.
+    Below it, calls of 30-120 ns took up to twice as long (f32 2x3x16).
+
+    With few rows and a deep K the older routes split K over the cores and win
+    (f64 3x3x100000 0.3x, f32 3x4x100000 0.6x, f64 9x6x21297 0.4x). In f64 with
+    5 and 6 columns an A past the L2 loses too (8547x6x208 0.7x), and from 7
+    columns the FMAs of the other kernels are nearly full."""
+    comptime F32 = dtype == DType.float32
+    if m < 2:
+        return False
+    if n == 1:
+        return _one_column_ok[dtype](m, k)
+    if n == 2:
+        comptime DEEP = 1 << 17 if F32 else 1 << 15
+        return k >= (24 if m >= 16 else 32) and (k <= DEEP or m >= 24)
+    if n == 3:
+        if m < 16:
+            return k >= (48 if m >= 8 else 80) and k <= (8192 if F32 else 4096)
+        return k >= 32 and k <= 1 << 16
+    comptime if F32:
+        if n == 4:
+            if m < 8:
+                return k >= 64 and k <= 8192
+            return k >= 32 and k <= (1 << 14 if m < 14 else 1 << 16)
+        if m < 8:
+            return n <= 6 and k >= (96 if n == 5 else 128) and k < 4096
+        var least = (48 if n == 5 else 56 if n == 6 else 64) if m >= 16 else 80
+        return k >= max(least, 80 if n == 8 else 0) and (m >= 16 or k < 3072)
+    else:
+        if n == 4:
+            if m < 16:
+                return m >= 4 and k >= (48 if m >= 8 else 80) and k < 4096
+            return k >= 32 and k <= 1 << 14
+        return (
+            n <= 6
+            and m >= 16
+            and k >= (48 if n == 5 else 80)
+            and k < (512 if m < 32 else 1 << 15)
+            and (n == 5 or m >= 96 or k < 256)
+            and m * k <= (1 << 18)
+        )
+
+
+def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
+    """`_fits` for N = 1, against rowdot.mojo. On small products the
+    masked end of a row is what gains, so K must leave one there. Past 3 MB of
+    A, 8 rows with 2 vectors each read it faster than 12 rows with one (f64
+    3000x1x480 90 us against 420), unless most of a row is its end."""
+    comptime STEP = 2 * simd_width_of[dtype]()
+    var end = k % STEP
+    if m * k < (1 << 17):
+        return end >= 8 and m >= 8 and m * k >= 192 and (k >= 12 or m >= 64)
+    # Few rows that all fit rowdot.mojo's blocks: f32 24x1x10000 3 us against 6.6.
+    if dtype == DType.float32 and m >= 16 and k >= 2048:
+        return False
+    return m * k * size_of[Scalar[dtype]]() <= 3 << 20 or (
+        dtype == DType.float32 and k < 2 * STEP and end >= 8
+    )
+
+
+@always_inline
+def dot_rows_work[dtype: DType](m: Int, n: Int, k: Int) -> Int:
+    """The size of a product in FMAs, with 4 more per element of C for its
+    sum."""
+    return m * n * (ceildiv(k, simd_width_of[dtype]()) + 4)
+
+
+def _pick[W: Int](bit: Int, low: Bool) -> Array[SIMDLength, W]:
+    """Shuffle masks over two vectors p and q for `_sums`. With `low`, lane i is
+    p[i] where `bit` of i is clear and q[i] where it is set. Without, the lanes
+    that this leaves out, moved to the other value of `bit`."""
+    var o = Array[SIMDLength, W](fill=0)
+    for i in range(W):
+        var from_q = W if (i >> bit) & 1 else 0
+        o[i] = from_q + (i if low else i ^ (1 << bit))
+    return o^
+
+
+def _every_other[W: Int](first: Int) -> Array[SIMDLength, W]:
+    """Every second lane of two vectors, from lane `first`."""
+    var o = Array[SIMDLength, W](fill=0)
+    for i in range(W):
+        o[i] = 2 * i + first
+    return o^
+
+
+def _log2_up(n: Int) -> Int:
+    var bits = 0
+    while (1 << bits) < n:
+        bits += 1
+    return bits
+
+
+@always_inline
+def _sums[
+    dtype: DType, W: Int, COUNT: Int, N: Int
+](acc: Array[SIMD[dtype, W], N], first: Int) -> SIMD[dtype, W]:
+    """A vector whose lane i is the sum over acc[first + i], for i < COUNT <= W.
+    Each round adds neighbours pairwise: afterwards bit l of a lane's number
+    says which of the two it came from."""
+    comptime Vec = SIMD[dtype, W]
+    comptime ROUNDS = _log2_up(COUNT)
+    var x = Array[Vec, W](fill=Vec(0))
+    comptime for i in range(COUNT):
+        x[i] = acc[first + i]
+    comptime for l in range(ROUNDS):
+        comptime for i in range(1 << (ROUNDS - l - 1)):
+            var p = x[2 * i]
+            var q = x[2 * i + 1]
+            x[i] = (
+                p._shuffle_list[W, _pick[W](l, True)](q)
+                + p._shuffle_list[W, _pick[W](l, False)](q)
+            )
+    var v = x[0]
+    comptime for l in range(ROUNDS, _log2_up(W)):
+        v = v + v._shuffle_list[W, _pick[W](l, False)](v)
+    return v
+
+
+@no_inline
+def _dot_tile[
+    dtype: DType, R: Int, NC: Int, ACC: Bool
+](
+    c: WalkPtr[dtype], ldc: Int,
+    a: WalkPtr[dtype], lda: Int,
+    b: WalkPtr[dtype], k: Int,
+):
+    """C = A * B (C += A * B under ACC) on R rows and NC columns, with B as
+    `_turn` leaves it."""
+    comptime W = simd_width_of[dtype]()
+    comptime Vec = SIMD[dtype, W]
+    comptime U = _unroll(NC)
+    comptime GROUPS = (R + 2) // 3
+    comptime SUMS = R * NC
+    var acc = Array[Vec, SUMS * U](fill=Vec(0))
+    # One moving pointer per three rows of A, as in matmul/walktile.mojo.
+    var ap = Array[WalkPtr[dtype], GROUPS](uninitialized=True)
+    comptime for g in range(GROUPS):
+        ap[g] = a + 3 * g * lda
+    var bp = b
+    for _ in range(k // (W * U)):
+        comptime for u in range(U):
+            var x = Array[Vec, R](uninitialized=True)
+            comptime for r in range(R):
+                x[r] = (ap[r // 3] + ((r % 3) * lda + u * W)).unsafe_load[width=W]()
+            comptime for j in range(NC):
+                var y = (bp + (u * NC + j) * W).unsafe_load[width=W]()
+                comptime for r in range(R):
+                    comptime q = (r * NC + j) * U + u
+                    acc[q] = x[r].fma(y, acc[q])
+        bp = bp + NC * W * U
+        comptime for g in range(GROUPS):
+            ap[g] = ap[g] + W * U
+    var rest = k % (W * U)
+    while rest > 0:
+        var mask = _lane_mask[W](min(rest, W))
+        var x = Array[Vec, R](uninitialized=True)
+        comptime for r in range(R):
+            x[r] = masked_load[W](ap[r // 3] + (r % 3) * lda, mask, Vec(0))
+        comptime for j in range(NC):
+            var y = masked_load[W](bp + j * W, mask, Vec(0))
+            comptime for r in range(R):
+                comptime q = (r * NC + j) * U
+                acc[q] = x[r].fma(y, acc[q])
+        bp = bp + NC * W
+        comptime for g in range(GROUPS):
+            ap[g] = ap[g] + W
+        rest -= W
+    comptime if U > 1:
+        comptime for i in range(SUMS):
+            var v = acc[i * U]
+            comptime for u in range(1, U):
+                v = v + acc[i * U + u]
+            acc[i] = v
+    comptime OUT = ceildiv(SUMS, W)
+    var out = Array[Scalar[dtype], OUT * W](uninitialized=True)
+    var op = out.unsafe_ptr()
+    comptime for t in range(OUT):
+        (op + t * W).unsafe_store(
+            _sums[dtype, W, min(W, SUMS - t * W)](acc, t * W)
+        )
+    comptime for r in range(R):
+        comptime for j in range(NC):
+            comptime if ACC:
+                c[unsafe_offset=r * ldc + j] += op[unsafe_offset=r * NC + j]
+            else:
+                c[unsafe_offset=r * ldc + j] = op[unsafe_offset=r * NC + j]
+
+
+def _tile_rows(columns: Int) -> Int:
+    """Rows per tile: with its sums, one vector per row and one of B it stays
+    within 32 registers."""
+    return [0, 12, 6, 6, 6, 5, 4, 3, 3][columns]
+
+
+def _unroll(columns: Int) -> Int:
+    """Vectors of K per step, so that enough FMAs run at once."""
+    return 2 if columns <= 2 else 1
+
+
+@always_inline
+def _dot_band[
+    dtype: DType, NC: Int
+](
+    c: WalkPtr[dtype], ldc: Int,
+    a: WalkPtr[dtype], lda: Int,
+    b: WalkPtr[dtype], k: Int, m: Int, add: Bool,
+):
+    """`m` rows in tiles of even height."""
+    comptime MOST = _tile_rows(NC)
+    var tiles = ceildiv(m, MOST)
+    for t in range(tiles):
+        var i = m * t // tiles
+        var rows = m * (t + 1) // tiles - i
+        comptime for r in range(1, MOST + 1):
+            if rows == r:
+                if add:
+                    _dot_tile[dtype, r, NC, True](
+                        c + i * ldc, ldc, a + i * lda, lda, b, k
+                    )
+                else:
+                    _dot_tile[dtype, r, NC, False](
+                        c + i * ldc, ldc, a + i * lda, lda, b, k
+                    )
+
+
+@always_inline
+def _turn[
+    dtype: DType, P: Int
+](b: WalkPtr[dtype], n: Int, k: Int, dst: WalkPtr[dtype]):
+    """K x N of B, stored with N <= P columns, as W rows of column 0, W of
+    column 1 and so on, then the next W rows. Reads P lanes from the start of
+    each row, and goes element by element where that would pass the end of B."""
+    comptime W = simd_width_of[dtype]()
+    comptime Vec = SIMD[dtype, W]
+    comptime ROWS = W // P
+    var s = 0
+    while s + W <= k and (s + W - 1) * n + P <= k * n:
+        var v = Array[Vec, P](uninitialized=True)
+        comptime for i in range(P):
+            var x = Vec(0)
+            comptime for q in range(ROWS):
+                x = x.insert[offset=q * P](
+                    (b + (s + i * ROWS + q) * n).unsafe_load[width=P]()
+                )
+            v[i] = x
+        comptime for _ in range(_log2_up(P)):
+            var w = Array[Vec, P](uninitialized=True)
+            comptime for i in range(P // 2):
+                var p = v[2 * i]
+                var q = v[2 * i + 1]
+                w[i] = p._shuffle_list[W, _every_other[W](0)](q)
+                w[i + P // 2] = p._shuffle_list[W, _every_other[W](1)](q)
+            v = w^
+        comptime for j in range(P):
+            if j < n:
+                (dst + s * n + j * W).unsafe_store(v[j])
+        s += W
+    while s < k:
+        for p in range(s, min(s + W, k)):
+            for j in range(n):
+                dst[unsafe_offset=s * n + j * W + p - s] = b[unsafe_offset=p * n + j]
+        s += W
+
+
+def dot_rows_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], workers: Int):
+    """C = A * B for N up to `DOT_MAX_N`, the rows split evenly over `workers`.
+    Each turns B for itself, on its own stack: a K block of it is at most 65 KB,
+    and memory that another core wrote last took longer. The result doesn't
+    depend on `workers`."""
+    comptime W = simd_width_of[dtype]()
+    comptime assert W >= DOT_MAX_N, "a vector must hold a row of B"
+    comptime ELEM = size_of[Scalar[dtype]]()
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var cp = _ptr(c)
+    var ap = _ptr(a)
+    var bp = _ptr(b)
+    # Even K blocks, in whole steps.
+    var most = _B_BYTES_BIG if m * k * ELEM > _BIG_A else _B_BYTES
+    var blocks = ceildiv(k, most // (ELEM * n * 2 * W) * (2 * W))
+    var kc = ceildiv(ceildiv(k, blocks), 2 * W) * (2 * W)
+    var nw = max(1, min(workers, m))
+
+    def work(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm kc, imm nw}:
+        var i = m * w // nw
+        var rows = m * (w + 1) // nw - i
+        # A K block can be a step longer than `most` allows.
+        comptime ROOM = _B_BYTES_BIG // ELEM + DOT_MAX_N * 2 * W
+        var dst = WalkPtr[dtype](
+            unsafe_from_address=Int(
+                stack_allocation[ROOM, Scalar[dtype], alignment=64]()
+            )
+        )
+        for p in range(0, k, kc):
+            var depth = min(kc, k - p)
+            var src = bp + p * n
+            # One column is in place already.
+            if n == 1:
+                dst = src
+            elif n == 2:
+                _turn[dtype, 2](src, n, depth, dst)
+            elif n <= 4:
+                _turn[dtype, 4](src, n, depth, dst)
+            else:
+                _turn[dtype, 8](src, n, depth, dst)
+            comptime for nc in range(1, DOT_MAX_N + 1):
+                if n == nc:
+                    _dot_band[dtype, nc](
+                        cp + i * n, n, ap + i * k + p, k, dst, depth, rows, p > 0
+                    )
+
+    if nw == 1:
+        work(0)
+    else:
+        fork_join(work, nw)
