@@ -182,12 +182,11 @@ def row_order_gemm[
     var k = a.cols
     var nb = _block_cols[dtype](k)
     var cores = num_physical_cores()
-    if cores > 1:
-        # Few rows give few bands, so the blocks have to be narrow enough to
-        # leave each core about four tasks.
-        comptime TILE = _NV * simd_width_of[dtype]()
-        var want = ceildiv(4 * cores, max(1, m // _TASK_ROWS))
-        nb = min(nb, max(20, ceildiv(ceildiv(n, want), TILE)) * TILE)
+    if cores > 1 and m <= 300:
+        # Few rows give few bands, and this C is small enough for the caches to
+        # hold much of it: narrow blocks were 1.06x faster and leave more tasks
+        # (Granite Rapids, f64 95x11100x45 to 290x8000x47).
+        nb = min(nb, 60 * simd_width_of[dtype]())
     var col_blocks = ceildiv(n, nb)
     # One task is a band of rows on one column block. About four tasks a core
     # leave room for a core that runs slow, and bands start on whole rows.
