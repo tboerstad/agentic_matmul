@@ -507,7 +507,10 @@ def _worker[
                                 _store_c(c, acc.as_imm(), i, jg + 32 * t, rows, w)
             side.finish_c()
             ctr = ctr + 8 * gm * gn
-    _amx_release()
+    if gm * gn == 1:
+        _amx_release(m * b.cols * k)
+    else:
+        _amx_release()
     return not _special(side.top)
 
 

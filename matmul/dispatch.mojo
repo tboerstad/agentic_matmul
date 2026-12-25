@@ -28,6 +28,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
+from matmul.bf16pick import PICK_AVX, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
@@ -1481,6 +1482,9 @@ def matmul_dispatch[
     target walks the same cascade of gates. The kernel column is the
     32-register pick (AVX-512, NEON), tuned on a 4-core AVX-512 Xeon in f64:
 
+        bf16 + AMX, small        bf16_pick_gemm  up to 2^20 on one core and 2^19 on
+                                               several: the kernel with the shortest
+                                               estimated time (matmul/bf16pick.mojo)
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16 or a
@@ -1490,7 +1494,7 @@ def matmul_dispatch[
                                                K 48-248 (`bf16_rows_ok`),
                                                and loops of products up to 2^21
                                                thread (`bf16_loop_gemm`)
-        bf16 + AMX, small        bf16_rows_gemm  on one thread, K from 8
+        bf16 + AMX, mid          bf16_rows_gemm  on one thread, K from 8
                                                (`bf16_small_ok`, `bf16_short_ok`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
@@ -1719,10 +1723,42 @@ def matmul_dispatch[
             row_stream_gemm(c, a, b)
             return
 
+    # Small bf16 products on an AMX part: an estimate of each kernel's time
+    # picks between the tile kernels and the AVX-512 routes below
+    # (matmul/bf16pick.mojo). When the tile unit is asleep they have to earn
+    # its wake-up back.
+    var tiles_off = False
+    comptime if dtype == DType.bfloat16:
+        if bf16_pick_range(m, n, k) and amx_usable[dtype]():
+            var picked = bf16_pick(m, n, k)
+            var pick = picked[0]
+            var awake = pick != PICK_AVX and amx_awake(m, n, k, picked[1])
+            # In a loop of them all cores help, also where one core is better
+            # off with AVX-512 (230x147x4 2.0x).
+            if (awake or pick == PICK_AVX) and m > 48 and bf16_loop_gemm(
+                rebind[Matrix[DType.bfloat16]](c),
+                rebind[Matrix[DType.bfloat16]](a),
+                rebind[Matrix[DType.bfloat16]](b),
+            ):
+                amx_note_awake()
+                return
+            if awake:
+                bf16_pick_gemm(
+                    rebind[Matrix[DType.bfloat16]](c),
+                    rebind[Matrix[DType.bfloat16]](a),
+                    rebind[Matrix[DType.bfloat16]](b),
+                    pick,
+                )
+                # Not on smaller calls: the clock read costs them up to 10%.
+                if m * n * k >= (1 << 19):
+                    amx_note_awake()
+                return
+            tiles_off = True
+
     # bf16 with 2 to 48 rows on an AMX part: B goes through the L1, up to 64
     # columns at a time (matmul/bf16few.mojo).
     comptime if dtype == DType.bfloat16:
-        if m <= 48 and m >= 2 and k >= 16 and amx_usable[dtype]():
+        if not tiles_off and m <= 48 and m >= 2 and k >= 16 and amx_usable[dtype]():
             if bf16_few_try(
                 rebind[Matrix[DType.bfloat16]](c),
                 rebind[Matrix[DType.bfloat16]](a),
@@ -1834,7 +1870,7 @@ def matmul_dispatch[
     # cold 1.0-1.24x; small calls right after it 1.03-1.87x).
     comptime if dtype == DType.bfloat16 or (dtype == DType.float16 and not FAST and _HAS_AMX_FP16_TARGET):
         var ks_few = amx_few_rows_ks(m, n, k)
-        if ks_few > 0 and amx_usable[dtype]() and (
+        if ks_few > 0 and not tiles_off and amx_usable[dtype]() and (
             (m * n * k >= (1 << 23) and (m < 64 or k >= 6000))
             or pool_warm_peek()
         ):
@@ -1890,11 +1926,11 @@ def matmul_dispatch[
                 widen_ksplit_gemm[dtype, 6, 4](c, a, b)
             return
     comptime if dtype == DType.bfloat16 or dtype == DType.float16:
-        var tiles = amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]()
+        var tiles = not tiles_off and amx_shape_ok_for[dtype, FAST](m, n, k) and amx_usable[dtype]()
         # Under 2^19 bf16 takes the tiles on 9-31 rows too (and on 32 rows just
         # under 2^15) while the tile unit is awake, up to 4.5x faster in a loop.
         comptime if dtype == DType.bfloat16:
-            if not tiles:
+            if not tiles and not tiles_off:
                 var short = bf16_short_ok(m, n, k)
                 var sweep = bf16_short_sweep_ok(m, n, k)
                 if sweep and m * n * k >= (1 << 20):

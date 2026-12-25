@@ -2600,3 +2600,19 @@ Emerald Rapids VM, separate processes against main, in a loop: 16x64x64 1.9x,
 Two things that did not work: asking the clock on the 32-row shapes that always
 ran on the tiles (up to 10% on a 500 ns call), and keeping those off the tiles
 after a pause (0.4-0.9x right after an f32 300^3 call).
+
+Since `bf16_pick` (matmul/bf16pick.mojo), products of 4 columns and 4 deep up
+(to 2^19 multiply-adds on several cores, 2^20 on one) give `amx_awake` an
+estimate of what the tiles save, and after a pause that alone decides: from
+0.75 us up to 0.4 ms after the last call (1.2 us on one core), from 3 us later
+on. The estimate is a weighted count of tile products, tiles packed and rows of
+C, fitted to about 1100 random shapes for each kernel.
+
+The tile unit also dozes within a call. About 500 clock ticks (0.2 us) without
+a tile product put it to sleep, and the next product then waits another 570,
+whatever loads and stores of tiles ran in between. A copy of A or B is long
+enough for that, so `bf16_rows_gemm` sends a spare product every 4 KB it copies
+(1.13-1.15x on small shapes; every 1 KB 1.07x). One spare product ahead of the
+copy does not help, and neither does it in the few-row and f16 kernels. Loading
+a tile config costs about 60 ns, so it is compared first and stays loaded
+between small calls on one thread.

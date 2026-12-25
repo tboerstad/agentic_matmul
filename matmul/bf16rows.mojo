@@ -16,10 +16,12 @@ costs no extra packing.
 """
 
 from matmul.amx import (
+    _AMX_NAP_BYTES,
     _HAS_AVX512_BF16,
     _amx_geometry_bf16,
     _amx_configure,
     _amx_release,
+    _amx_stay_awake,
     _tile_dpbf16ps,
     _tile_load,
     _tile_load_nt,
@@ -227,7 +229,13 @@ def _pack_a[a_org: ImmOrigin](a: Tile[_BF, a_org], i: Int, rows: Int, dst: _Byte
     var whole = k // 32
     var left = k - 32 * whole
     var mask = _lanes32(left)
+    var copied = 0
     for r in range(rows):
+        copied += 2 * k
+        if copied >= _AMX_NAP_BYTES:
+            copied = 0
+            # Tiles 0 to 3 may still hold the block before.
+            _amx_stay_awake[7, 4, 6]()
         var src = a.addr(i + r, 0)
         var out = (dst + 64 * r).unsafe_bitcast[BFloat16]()
         for s in range(whole):
@@ -257,7 +265,12 @@ def _pack_b[b_org: ImmOrigin](b: Tile[_BF, b_org], panel: Int, dst: _Bytes):
     var full = b.cols // 32
     var left = b.cols - 32 * full
     var mask = _lanes32(left)
+    var copied = 0
     for p in range(k // 2):
+        copied += 128 * full
+        if copied >= _AMX_NAP_BYTES:
+            copied = 0
+            _amx_stay_awake[7, 4, 6]()
         var r0 = b.addr(2 * p, 0)
         var r1 = b.addr(2 * p + 1, 0)
         var d = dst + 128 * p
@@ -326,6 +339,16 @@ struct _Sweep(Movable):
         self.c = c
 
 
+@always_inline
+def _next_block(ctrs: Pointer[Int64, MutUntrackedOrigin], wi: Int, workers: Int, blocks: Int, last: Int) -> Int:
+    """The row block after `last`, -1 when none is left. One thread just counts:
+    the shared counter would make it wait for its tile products (4% on small
+    calls)."""
+    if workers == 1:
+        return last + 1 if last + 1 < blocks else -1
+    return _claim(ctrs, wi, workers, 1, 0, blocks, True)
+
+
 def _worker[
     a_org: ImmOrigin, b_org: ImmOrigin
 ](
@@ -348,10 +371,11 @@ def _worker[
     # Prefetching C pays at a shallow K only (653x238x84 1.08x, 392x906x66
     # 1.14x; level to 0.97x past K 200).
     var sw = _Sweep(_CBlock(c.addr(0, 0), c.stride, 0, 0), acc, a.cols <= 160)
-    var next = _claim(ctrs, wi, workers, 1, 0, blocks, True)
+    var next = _next_block(ctrs, wi, workers, blocks, -1)
     if next < 0:
         return
     _amx_configure()
+    _amx_stay_awake[7, 4, 6]()
     if not packed:
         _pack_b(b, panel, own)
     while next >= 0:
@@ -371,9 +395,12 @@ def _worker[
                 sw.block[1, 2](ab, pb, bpk, steps, cb)
             else:
                 sw.block[1, 1](ab, pb, bpk, steps, cb)
-        next = _claim(ctrs, wi, workers, 1, 0, blocks, True)
+        next = _next_block(ctrs, wi, workers, blocks, next)
     sw.flush()
-    _amx_release()
+    if workers == 1:
+        _amx_release(m * n * a.cols)
+    else:
+        _amx_release()
 
 
 def bf16_rows_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int, pre: Int = 0, pre_panel: Int = 0):
@@ -568,38 +595,36 @@ def bf16_small_ok(m: Int, n: Int, k: Int) -> Bool:
     return work <= (1 << 21) and k <= 160 and n >= 20 and n <= 100 and m >= 32
 
 
+def bf16_rows_cost(m: Int, n: Int, k: Int) -> Int:
+    """The estimated time of `bf16_rows_gemm` on one core with the tile unit
+    awake, from 49 rows on, in 1/100 ns: the tile products, tiles of C, rows of
+    C, tiles of A and rows of B it takes. The weights are a least squares fit to
+    1440 random shapes up to 2^20 multiply-adds in loops on an Emerald Rapids
+    core, half of them within 10%. One tile of columns has weights of its own."""
+    var at = ceildiv(m, 16)
+    var nt = ceildiv(n, 16)
+    var steps = ceildiv(k, 32)
+    if nt == 1:
+        return 4080 + 2495 * at * steps + 237 * m + 292 * k
+    return 1109 * at * nt * steps + 1597 * at * nt + 1037 * at * steps + (63 * m + 248 * k) * ceildiv(n, 32)
+
+
 def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
-    """The products up to 2^21 the row split takes in a loop: a row block for
-    each worker (three workers of four read 0.6-1.6x from run to run:
-    80x59x237, 68x148x185), from 5 * 2^17 (128x64x64 0.9x) or, where this
-    kernel leads on one core too, from 2^19. A single j-tile from 2^19 and
-    seven row blocks (955x17x51 3.6x, 588x32x109 3.2x, 237x32x78 1.4x;
-    166x32x141 level, 128x32x256 0.74x). With fewer row blocks than workers,
-    49 to 96 rows on 4 cores, blocks of 16 rows from 3 * 2^18, where the
-    column split does not apply: 1.0-1.9x, geometric mean 1.3x (34 shapes).
-    33 to 48 rows make three blocks: 1.3x in loops of their own, 0.6-0.9x
-    right after a loop on all 4 cores."""
-    if m > 32 and ceildiv(m, 32) < workers:
-        if ceildiv(m, 16) < workers or n <= 32 or k < 16 or k > 500:
-            return False
-        return m * n * k >= (3 << 18) and not _loop_columns_ok(m, n, k, workers)
-    if m < 48:
+    """The products up to 2^21 the row split takes in a loop: those it needs
+    long enough for on one core that the threads pay. Emerald Rapids, 4 cores,
+    against the fastest other kernel on one core or several, by that time: from
+    2.4 us on 1.22x faster (441 random shapes, 0.84x at worst), at 2.0 to 2.4 us
+    1.09x (0.92x at worst), below that slower. Out: 48 rows and fewer, which
+    make three blocks of 16 (0.3-0.9x under 2^19), and a K under 12 with a wide
+    N, which AVX-512 runs on all cores from 2^19 (54x1179x9 0.69x, 154x788x8
+    0.75x; 776x97x9 1.4x)."""
+    if m <= 48 or k > 500:
         return False
-    if k < 16:
-        # From 2^19 AVX-512 uses every core, and more than four are unmeasured.
-        if m * n * k >= (1 << 19) and physical_cores() > 4:
-            return False
-        return m > 32 * workers and n <= 400 and bf16_short_ok(m, n, k)
-    if m * n * k < (1 << 19) or n < 16:
-        # Up to 48 deep, or on one j-tile, a row block costs enough to pay for
-        # the threads: 126x159x19 1.8x, 1007x15x38 2.1x, 2243x6x33 2.4x. Deeper
-        # it does not (98x30x96 0.95x).
-        return m > 32 * workers and n <= 400 and k <= 128 and (k <= 48 or n <= 16)
-    if 16 <= n <= 32:
-        return m > 192 and ceildiv(m, 32) > workers and 16 <= k <= 500
-    if m * n * k >= (5 << 17) and n > 32 and 16 <= k <= 500:
-        return True
-    return bf16_rows_ok(m, n, k)
+    # AVX-512 threads these over every core from 2^19, and more than four cores
+    # are not measured.
+    if k < 16 and m * n * k >= (1 << 19) and (n > 400 and k < 12 or physical_cores() > 4):
+        return False
+    return bf16_rows_cost(m, n, k) * (workers - 1) >= 185_000 * workers
 
 
 def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
@@ -623,10 +648,11 @@ def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 
 
 def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int = 0, pre_panel: Int = 0) -> Bool:
-    """C = A * B on several cores for a product of 2^18 to 2^21 multiply-adds
-    (2^17 to 2^22 at K under 16; from 2^19 over a prepacked B), 2-6 us on one core, if it is one of a loop of them or follows a threaded
-    AMX call (`amx_loop`). False, with nothing done, otherwise. `pre` and
-    `pre_panel` as in `bf16_rows_gemm`.
+    """C = A * B on several cores for a product of 2^17 to 2^21 multiply-adds
+    (to 2^22 at K under 16; from 2^19 over a prepacked B), 2-6 us on one core,
+    if it is one of a loop of them or follows a threaded AMX call (`amx_loop`).
+    False, with nothing done, otherwise. `pre` and `pre_panel` as in
+    `bf16_rows_gemm`.
 
     Emerald Rapids, 4 cores, against one core, 40 random shapes in loops of
     their own, separate processes: 1.0-2.5x, geometric mean 1.6x (32 more with
@@ -637,12 +663,11 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
     var n = b.cols
     var k = a.cols
     var work = m * n * k
-    # At K under 16 the tiles are half empty: the same work takes twice as long.
-    var least = (1 << 17) if k < 16 else (1 << 18)
+    var least = 1 << 17
     if pre != 0:
         least = 1 << 19
     # Past 2^21 the main sweep leads at K under 16, apart from a narrow C.
-    var most = (1 << 22) if k < 16 and not bf16_short_sweep_ok(m, n, k) else (1 << 21)
+    var most = (1 << 22) if k < 16 and bf16_short_ok(m, n, k) and not bf16_short_sweep_ok(m, n, k) else (1 << 21)
     if work < least or work > most:
         return False
     var workers = min(physical_cores(), 4)

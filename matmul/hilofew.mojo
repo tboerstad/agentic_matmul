@@ -18,6 +18,7 @@ NaN in A or B the call returns False, C undefined, for another route to run.
 from matmul.amx import (
     amx_awake,
     amx_note_awake,
+    _amx_load_config,
     _amx_release,
     _tile_dpbf16ps,
     _tile_load,
@@ -35,7 +36,7 @@ from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.memory import stack_allocation
 from std.sys import CompilationTarget
-from std.sys.intrinsics import PrefetchOptions, llvm_intrinsic, prefetch
+from std.sys.intrinsics import PrefetchOptions, prefetch
 
 comptime _Bytes = Pointer[UInt8, MutUntrackedOrigin]
 comptime _Accs = Pointer[Float32, MutUntrackedOrigin]
@@ -58,7 +59,7 @@ def _configure(rows: Int, blocks: Int):
     for t in range(8):
         cfg[16 + 2 * t] = 64
         cfg[48 + t] = UInt8(rows) if t <= last or t == 6 else 16
-    llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
+    _amx_load_config(cfg)
 
 
 @always_inline
@@ -209,7 +210,11 @@ def _few_worker[
                 accs = accs + _STRIP
             j += 16 * P
         p0 = p1
-    _amx_release()
+    # The caller alone, on the whole product.
+    if to_c and j1 - j0 == b.cols:
+        _amx_release(a.rows * a.cols * b.cols)
+    else:
+        _amx_release()
     if _special(top):
         bad[0] = 1
 
