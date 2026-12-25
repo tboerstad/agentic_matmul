@@ -17,6 +17,7 @@ NaN in A or B the call returns False, C undefined, for another route to run.
 
 from matmul.amx import (
     amx_awake,
+    amx_note_awake,
     _amx_release,
     _tile_dpbf16ps,
     _tile_load,
@@ -297,15 +298,15 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
     Out, where it lost: a K under 200, or 400 on 4 cores (12x92x666 and
     16x84x492 0.6x), a narrow N on one core (23x14x3224 0.84x), up to 12 rows
     with a large B (12x1231x1984 0.93x), and on one core a K so deep that the
-    split A fills the L2 (37x189x7548 0.72x, 31x788x5653 0.8x) and many rows
-    with a large B (40x3158x342 0.91x)."""
+    split A fills the L2 (37x189x7548 0.72x, 31x788x5653 0.8x; on 4 cores that
+    one and 14x900x7000 0.6x) and many rows with a large B (40x3158x342 0.91x)."""
     var elems = n * k
     if m < 8 or m > 48 or elems < 40000:
         return False
     if m <= 12 and elems > (1 << 20):
         return False
     if cores == 1:
-        # The split A has to stay in the L2 beside B.
+        # The split A has to stay in the L2.
         if k > (8000 if m <= 16 else (4800 if m <= 32 else 3500)):
             return False
         if m > 36 and elems > 900000:
@@ -313,6 +314,9 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
         return m >= 10 and n >= (32 if m <= 26 else 24) and k >= 200
     if k >= 600 and k >= 16 * n and n <= 100:
         return n >= 20 or (m >= 19 and n >= 6)
+    # Split by columns, each core holds the split A for all of K.
+    if (m <= 12 and k < 1000) or elems < 80000 or (k > 5000 and k < 8 * n):
+        return False
     return k >= (400 if m > 12 and n >= 100 else 600) and n >= (32 if m <= 26 else 20)
 
 
@@ -336,4 +340,10 @@ def f16_few_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
                 return False
         elif not amx_awake(m, n, k // 8):
             return False
-    return f16_few_gemm(c, a, b, cores, k >= 8 * n)
+    var split_k = k >= 8 * n
+    # As in `bf16_few_try`: a thread leaves a set of sums for the caller to add.
+    var threads = max(1, min(cores, ceildiv(k, 32) // 5)) if split_k else cores
+    if not f16_few_gemm(c, a, b, threads, split_k):
+        return False
+    amx_note_awake()
+    return True
