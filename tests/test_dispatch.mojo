@@ -240,6 +240,16 @@ def main() raises:
     check(33, 47, 51)
     check(50, 50, 50)
     check(80, 80, 80)
+    # Column-tile sweep on one core past 2^20 multiply-adds
+    # (`_one_core_sweep_ok`): short K at any N, narrow N with a deeper K, and
+    # the f64 column counts that stay on the packed kernel.
+    check(18, 3012, 26)
+    check(63, 3999, 21)
+    check(109, 1501, 16)
+    check(377, 87, 72)
+    check(601, 109, 110)
+    check(100, 499, 200)
+    check(250, 85, 110)
     # Masked-N partial-panel microkernel (last j-tile of an N-not-a-multiple-of-NR
     # shape). With TILE_N=64, NR=32 the last tile's remainder panel is (N mod 64)
     # wide if that is <= 32, else (N mod 64) - 32. These N sweep the remainder

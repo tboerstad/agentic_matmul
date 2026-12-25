@@ -232,6 +232,45 @@ def _box_fits_l2[dtype: DType, FAST: Bool = False](m: Int, n: Int, k: Int) -> Bo
         )
 
 
+def _one_core_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether the even tiles of matmul/smalltile.mojo beat the other f32 and
+    f64 kernels on one core past 2^20 multiply-adds. Each column tile of B stays
+    in the L1 down all the rows, and a prefetch hides the way to the next one.
+    Granite Rapids VM, separate processes in turns.
+
+    K of 16 to 64, any N: f64 / f32 18x3012x26 1.15x / 1.20x, 63x4000x28 1.17x /
+    1.16x, 108x1500x28 1.04x in both. C is written in short pieces of many rows,
+    which loses once C is past the L2, or a smaller share of it on a taller C
+    (f64 216x1500x16 0.60x, f32 216x4000x16 0.67x, 105x4952x22 0.86x).
+
+    K to 128 (200 up to 110 rows) and N of 5 vectors to 500 columns: mean 1.05x,
+    f32 377x87x72 1.10x, f64 600x109x110 1.10x. The packed kernel wins on a
+    deeper K (f64 600x150x180 0.86x) and with A past half the L2 (f64
+    1500x109x130 0.93x). In f64 its 4-vector tiles also win past 110 rows where
+    they cut N evenly or into a last one of 3 vectors (225x255x123 0.90x,
+    418x446x75 0.93x), and always at 10 to 12 vectors."""
+    comptime W = simd_width_of[dtype]()
+    comptime ELEM = size_of[Scalar[dtype]]()
+    if m < 9 or k < 16 or not small_sweep_ok[dtype](m, n, k):
+        return False
+    var l2 = l2_cache_size()
+    var vecs = ceildiv(n, W)
+    var even4 = dtype == DType.float64 and vecs >= 10 and (
+        vecs == 10 or (vecs + 1) % 4 <= 1
+    ) and (m > 110 or vecs <= 12)
+    if k <= 64:
+        var c_max = l2 if m <= 64 else (l2 * 3 // 4 if m <= 110 else l2 // 2)
+        return m * n * ELEM <= c_max and not (even4 and n <= 200)
+    return (
+        k <= (200 if m <= 110 else 128)
+        and vecs > 4
+        and n <= 500
+        and m * k * ELEM <= l2 // 2
+        and not even4
+    )
+
+
+@always_inline
 def _row_split_ok(m: Int, n: Int, k: Int) -> Bool:
     """f64 with 65 to 300 rows, 65 to 256 columns and a B that every core can
     keep in its L2: split the rows and read B in place (`nopack_gemm`). The
@@ -1442,6 +1481,16 @@ def matmul_dispatch[
                 if m >= 32 and k <= 256 and pool_warm_peek():
                     small_rows_gemm(c, a, b)
                     return
+
+        # The same sweep past 2^20 multiply-adds on one core.
+        if (
+            not on_amx
+            and physical_cores() == 1
+            and _one_core_sweep_ok[dtype](m, n, k)
+            and not row_stream_ok[dtype](m, n, k)
+        ):
+            small_gemm(c, a, b)
+            return
 
         # Shallow K over a C of 4 MB or more: written in row order, so the
         # prefetchers follow it when it comes from memory
