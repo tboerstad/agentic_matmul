@@ -1592,9 +1592,9 @@ def matmul_dispatch[
         # row dots win on several cores, random shapes in this range: 1.2-2.9x
         # in loops where K is at least M (9), 1.4-3.8x right after an f32
         # 300^3 call (18). Taller ones in a loop stay on the tiles, which are
-        # awake then (1260x2x92 0.79x, 235x3x188 0.69x). One
-        # core gains with 2 columns over a deep K (139x2x936 1.6x), not
-        # otherwise (265x2x274 0.81x, 704x2x894 0.72x).
+        # awake then (1260x2x92 0.79x, 235x3x188 0.69x). One core gains with
+        # 2 columns over a deep K (139x2x936 1.6x) but loses with more rows or
+        # a shorter K (265x2x274 0.81x, 704x2x894 0.72x).
         comptime if dtype == DType.bfloat16:
             var work_r = m * n * k
             if (n == 2 or n == 3) and m >= 48 and k >= 32 and work_r < (3 << 19) and (
@@ -2942,8 +2942,9 @@ def matmul_dispatch[
     ):
         # f16 (ACCURATE) widens A, and B from 32 rows, before the serial
         # tile, like the threaded no-pack routes (an f16 A broadcast costs two
-        # ALU ops per row and K step), and so does bf16: 64x64x64 1.67x, 80x80x50 1.61x,
-        # 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x; under 32 rows B
+        # ALU ops per row and K step), and so does bf16. f16: 64x64x64 1.67x,
+        # 80x80x50 1.61x, 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x;
+        # under 32 rows B
         # stays f16 (16x100x100 1.35x, 10x500x50 1.3x, 8x64x200 1.23x,
         # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more on
         # the 6x4 tile, most of all right after a bigger call left the caches

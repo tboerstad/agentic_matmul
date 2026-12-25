@@ -48,9 +48,9 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
     part. The weights, in 1/100 ns, are least squares fits to random shapes in
     loops on one Emerald Rapids core (1140 with M 2-800, N 4-2500, K 4-1200 for
     up to 48 rows, 366 for AVX-512). Picking by them took 1.006x of the faster
-    of the two on average (678 shapes, 12 of them 1.12-1.6x). There the kernel for few rows leads the two
-    other tile kernels or is level with them (386 shapes, 1.10x behind at
-    worst)."""
+    of the two on average (678 shapes, 12 of them 1.12-1.6x). There the kernel
+    for few rows leads the two other tile kernels or is level with them (386
+    shapes, 1.10x behind at worst)."""
     var at = ceildiv(m, 16)
     var nt = ceildiv(n, 16)
     var steps = ceildiv(k, 32)
