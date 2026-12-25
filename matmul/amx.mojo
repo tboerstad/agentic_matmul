@@ -74,8 +74,9 @@ rejected at instruction selection), and the dispatch gate folds to False.
 Using AMX at all needs a per-process opt-in from the kernel:
 `arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)` (one
 `external_call["syscall"]`), memoized together with the cpuid feature check
-in `amx_bf16_usable()`. Each worker invocation runs `ldtilecfg` (all 8 tiles
-16 rows x 64 bytes) and `tilerelease` around its j-tile range.
+in `amx_bf16_usable()`. Each worker invocation sets the tiles up (all 8 tiles
+16 rows x 64 bytes, `_amx_load_config`) and frees them (`_amx_release`) around
+its j-tile range.
 
 The dispatch gate (`amx_shape_ok_for[dtype]` + `amx_usable[dtype]`, both
 checked in dispatch.matmul_dispatch) keeps every other dtype and machine
@@ -357,7 +358,7 @@ def _ticks_and_core() -> Tuple[Int, Int]:
 
 
 @no_inline
-def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int) -> Bool:
+def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int, gain: Int = 0) -> Bool:
     """Whether a bf16 product `amx_small_bf16_ok` lets through should run on the
     tiles, given how long ago the last one asked.
 
@@ -373,7 +374,13 @@ def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int) -> Bool:
     Each core powers its own unit, so each keeps its own time and count.
     Without RECORD the ask leaves no trace, for a caller that may hand the
     call on to a route that asks again: a second ask within the same call
-    would take the first one for a loop."""
+    would take the first one for a loop.
+
+    A caller that has an estimate of how much sooner the tiles finish once they
+    are awake passes it as `gain`, in 1/100 ns: that decides instead of the
+    size, by whether it covers the wake-up. After an f32 300^3 call the two
+    meet at an estimated 0.75 us on 4 cores (34 random bf16 shapes, 0.48-0.9x
+    below, 1.0-4.1x above) and at 1.2 us on one."""
     var here = _ticks_and_core()
     var slots = amx_core_slots(here[1])
     var gap = here[0] - slots[AMX_SLOT_ASK]
@@ -395,9 +402,19 @@ def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int) -> Bool:
             >= 8192 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
         )
     )
+    if gain > 0:
+        var nap = _AMX_NAP_WAKE_ONE if physical_cores() == 1 else _AMX_NAP_WAKE
+        big = gain > (nap if gap < _AMX_NAP_TICKS else _AMX_COLD_WAKE)
     comptime if RECORD:
         slots[AMX_SLOT_STREAK] = _AMX_STREAK if big else streak
     return big
+
+
+# The `gain` from which waking the tile unit pays, in 1/100 ns: up to 0.4 ms
+# after the last ask, and after longer.
+comptime _AMX_NAP_WAKE = 75_000
+comptime _AMX_NAP_WAKE_ONE = 120_000
+comptime _AMX_COLD_WAKE = 300_000
 
 
 @no_inline
@@ -578,15 +595,58 @@ def _amx_configure():
     comptime for t in range(8):
         cfg[16 + 2 * t] = 64  # colsb, low byte
         cfg[48 + t] = 16  # rows
-    llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
+    _amx_load_config(cfg)
 
 
 @always_inline
-def _amx_release():
-    """Return the tile file to the init state so later thread work carries no
-    tile xstate."""
-    llvm_intrinsic["llvm.x86.tilerelease", NoneType]()
+def _amx_load_config(cfg: Pointer[UInt8, _]):
+    """Load the 64-byte aligned tile config `cfg`, unless this thread already
+    runs with it: reading the config back is almost free, while loading one
+    takes about 60 ns, and on a core shared with a busy hardware thread often
+    another 0.28 us once operands are copied and four tiles are filled after it
+    (Emerald Rapids, a C loop of those steps: 520 against 380 cycles, shared
+    1360 against 680). A load would also clear the tiles, so every kernel
+    clears or fills a tile before it adds to it."""
+    var now = stack_allocation[64, UInt8, alignment=64]()
+    llvm_intrinsic["llvm.x86.sttilecfg", NoneType](now)
+    var same = now.unsafe_load[width=64]().eq(cfg.unsafe_load[width=64]())
+    if not same.reduce_and():
+        llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
 
+
+@always_inline
+def _amx_release(work: Int = _AMX_KEEP_WORK + 1):
+    """Return the tile file to the init state so later thread work carries no
+    tile xstate. A product of up to `_AMX_KEEP_WORK` multiply-adds on the
+    calling thread passes its `work` and leaves the tiles set up, for the next
+    one in a loop."""
+    if work > _AMX_KEEP_WORK:
+        llvm_intrinsic["llvm.x86.tilerelease", NoneType]()
+
+
+# How many bytes a kernel may copy between two tile products before it sends one
+# more to keep the tile unit awake, see `_amx_stay_awake`.
+comptime _AMX_NAP_BYTES = 4096
+
+
+@always_inline
+def _amx_stay_awake[d: Int, a: Int, b: Int]():
+    """A tile product whose result nobody reads, into the free tile `d` from the
+    tiles `a` and `b`, whatever they hold.
+
+    The core puts its tile unit to sleep after about 0.2 us without a product,
+    and the next one then waits about 0.25 us (Emerald Rapids: four products take
+    160 cycles up to a pause of 500 cycles, and 730 after a longer one). Copying
+    operands for that long is enough. So the kernels send one of these when
+    they start, for calls that follow each other closely, and one for each
+    `_AMX_NAP_BYTES` they copy: 1.13x for `bf16_rows_gemm` on 70 random shapes of 2^13
+    to 2^19 multiply-adds. More of them get in the way of the real products (one for each 1024
+    bytes 1.07x)."""
+    _tile_dpbf16ps[d, a, b]()
+
+
+# The most multiply-adds after which a product leaves the tiles set up.
+comptime _AMX_KEEP_WORK = 1 << 20
 
 comptime _AMX_KC_TALL = 2048
 comptime _AMX_MIN_M = 8
@@ -2178,14 +2238,9 @@ def _amx_pad_k_tail[
 ):
     """Copy the partial trailing K step (the last k % 32 columns) of the 32
     A rows from i0 into a zero-padded 32x32 block, tile rows 64 bytes apart.
-    A row is copied as a whole 32-lane vector while at least 32 elements
-    remain between its K tail and the end of A: the lanes past the row's end
-    are then the following rows, valid memory, and the select zeroes them.
-    Closer to the end of A the row is copied element-wise. With K >= 32 that
-    is only the last row; with K < 32 a 32-lane load spans several rows, so
-    it is the last ceil(32 / K) rows (the vector load there ran up to 60
-    bytes past the buffer and faulted an unoptimized build with A against a
-    guard page)."""
+    Each row goes through one masked load, so nothing past its end is read,
+    and one whole store: the tile load that follows would wait for element
+    stores to reach the L1 (0.5 us in matmul/bf16few.mojo)."""
     var k = a.cols
     var k_rem = k % 32
     var lanes = SIMD[DType.int16, 32](0)
@@ -2193,19 +2248,10 @@ def _amx_pad_k_tail[
         lanes[i] = Int16(i)
     var live = lanes.lt(SIMD[DType.int16, 32](Int16(k_rem)))
     for r in range(32):
-        var src = a.addr(i0 + r, k - k_rem)
-        # Elements of A from `src` to the end of its last row.
-        var left = (a.rows - 1 - (i0 + r)) * a.stride + k_rem
-        if left >= 32:
-            var v = src.unsafe_load[width=32]()
-            (dst + r * 32).unsafe_store(
-                offset=0, val=live.select(v, SIMD[dtype, 32](0))
-            )
-        else:
-            for p in range(32):
-                dst[r * 32 + p] = Scalar[dtype](0)
-            for p in range(k_rem):
-                dst[r * 32 + p] = src[p]
+        (dst + r * 32).unsafe_store(
+            offset=0,
+            val=masked_load[32](a.addr(i0 + r, k - k_rem), live, SIMD[dtype, 32](0)),
+        )
 
 
 @always_inline
@@ -4621,7 +4667,11 @@ def _amx_sweep_worker[
             _tile_store[3](sc + 768, 64)
             _amx_narrow_rows(tl_row, pn_step, sc, 0, tl_n)
 
-    _amx_release()
+    # A K split hands each helper a sweep of its own.
+    if num_workers == 1 and not KS:
+        _amx_release(m * n * k)
+    else:
+        _amx_release()
 
 
 
