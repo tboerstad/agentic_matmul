@@ -702,17 +702,28 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     294x294x48 1.2x, 652x76x61 1.55x, 377x87x72 1.15x; K 28 to 47: 502x256x32
     1.3x, 236x1507x47 1.2x, 331x273x31 1.1x), and on one core 36 shapes
     0.96-1.8x. Spaced calls level; an f32 128^3 call right after one of these
-    0.93-1.05x.
+    0.93-1.05x. From 600 rows and 2^21 a K just past one step of 32, or from
+    21, gains as well: 31 random shapes in loops 0.9-1.7x, geometric mean 1.26x
+    (1295x93x41 1.7x, 606x448x35 1.4x, 1474x440x24 1.4x, 1181x241x22 1.14x,
+    839x64x42 0.91x), and under 600 rows a K from 38 (278x356x41 1.3x,
+    257x905x39 1.2x).
     Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), under 40
-    columns below 2^23 (`_narrow_ok` takes most of those), K of 27 and less (level) and half-empty tiles
-    (246x1073x33 0.89x)."""
+    columns below 2^23 (`_narrow_ok` takes most of those), a K of 27 and less
+    with fewer rows (319x1024x22 0.75x, 266x606x26 0.91x), and there also
+    half-empty tiles (246x1073x33 0.89x, 227x476x35 0.69x)."""
     var work = m * n * k
     var fill = _half_tile_fill(m, n, k)
+    if m >= 600 and n >= 40 and work >= (1 << 21) and (
+        (k >= 33 and fill >= 47) or (k >= 21 and fill >= 58)
+    ):
+        return True
     if m < 200 or fill < 57:
         return False
     if n >= 40 and k >= 48 and fill >= 65 and work >= (2 << 20):
         return True
     if n >= 96 and k >= 28 and fill >= 60 and work >= (5 << 19):
+        return True
+    if n >= 40 and k >= 38 and fill >= 57 and work >= (3 << 20):
         return True
     if m < 230:
         return False
@@ -793,11 +804,27 @@ def _one_core_half_ok(m: Int, n: Int, k: Int) -> Bool:
     (1236x113x27 1.83x, 1917x35x50 1.73x, 345x23x54 1.57x, 142x255x25 1.36x,
     68x36x197 level; in separate processes 267x28x76 1.12x, 295x31x81 1.17x).
     Out: under 17 columns (1020x10x75 0.88x), a K up to 18
-    (402x306x15 0.75x) and emptier tiles (1947x100x33 0.88x)."""
+    (402x306x15 0.75x) and emptier tiles (`_one_core_second_step_ok`)."""
     if m < 60 or n < 17 or m * n * k < (1 << 18):
         return False
     var fill = _half_tile_fill(m, n, k)
     return (k >= 21 and fill >= 50) or (k >= 19 and n >= 100 and fill >= 57)
+
+
+def _one_core_second_step_ok(m: Int, n: Int, k: Int) -> Bool:
+    """60 rows and more on one core at a K just past a step of 32: the second
+    step may be nearly empty, since the FMA routes are further behind there
+    than at K = 32. Only while the tile unit is awake. Emerald Rapids, one-core
+    build, in one process with the FMA routes: 22 shapes in loops 1.1-1.8x,
+    median 1.5x (736x120x34 1.8x, 726x200x33 1.7x, 1947x100x33 and 1370x52x33
+    1.6x, 82x33x49 1.1x), but with calls 40 ms apart 0.83-0.96x (1370x52x33
+    0.83x)."""
+    if m < 60 or n < 17 or k < 33 or m * n * k < (1 << 18):
+        return False
+    # Fuller ones are in `_one_core_half_ok`, and asking about a product twice
+    # makes the tile unit look awake.
+    var fill = _half_tile_fill(m, n, k)
+    return fill >= 40 and fill < 50
 
 
 def _one_core_small_c_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -833,13 +860,18 @@ def f16_hilo_small_ok(m: Int, n: Int, k: Int) -> Bool:
 
 
 def f16_hilo_loop_ok(m: Int, n: Int, k: Int) -> Bool:
-    """Products under 2^21 for one core that gain only in loops, while the tile
-    unit is awake: 1.32x (60 random shapes, one-core build, separate
-    processes), but 0.76-1.07x 4 ms apart (19x77x591 0.76x, 84x24x693 0.88x).
+    """Products for one core that gain only in loops, while the tile unit is
+    awake: those of `_one_core_second_step_ok`, and under 2^21 more: 1.32x (60
+    random shapes, one-core build, separate processes), but 0.76-1.07x 4 ms
+    apart (19x77x591 0.76x, 84x24x693 0.88x).
     None of them are in `f16_hilo_small_ok`. The half-full tiles of
     `_one_core_half_ok` from 2^19 too."""
     var work = m * n * k
-    if work >= (1 << 21) or work < (1 << 18) or physical_cores() != 1:
+    if work < (1 << 18) or physical_cores() != 1:
+        return False
+    if _one_core_second_step_ok(m, n, k):
+        return True
+    if work >= (1 << 21):
         return False
     if _one_core_few_ok(m, n, k):
         # 17x78x275 0.95x.

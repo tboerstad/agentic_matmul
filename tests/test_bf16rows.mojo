@@ -140,6 +140,10 @@ def main() raises:
     check_loop(1100, 7, 90)
     check_loop(40, 30, 21)
     check_loop(180, 50, 40)
+    # K under 16 over a larger C, on the main sweep (`bf16_short_sweep_ok`).
+    check_loop(90, 800, 13)
+    check_loop(400, 460, 12)
+    check_loop(40, 600, 9)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")

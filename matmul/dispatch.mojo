@@ -28,7 +28,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv
 from matmul.bf16few import bf16_few_try
-from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_small_ok
+from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1373,7 +1373,9 @@ def matmul_dispatch[
 
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
-        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel; while the
+        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16 or a
+                                               large C (`amx_shape_ok`,
+                                               `bf16_short_sweep_ok`); while the
                                                pool is warm bf16_rows_gemm for N <= 400,
                                                K 48-248 (`bf16_rows_ok`),
                                                and loops of products up to 2^21
@@ -1755,7 +1757,10 @@ def matmul_dispatch[
         comptime if dtype == DType.bfloat16:
             if not tiles:
                 var short = bf16_short_ok(m, n, k)
-                if short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
+                var sweep = bf16_short_sweep_ok(m, n, k)
+                if sweep and m * n * k >= (1 << 20):
+                    tiles = amx_usable[dtype]()
+                elif short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
                     # AVX-512 threads these, so only a loop on all cores beats it.
                     if amx_usable[dtype]() and bf16_loop_gemm(
                         rebind[Matrix[DType.bfloat16]](c),
@@ -1764,7 +1769,7 @@ def matmul_dispatch[
                     ):
                         amx_note_awake()
                         return
-                elif short or amx_small_bf16_ok(m, n, k):
+                elif short or sweep or amx_small_bf16_ok(m, n, k):
                     tiles = amx_usable[dtype]() and amx_awake(m, n, k)
         if tiles:
             comptime if dtype == DType.bfloat16:
