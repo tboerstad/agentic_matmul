@@ -149,6 +149,7 @@ matmul/           the library (a Mojo package)
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
   bf16few.mojo      bf16 on AMX tiles for up to 48 rows: 32 to 64 columns of B at a time through the L1
+  hilofew.mojo      f16 on bf16 AMX tiles for up to 48 rows: B split into hi and lo parts in the L1
   bf16rows.mojo     bf16 on AMX tiles for N <= 400, K <= 248: rows split, each worker with its own copy of B
   prepack.mojo      pack_b / matmul_prepacked: a bf16 or f16 B packed once for AMX
   matrix.mojo       Matrix, the row-major 2D buffer the kernels operate on

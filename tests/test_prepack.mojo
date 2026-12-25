@@ -148,7 +148,8 @@ def check16(m: Int, n: Int, k: Int) raises:
     # Where the split B serves the call, C has the bits of `f16_hilo_gemm`
     # with B split in the call; elsewhere those of `matmul_dispatch`, which
     # picks its route by whether the thread pool is warm: either is right,
-    # but not a mix of them.
+    # but not a mix of them. The pool is cold for `c2`
+    # and warm for the last of the calls into `c5`.
     var c2 = Matrix[H](m, n)
     var c3 = Matrix[H](m, n)
     matmul_dispatch(c2, a, b)
@@ -160,6 +161,10 @@ def check16(m: Int, n: Int, k: Int) raises:
     var c4 = Matrix[H](m, n)
     if pb.hilo and own and not f16_hilo_gemm(c4, a, pb.stub, 0, Int(pb.buf)):
         raise Error("f16_hilo_gemm declined a finite split B")
+    var c5 = Matrix[H](m, n)
+    for _ in range(4):
+        matmul_dispatch(c5, a, b)
+    var diff5 = 0
     var diff = 0
     var diff3 = 0
     var diff4 = 0
@@ -167,13 +172,15 @@ def check16(m: Int, n: Int, k: Int) raises:
         for j in range(n):
             if c[i, j] != c2[i, j]:
                 diff += 1
+            if c[i, j] != c5[i, j]:
+                diff5 += 1
             if own and c[i, j] != c3[i, j]:
                 diff3 += 1
             if pb.hilo and own and c4[i, j] != c3[i, j]:
                 diff4 += 1
     if diff4 > 0:
         raise Error(String("f16 split B ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from the split in the call in " + String(diff4) + " elements")
-    if diff > 0 and not (own and diff3 == 0):
+    if diff > 0 and diff5 > 0 and not (own and diff3 == 0):
         raise Error(String("f16 prepacked ") + String(m) + "x" + String(n) + "x" + String(k) + " differs from its plain routes in " + String(diff) + " elements")
 
 
