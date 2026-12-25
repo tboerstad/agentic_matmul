@@ -250,6 +250,11 @@ def main() raises:
     check(601, 109, 110)
     check(100, 499, 200)
     check(250, 85, 110)
+    # Copy-as-you-go tiles on one core (`pack_tile_ok`).
+    check(32, 384, 384)
+    check(27, 421, 170)
+    check(103, 135, 412)
+    check(45, 60, 600)
     # Column bands on one core (`_one_core_band_ok`): B near and past the L2,
     # K in one chunk and several, N and M tails.
     check(69, 368, 1133)

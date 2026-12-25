@@ -46,6 +46,7 @@ from matmul.packed import (
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.colblock import row_order_gemm, row_order_ok
+from matmul.packtile import pack_tile_gemm, pack_tile_ok
 from matmul.rowstream import (
     row_stream_gemm,
     row_stream_l2_gemm,
@@ -1383,6 +1384,8 @@ def matmul_dispatch[
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
+        M in 20..200, one core   pack_tile_gemm  f32/f64 on AVX-512, B in the L2
+                                               (`pack_tile_ok`)
         M in 33..300, one core   colband_gemm  f32/f64 on AVX-512, B near or past
                                                the L2 (`_one_core_band_ok`)
         M in 65..300, N 65..256  nopack_gemm   f64 on AVX-512, B in the L2: rows
@@ -1473,6 +1476,11 @@ def matmul_dispatch[
                 small_gemm(c, a, b)
             else:
                 serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+            return
+        # A B inside the L2 under a few dozen rows, on one core
+        # (matmul/packtile.mojo).
+        if not on_amx and physical_cores() == 1 and pack_tile_ok[dtype](m, n, k):
+            pack_tile_gemm(c, a, b)
             return
         # Medium M on one core, B packed under the first row block's FMAs.
         if (

@@ -199,12 +199,17 @@ def decode_gemv[
     # prefetch ran 1.05-1.28x the K split (f32 decode 1x11008x2048, 90 MB,
     # 1.17-1.25; f64 1x4096x4096 1.11); from 192 MB on the K split's long
     # sequential streams were level or ahead again (f64 1x16384x1900 0.87 on
-    # the column split). 16-bit B kept the K split (column split 0.75-1.0).
+    # the column split). Rows under 32 KB leave each core's columns too
+    # short to stream and stay on the K split (f32 1x1500x17000 1.5x,
+    # 1x768x34000 1.2-1.7x, f64 1x3000x4500 1.19x). 16-bit B kept the K
+    # split (column split 0.75-1.0).
     var col_split_band = False
     comptime if size_of[Scalar[dtype]]() >= 4:
         var b_bytes = k * n * size_of[Scalar[dtype]]()
         col_split_band = (
-            b_bytes > (64 << 20) and b_bytes <= (160 << 20) and amx_fp16_usable()
+            b_bytes > (64 << 20) and b_bytes <= (160 << 20)
+            and n * size_of[Scalar[dtype]]() >= 32768
+            and amx_fp16_usable()
         )
     if (
         m == 1

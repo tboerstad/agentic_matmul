@@ -141,6 +141,7 @@ matmul/           the library (a Mojo package)
   microkernel.mojo  RegisterTile, operand loaders, the three micro-kernels
   packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
   gemv.mojo         decode_gemv (M = 1)
+  packtile.mojo     medium f32/f64 products on one core, B copied under the first row block
   rowstream.mojo    few rows over a B past the L1 or L2, read in row order (f32, f64)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
@@ -480,6 +481,7 @@ mojo -I . bench/focus.mojo --quick       # fast single-epoch sanity check (NOT f
 python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
 bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes
+mojo -I . tests/test_packtile.mojo       # copy-as-you-go tiles vs naive, f32 and f64
 mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
 mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
