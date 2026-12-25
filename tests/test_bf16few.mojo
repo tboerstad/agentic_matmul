@@ -1,4 +1,4 @@
-# The bf16 AMX kernel for up to 16 rows (matmul/bf16few.mojo), called directly
+# The bf16 AMX kernel for up to 48 rows (matmul/bf16few.mojo), called directly
 # so it runs whatever the pool state and the dispatch gate say. Needs
 # AMX-BF16; elsewhere it prints SKIP.
 #
@@ -95,11 +95,11 @@ def main() raises:
     if not amx_bf16_usable():
         print("SKIP: no AMX-BF16")
         return
-    print("=== bf16 with up to 16 rows on AMX tiles ===")
+    print("=== bf16 with up to 48 rows on AMX tiles ===")
     var ns = [1, 15, 16, 17, 32, 33, 48, 64, 65, 96, 100, 128, 131, 200, 257, 321]
     var ks = [1, 31, 32, 33, 64, 65, 97, 128, 161, 300, 513, 640, 50, 16, 1000, 2]
-    for m in range(1, 17):
-        check(m, ns[m - 1], ks[(5 * m) % 16])
+    for m in range(1, 49):
+        check(m, ns[m % 16], ks[(5 * m) % 16])
         check(m, ns[(3 * m) % 16], ks[(7 * m) % 16])
         check(m, ns[(11 * m + 1) % 16], ks[(3 * m + 2) % 16])
     # B of 2^19 elements and more is fetched early.

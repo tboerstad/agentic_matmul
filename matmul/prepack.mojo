@@ -236,8 +236,8 @@ def matmul_prepacked[
     # The row split of narrow products, on the same terms as in
     # `matmul_dispatch`, over the packed B.
     comptime if dtype == _BF16:
-        # 2 to 16 rows (matmul/bf16few.mojo).
-        if m >= 2 and m <= 16 and k >= 16 and bf16_few_try(
+        # 2 to 48 rows (matmul/bf16few.mojo).
+        if m >= 2 and m <= 48 and k >= 16 and bf16_few_try(
             rebind[Matrix[_BF16]](c), rebind[Matrix[_BF16]](a), rebind[Matrix[_BF16]](pb.stub),
             Int(pb.buf), pb.tile_elems,
         ):
