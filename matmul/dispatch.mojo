@@ -1590,7 +1590,7 @@ def matmul_dispatch[
             return
         # The tiles are 1 in 5 full at 2 or 3 columns, so with bf16 too the
         # row dots win on several cores while the pool is up, random shapes in
-        # this range: 1.1-4x right after an f32 300^3 call (35). In loops the
+        # this range: 1.0-4x right after an f32 300^3 call (52). In loops the
         # tiles are awake, and only a deep K beats them: 1.2-2.9x with 2
         # columns from K = M (14), 1.3-2x with 3 from K = 4 M (4), but
         # 1260x2x92 0.79x and 235x3x188 0.69x. Into a cold pool the tiles win
