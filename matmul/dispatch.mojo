@@ -25,6 +25,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
+from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok, dot_rows_work
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
@@ -371,6 +372,29 @@ def _tiny_split_try[
         small_gemm(c, a, b)
         return True
     return split
+
+
+@no_inline
+def _dot_rows[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """`dot_rows_gemm` on one core or on all: from 5800 FMAs (about 1 us) on 4
+    cores while the pool is up, from 2^14 also in a loop of calls that let the
+    helpers fall asleep, and from 2^17 always."""
+    var cores = physical_cores()
+    var work = dot_rows_work[dtype](a.rows, c.cols, a.cols)
+    if cores == 1 or work * 4 < 5800 * cores:
+        dot_rows_gemm(c, a, b, 1)
+    elif work >= (1 << 17):
+        dot_rows_gemm(c, a, b, cores)
+    else:
+        var up = (
+            pool_is_warm() if work >= (1 << 14)
+            else pool_ready(cores) or loop_under_way()
+        )
+        var alone = sole_begin()
+        dot_rows_gemm(c, a, b, cores if up and alone and pool_free() else 1)
+        sole_end()
 
 
 @always_inline
@@ -1498,6 +1522,8 @@ def matmul_dispatch[
                                                (`bf16_small_ok`, `bf16_short_ok`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
+        N in 1..8, K from 8-80   dot_rows_gemm  f32/f64 on AVX-512: dot products in
+                                               whole vectors (`dot_rows_ok`)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
@@ -1555,8 +1581,47 @@ def matmul_dispatch[
 
     `precision` (see matmul/precision.mojo): ACCURATE, the default, keeps
     f32/f64 in their own dtype and accumulates f16/bf16 in f32. FAST runs f32
-    through the bf16 AMX tiles on AMX parts and lets f16 accumulate in f16
+    through the bf16 AMX tiles on AMX parts, up to 8 columns excepted, and lets f16 accumulate in f16
     on avx512fp16 targets; everything else is the same in both modes."""
+    comptime if (
+        (dtype == DType.float32 or dtype == DType.float64)
+        and CompilationTarget.has_avx512f()
+    ):
+        var m = a.rows
+        var n = c.cols
+        var k = a.cols
+        # Up to 8 columns: dot products along A's rows, in whole vectors
+        # (matmul/dotrows.mojo). Under FAST too, where the AMX tiles took over
+        # from 2^15 multiply-adds: 2.3x over them on 70 random f32 shapes.
+        if dot_rows_ok[dtype](m, n, k):
+            _dot_rows[dtype](c, a, b)
+            return
+        # As in the first rule of `_cascade`.
+        if n == 1 and m > 1 and k >= 32:
+            rowdot_gemm(c, a, b)
+            return
+        # Straight to a serial kernel. One row from 3 * 2^13 multiply-adds is
+        # left to gemv.mojo. Wider f32 shapes that run on AMX tiles under FAST
+        # start at 2^15.
+        var mnk = m * n * k
+        if mnk < (1 << 15 if m >= 2 else 3 << 13):
+            if m >= 2 and _tiny_split[dtype](c, a, b, mnk):
+                return
+            if small_sweep_ok[dtype](m, n, k):
+                small_gemm(c, a, b)
+            else:
+                serial_gemm[dtype, 6, 2](c, a, b)
+            return
+    _cascade[dtype, precision](c, a, b)
+
+
+@no_inline
+def _cascade[
+    dtype: DType, precision: Precision
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """The routes of `matmul_dispatch` past the small f32 and f64 products. A
+    function of its own because the compiler moves most of its size tests to
+    the top, where they cost every small product 10 ns or more."""
     # Only f16 has a FAST variant of the cascade's kernels (native f16
     # arithmetic); every other dtype instantiates them once.
     comptime FAST = precision == Precision.FAST and dtype == DType.float16
@@ -1597,16 +1662,6 @@ def matmul_dispatch[
         var on_amx = False
         comptime if precision == Precision.FAST and dtype == DType.float32:
             on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
-        if not on_amx and mnk_s < (1 << 15) and m >= 2:
-            # Straight to a serial kernel: the walk down this cascade cost
-            # 70-100 ns on calls of a few hundred.
-            if _tiny_split[dtype](c, a, b, mnk_s):
-                return
-            if small_sweep_ok[dtype](m, n, k):
-                small_gemm(c, a, b)
-            else:
-                serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
-            return
         # A B inside the L2 under a few dozen rows, on one core
         # (matmul/packtile.mojo).
         if not on_amx and physical_cores() == 1 and pack_tile_ok[dtype](m, n, k):
