@@ -2765,6 +2765,18 @@ def amx_bf16_gemm[
                     _AMX_PIECE_STEPS, 1,
                 )
                 return
+        # On one core, up to 48 rows over a K past 3072: all of K in one
+        # block, so the L1 ring (`_amx_ring_steps`, `_amx_tall_tile`) serves
+        # these shapes too.
+        comptime if dtype == DType.bfloat16:
+            if (
+                pre == 0
+                and a.rows <= 48
+                and g[0] < a.cols
+                and physical_cores() == 1
+            ):
+                amx_bf16_gemm_geo(c, a, b, a.cols, 1, 64)
+                return
         var nt = g[4]
         # On one core, bf16 at 49-191 rows with N from 256 and K 800-1099
         # runs faster in L1 pieces of A with plain B
