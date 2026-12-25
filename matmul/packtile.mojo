@@ -184,8 +184,8 @@ def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     rows (f64 400x1000x700 0.83x); f64 on 44-63 rows with 700-1800 columns (level
     in a loop, 53x864x271 0.88x after a pause) or with a narrow N under 2^21
     multiply-adds (55x120x200 0.88x); f32 under 90 rows with up to 300 columns
-    (51x199x134, 83x163x144 0.93x) or 80 with more; and a K past 700 to 1000 (f32 1000x1000x1500 0.95x). Other core counts are
-    unmeasured."""
+    (51x199x134, 83x163x144 0.93x) or 80 with more; and a K past 700
+    to 1000 (f32 1000x1000x1500 0.95x). Other core counts are unmeasured."""
     if (
         physical_cores() != 4
         or k < 100 or k > 1000
