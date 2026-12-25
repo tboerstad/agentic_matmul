@@ -5,6 +5,7 @@
 # groups than cores, then one shape per dtype that dispatch sends there.
 # Run from the repo root: mojo -I . tests/test_rowstream.mojo
 from matmul import Matrix, matmul_dispatch
+from matmul.dotrows import dot_rows_ok
 from matmul.rowstream import (
     row_stream_gemm,
     row_stream_l2_gemm,
@@ -14,6 +15,7 @@ from matmul.rowstream import (
     row_stream_small_ok,
 )
 from std.math import abs
+from std.sys import CompilationTarget
 
 
 def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
@@ -100,6 +102,10 @@ def check_small[dtype: DType](m: Int, n: Int, k: Int) raises:
     var first = Matrix[dtype](m, n)
     row_stream_small_gemm(first, a, b, threads=False)
     var routed = row_stream_small_ok[dtype](m, n, k)
+    # On AVX-512 the dispatch asks for the dot products of dotrows.mojo first.
+    comptime if CompilationTarget.has_avx512f():
+        if dot_rows_ok[dtype](m, n, k):
+            routed = False
     for rep in range(21):
         var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
         if rep == 0:
