@@ -1437,7 +1437,7 @@ def matmul_dispatch[
                                                over the warm cores
         M in 4..128, B in L2     row_stream_l2_gemm  the same walk on one core
                                                (`row_stream_l2_ok`)
-        K in 20..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
+        K in 10..256, big C      row_order_gemm  f32/f64 on AVX-512: C written in
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack

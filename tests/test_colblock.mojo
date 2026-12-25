@@ -58,10 +58,14 @@ def run[dtype: DType]() raises:
     for m in ms:
         check[dtype](m, 501, 33, step=5)
         check[dtype](m, 2003, 33, step=11)
+    # Several column blocks, the last one short.
+    check[dtype](97, 3301, 97, step=13)
     # Through dispatch: a wide N and a tall C, routed here in f64 on up to 4
     # cores and in f32 on one.
     check[dtype, True](121, 9603, 75, step=97)
     check[dtype, True](2503, 2101, 41, step=97)
+    # A C past 90 MB, routed here on up to 4 cores.
+    check[dtype, True](5003, 5003, 17, step=997)
 
 
 def main() raises:
