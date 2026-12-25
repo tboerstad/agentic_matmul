@@ -144,6 +144,10 @@ def main() raises:
     check_loop(90, 800, 13)
     check_loop(400, 460, 12)
     check_loop(40, 600, 9)
+    # 17 to 42 rows on the few-row kernel (`_idle_threads`).
+    check_loop(21, 1264, 101)
+    check_loop(30, 118, 740)
+    check_loop(33, 253, 249)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")
