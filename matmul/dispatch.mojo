@@ -1297,8 +1297,10 @@ def _bf16_fma_rows_ok() -> Bool:
     16x2000x100 2.4x, 24x4000x16 1.8x, 8x4096x64 1.33x). The callers keep
     the FMA routes on one core where the tile kernel held or lost: 2-8 rows
     on the K split (4x64x4000 0.72x, 2x64x8000 0.48x, 8x128x4000 0.73x
-    through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and
-    25-31 rows under 2^21 on the column split (28x986x54 0.94x). The core
+    through dispatch) and under 2^21 on the K split (9x40x4000 0.92x). 25-31
+    rows under 2^21 used to stay on the column split too, but the tile kernel
+    now runs them 1.2-2.7x faster (65 shapes, N 1000-3500, K 16-64, geometric
+    mean 1.7x). The core
     count comes from a static slot: the runtime query costs a cold call
     2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold on 4 cores)."""
     return physical_cores() > 1
@@ -1634,11 +1636,7 @@ def matmul_dispatch[
             )
             and amx_usable[dtype]()
             and pool_is_warm()
-            and (
-                dtype != DType.bfloat16
-                or (m >= 25 and mnk_b < (1 << 21))
-                or _bf16_fma_rows_ok()
-            )
+            and (dtype != DType.bfloat16 or _bf16_fma_rows_ok())
         ):
             comptime if simd_width_of[DType.float32]() == 16:
                 comptime assert BF16_NCOLS_KMAX >= 128, "the band's K fits bf16_ncols_gemm"
