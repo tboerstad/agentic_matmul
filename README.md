@@ -141,7 +141,7 @@ matmul/           the library (a Mojo package)
   microkernel.mojo  RegisterTile, operand loaders, the three micro-kernels
   packed.mojo       packed_gemm (the workhorse) and the pack-B-only 2D grid
   gemv.mojo         decode_gemv (M = 1)
-  packtile.mojo     medium f32/f64 products on one core, B copied under the first row block
+  packtile.mojo     medium f32/f64 products, B copied under the first row block of each tile
   rowstream.mojo    few rows over a B past the L1 or L2, read in row order (f32, f64)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
