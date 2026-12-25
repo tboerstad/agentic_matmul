@@ -774,7 +774,9 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     (`_one_core_small_c_ok`). From 60 rows `_one_core_half_ok` takes narrower
     N and emptier tiles."""
     var work = m * n * k
-    if work >= (1 << 19) and _one_core_half_ok(m, n, k):
+    # Smaller ones ask first whether the tile unit is awake
+    # (`f16_hilo_loop_ok`): 758x38x41 0.77x when calls are 4 ms apart.
+    if work >= (1 << 21) and _one_core_half_ok(m, n, k):
         return True
     if work >= (1 << 21) and (_one_core_few_ok(m, n, k) or _one_core_small_c_ok(m, n, k)):
         return True
@@ -792,12 +794,7 @@ def _one_core_half_ok(m: Int, n: Int, k: Int) -> Bool:
     68x36x197 level; in separate processes 267x28x76 1.12x, 295x31x81 1.17x).
     Out: under 17 columns (1020x10x75 0.88x), a K up to 18
     (402x306x15 0.75x) and emptier tiles (1947x100x33 0.88x)."""
-    var work = m * n * k
-    if m < 60 or n < 17 or work < (1 << 18):
-        return False
-    # `f16_hilo_loop_ok` asks first whether the tile unit is awake: 84x24x693
-    # 0.88x when calls are 4 ms apart.
-    if m * n < 2048 and work < (1 << 21):
+    if m < 60 or n < 17 or m * n * k < (1 << 18):
         return False
     var fill = _half_tile_fill(m, n, k)
     return (k >= 21 and fill >= 50) or (k >= 19 and n >= 100 and fill >= 57)
@@ -839,14 +836,15 @@ def f16_hilo_loop_ok(m: Int, n: Int, k: Int) -> Bool:
     """Products under 2^21 for one core that gain only in loops, while the tile
     unit is awake: 1.32x (60 random shapes, one-core build, separate
     processes), but 0.76-1.07x 4 ms apart (19x77x591 0.76x, 84x24x693 0.88x).
-    None of them are in `f16_hilo_small_ok`."""
+    None of them are in `f16_hilo_small_ok`. The half-full tiles of
+    `_one_core_half_ok` from 2^19 too."""
     var work = m * n * k
     if work >= (1 << 21) or work < (1 << 18) or physical_cores() != 1:
         return False
     if _one_core_few_ok(m, n, k):
         # 17x78x275 0.95x.
         return m >= 19 or work >= (1 << 19)
-    return work >= (1 << 19) and _one_core_small_c_ok(m, n, k)
+    return work >= (1 << 19) and (_one_core_small_c_ok(m, n, k) or _one_core_half_ok(m, n, k))
 
 
 def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
