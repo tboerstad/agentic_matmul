@@ -283,7 +283,7 @@ def _few_run[
     # next piece of K. A spare line after each worker's, so that those of two
     # workers do not lie a whole number of pages apart.
     var per = strips * _STRIP + 16
-    var ws = Scratch(per * w * 4 + 64 if split_k or steps > piece else 64)
+    var ws = Scratch(per * w * 4 + 64 if split_k or steps > piece else 0)
     var base = _Accs(unsafe_from_address=(Int(ws.ptr) + 63) & ~63)
     # An address that is never read: no packed B.
     var pp = _BPtr(unsafe_from_address=pre if PRE else 64)
