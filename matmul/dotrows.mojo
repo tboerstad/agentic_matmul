@@ -64,7 +64,7 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return k >= (24 if m >= 16 else 32) and (k <= DEEP or m >= 24)
     if n == 3:
         if m < 16:
-            return k >= (48 if m >= 8 else 80) and k <= 8192
+            return k >= (48 if m >= 8 else 80) and k <= (8192 if F32 else 4096)
         return k >= 32 and k <= 1 << 16
     comptime if F32:
         if n == 4:
@@ -84,7 +84,8 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             n <= 6
             and m >= 16
             and k >= (48 if n == 5 else 80)
-            and k < (1024 if m < 32 else 1 << 15)
+            and k < (512 if m < 32 else 1 << 15)
+            and (n == 5 or m >= 96 or k < 256)
             and m * k <= (1 << 18)
         )
 
@@ -97,9 +98,9 @@ def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
     comptime STEP = 2 * simd_width_of[dtype]()
     var end = k % STEP
     if m * k < (1 << 17):
-        return end >= 8 and m * k >= 192 and (k >= 12 or m >= 64)
+        return end >= 8 and m >= 8 and m * k >= 192 and (k >= 12 or m >= 64)
     # Few rows that all fit rowdot.mojo's blocks: f32 24x1x10000 3 us against 6.6.
-    if dtype == DType.float32 and m >= 16 and k >= 4096:
+    if dtype == DType.float32 and m >= 16 and k >= 2048:
         return False
     return m * k * size_of[Scalar[dtype]]() <= 3 << 20 or (
         dtype == DType.float32 and k < 2 * STEP and end >= 8

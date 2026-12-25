@@ -57,8 +57,8 @@ defaults: f64 and f32 compute in their own dtype, and f16 and bf16 accumulate
 in f32 on every route (the packed kernel keeps a narrow C's partial sums in an
 f32 staging copy across K-panels). f16 max_rel against an f64 reference is
 about 5e-4 at any K, the same as torch. `Precision.FAST` is opt-in: on an AMX
-part f32 runs through the bf16 tile kernel (A rounded to bf16 per block inside
-each worker, B as it packs, f32 accumulation), like
+part f32 past 8 columns runs through the bf16 tile kernel (A rounded to bf16 per
+block inside each worker, B as it packs, f32 accumulation), like
 `torch.set_float32_matmul_precision("medium")`, with the same error as torch
 there (max_rel 1e-3 to 6e-3); and f16 keeps native f16 accumulation on
 avx512fp16 targets (max_rel ~1% at K=3072, ~8% at K=8192). On the 4-core

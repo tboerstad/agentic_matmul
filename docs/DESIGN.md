@@ -1594,23 +1594,24 @@ shapes (`dot_rows_ok`). This one keeps one column over an A past 3 MB.
 
 ## Up to 8 columns of f32 and f64: dot products in whole vectors
 
-rowdot.mojo ended each row with a scalar loop, reduced every sum by itself and
-kept 131072 multiply-adds per worker. f32 1470x4x42 took 45 us on 4 cores, where
-one core with the small-product sweep took 15. matmul/dotrows.mojo masks the last
-vector of a row, adds up to 16 sums at a time with blends and one shuffle per
-pair, and copies B with shuffles, each worker for itself on its stack. The same
-shape takes about 3 us. The other kernels hold C's rows in vectors and leave most
+rowdot.mojo reduces every sum by itself, copies B element by element and keeps
+131072 multiply-adds per worker. matmul/dotrows.mojo adds up to 16 sums at a time
+with blends and one shuffle per pair, and copies B with shuffles, each worker for
+itself on its stack. The other kernels hold C's rows in vectors and leave most
 lanes empty with so few columns, so dot products also win up to 8 columns in f32
-and 6 in f64, from a K that grows with the columns (`dot_rows_ok`).
+and 6 in f64, from a K that grows with the columns (`dot_rows_ok`). Under FAST f32
+takes them too: 2.3x over the AMX tiles on 70 random shapes.
 
-Granite Rapids VM, separate processes against main in random order, 60 random
+Granite Rapids VM, separate processes against main in random order, 90 random
 shapes per type with M times K from 2^7 to 2^20:
 
 | | f32 | f64 |
 |---|---|---|
-| 4 cores, in a loop | mean 1.81x | mean 1.40x |
-| 4 cores, right after an f32 300^3 | mean 1.71x | mean 1.33x |
-| 4 cores, 2 ms idle before each call | mean 1.44x | mean 1.12x |
+| 4 cores, in a loop | mean 1.60x | mean 1.46x |
+| 4 cores, right after an f32 300^3 | mean 1.49x | mean 1.34x |
+| 1 core, in a loop | mean 1.72x | mean 1.41x |
+
+One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
 
 B's K blocks are 24 KB, and 64 KB when A is past 2.5 MB. With the short block a
 large A lost up to half its speed right after another call, since every block
@@ -1626,8 +1627,8 @@ What stays with the older routes:
 - One column over an A past 3 MB. rowdot.mojo reads 8 rows with 2 vectors each,
   and that came from the L3 up to four times as fast as 12 rows with one vector
   (f64 3000x1x480 90 us against 420).
-- Products of 30-120 ns with a short K, such as f32 2x3x16, and one column whose K
-  is a whole number of steps. The setup costs more than the masked end saves.
+- Products of 30-120 ns with a short K, such as f32 2x3x16, and small products of one
+  column whose K is a whole number of steps. The setup costs more there.
 - f64 with 5-6 columns when A is past the L2.
 
 ## Tiny products and the size of the dispatch function
