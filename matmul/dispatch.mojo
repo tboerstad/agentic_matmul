@@ -1333,7 +1333,7 @@ def matmul_dispatch[
     target walks the same cascade of gates. The kernel column is the
     32-register pick (AVX-512, NEON), tuned on a 4-core AVX-512 Xeon in f64:
 
-        bf16 + AMX, M in 2..16   bf16_few_gemm  K >= 16, 64 columns of B at a time
+        bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel; while the
                                                pool is warm bf16_rows_gemm for N <= 400,
@@ -1510,10 +1510,10 @@ def matmul_dispatch[
             row_stream_gemm(c, a, b)
             return
 
-    # bf16 with 2 to 16 rows on an AMX part: one tile holds all of A, 64 columns
-    # of B at a time (matmul/bf16few.mojo).
+    # bf16 with 2 to 48 rows on an AMX part: B goes through the L1, up to 64
+    # columns at a time (matmul/bf16few.mojo).
     comptime if dtype == DType.bfloat16:
-        if m <= 16 and m >= 2 and k >= 16 and amx_usable[dtype]():
+        if m <= 48 and m >= 2 and k >= 16 and amx_usable[dtype]():
             if bf16_few_try(
                 rebind[Matrix[DType.bfloat16]](c),
                 rebind[Matrix[DType.bfloat16]](a),
