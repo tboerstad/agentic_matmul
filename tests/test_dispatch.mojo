@@ -255,6 +255,8 @@ def main() raises:
     check(27, 421, 170)
     check(103, 135, 412)
     check(45, 60, 600)
+    check(33, 722, 1907)          # B past the L2, fetched one tile ahead
+    check(29, 251, 1301)
     # The same tiles split over 4 cores (`pack_tile_bands`): one, two and four
     # bands of rows.
     check(22, 542, 738)
