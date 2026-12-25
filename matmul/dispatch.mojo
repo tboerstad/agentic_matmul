@@ -1589,21 +1589,25 @@ def matmul_dispatch[
             rowdot_gemm(c, a, b)
             return
         # The tiles are 1 in 5 full at 2 or 3 columns, so with bf16 too the
-        # row dots win on several cores, random shapes in this range: 1.2-2.9x
-        # in loops where K is at least M (9), 1.4-3.8x right after an f32
-        # 300^3 call (18). Taller ones in a loop stay on the tiles, which are
-        # awake then (1260x2x92 0.79x, 235x3x188 0.69x). One core gains with
-        # 2 columns over a deep K (139x2x936 1.6x) but loses with more rows or
-        # a shorter K (265x2x274 0.81x, 704x2x894 0.72x).
+        # row dots win on several cores while the pool is up, random shapes in
+        # this range: 1.1-4x right after an f32 300^3 call (35). In loops the
+        # tiles are awake, and only a deep K beats them: 1.2-2.9x with 2
+        # columns from K = M (14), 1.3-2x with 3 from K = 4 M (4), but
+        # 1260x2x92 0.79x and 235x3x188 0.69x. Into a cold pool the tiles win
+        # (500x2x310 every 20 ms 0.36x). One worker gains with 2 columns over
+        # a deep K (139x2x936 1.6x) and loses with more rows or a shorter K
+        # (265x2x274 0.81x, 704x2x894 0.72x); from 2^18 multiply-adds the row
+        # dots would wake a cold pool.
         comptime if dtype == DType.bfloat16:
             var work_r = m * n * k
+            var one_core = num_physical_cores() == 1
             if (n == 2 or n == 3) and m >= 48 and k >= 32 and work_r < (3 << 19) and (
                 (
-                    work_r >= (1 << 17) and num_physical_cores() > 1
+                    work_r >= (1 << 17) and not one_core and pool_warm_peek()
                     # A gain of next to nothing: only a loop reads as awake.
-                    and (k >= m or not amx_awake(m, n, k, 1))
+                    and (k >= (m if n == 2 else 4 * m) or not amx_awake(m, n, k, 1))
                 )
-                or (n == 2 and m > 48 and k >= 300 and work_r < (1 << 19))
+                or (n == 2 and m > 48 and k >= 300 and work_r < ((1 << 19) if one_core else (1 << 18)))
             ):
                 rowdot_gemm(c, a, b)
                 return
@@ -2908,18 +2912,20 @@ def matmul_dispatch[
         # loops 1.1-2.9x, 902x4x93 4.3x; after an f32 300^3 call 0.9-3.4x).
         # From 2^18 under 48 rows the 6-row tile below splits more evenly
         # (33x12x755 0.8x).
-        if (
+        var narrow = (
             n <= 16 and m >= (24 if mnk_h < (1 << 18) else 48) and m * k >= 9000
-            and mnk_h < (1 << 19) and pool_is_warm()
-        ):
-            nopack_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
-            return
-        if (
+            and mnk_h < (1 << 19)
+        )
+        var wide = (
             (1 << 17) <= mnk_h < (1 << 19)
             and m >= (32 if mnk_h >= (1 << 18) else (48 if n % 16 != 0 else Int.MAX))
-            and pool_is_warm()
-        ):
-            nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+        )
+        # Asked once for both: a second ask in one call finds the pool warm.
+        if (narrow or wide) and pool_is_warm():
+            if narrow:
+                nopack_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
+            else:
+                nopack_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
             return
         # 2-31 rows from 192 columns and K = 24 split C's columns on
         # widened A, as f32 does above (warm: 13x777x33 1.8x, 24x400x40
