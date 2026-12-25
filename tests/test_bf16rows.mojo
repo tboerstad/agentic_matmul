@@ -130,6 +130,16 @@ def main() raises:
     check_loop(400, 17, 130)
     check_loop(53, 181, 180)
     check_loop(82, 211, 171)
+    # K under 16, from the tiles of one core to a loop on all, and few columns.
+    check_loop(60, 50, 13)
+    check_loop(139, 197, 8)
+    check_loop(150, 97, 15)
+    check_loop(700, 333, 11)
+    check_loop(28, 90, 12)
+    check_loop(645, 13, 40)
+    check_loop(1100, 7, 90)
+    check_loop(40, 30, 21)
+    check_loop(180, 50, 40)
     for v in [inf[DType.bfloat16](), -inf[DType.bfloat16](), nan[DType.bfloat16]()]:
         check_special(v)
     print("  inf and NaN | OK")
