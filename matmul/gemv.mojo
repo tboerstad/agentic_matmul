@@ -131,9 +131,10 @@ def gemv_cols_gemm[
 def gemv_cols_ok[dtype: DType](n: Int, k: Int) -> Bool:
     """One row of f32 or f64 below the sizes that `decode_gemv` takes, where a
     warm pool pays: from 1.5 * 2^15 multiply-adds in f32 and half that in f64,
-    with 25 columns or more in f64 and 128 in f32 (f32 1x95x628 0.74x). A wide N needs more work, since a
-    short K is mostly loads and stores of C (f32 1x4000x11 0.65x), and under
-    200 columns a long K goes to the K split (f64 1x165x1264 0.74x).
+    with 25 columns or more in f64 and 128 in f32 (f32 1x95x628 0.74x). A wide N
+    needs more work, since a short K is mostly loads and stores of C (f32
+    1x4000x11 0.65x), and under 200 columns a long K goes to the K split (f64
+    1x165x1264 0.74x).
 
     Granite Rapids VM, 4 cores, in a loop: 1.2-2x up to 2^17 multiply-adds and
     1.5-5x from there to 2^18, where one core had read B from its L2 or the L3
