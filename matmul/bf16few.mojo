@@ -399,20 +399,25 @@ def _idle_threads(m: Int, n: Int, k: Int) -> Int:
     (31x1300x117 0.8x)."""
     var work = m * n * k
     var cores = physical_cores()
-    if cores < 3 or m < 17:
+    # More cores are unmeasured, and the column split uses all of them on part
+    # of these shapes.
+    if cores < 3 or cores > 4 or m < 17:
         return 0
-    var four = min(cores, 4)
-    if m < 32 and work > (1 << 21) and work <= (1 << 22) and k >= 28:
+    # From K 3000 a K split over the cores takes a narrow N.
+    if (
+        m < 32 and work > (1 << 21) and work <= (1 << 22) and k >= 28 and k < 3000
+        and (k > 48 or n < 4000)
+    ):
         # `pool_is_warm` says yes to calls 4 ms apart too, whose helpers sleep
         # (21x1264x101 0.43x).
-        if amx_loop(four) or (pool_ready(four) and amx_one_caller()):
-            return four
+        if amx_loop(cores) or (pool_ready(cores) and amx_one_caller()):
+            return cores
         return 0
     if (
         m >= 29 and m <= 42 and n >= 88 and n <= 256 and n % 32 != 0 and k >= 180
         and work >= (1 << 20) and work <= (1 << 21)
     ):
-        return four if amx_loop(four) else 0
+        return cores if amx_loop(cores) else 0
     return 0
 
 
