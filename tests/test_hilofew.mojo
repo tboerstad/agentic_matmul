@@ -67,7 +67,8 @@ def check(m: Int, n: Int, k: Int) raises:
     for workers in range(1, 5):
         for split_k in [False, True]:
             var c = Matrix[F16](m, n, fill=nan[F16]())
-            if not f16_few_gemm(c, a, b, workers, split_k):
+            # K whole and in pieces of 1 and 2 steps.
+            if not f16_few_gemm(c, a, b, workers, split_k, workers % 3):
                 raise Error("declined finite operands: M=", m, "N=", n, "K=", k)
             close(c, dot, mag, String("workers=", workers, " split_k=", split_k))
     # Twice in a row and more, so that the dispatch finds a warm pool.
@@ -119,6 +120,8 @@ def main() raises:
     # Deep and narrow, where the dispatch splits K.
     check(20, 40, 2302)
     check(31, 19, 2540)
+    # K in pieces of 32 steps on one thread.
+    check(17, 49, 3601)
     for v in [inf[F16](), -inf[F16](), nan[F16]()]:
         check_special(v)
     print("  inf and NaN decline | OK")

@@ -98,15 +98,18 @@ def _strip[
     R: Int, P: Int, FAR: Bool, b_org: ImmOrigin
 ](
     b: Tile[_F16, b_org], ap: _Bytes, buf: _Bytes, accs: _Accs,
-    s0: Int, s1: Int, j0: Int, cols: Int, mut top: _Top,
+    s0: Int, s1: Int, j0: Int, cols: Int, mut top: _Top, more: Bool = False,
 ):
     """The products of R blocks of rows of the split A at `ap`, over the 32-deep
     K steps s0 .. s1, with the columns j0 .. j0 + cols of B (P panels of 16),
     summed into `accs`, one tile after the other, all panels of a block
-    first."""
+    first. With `more` they are added to the sums there."""
     comptime A_STEP = _PAIR * ceildiv(R, 2)
     comptime for t in range(R * P):
-        _tile_zero[t]()
+        if more:
+            _tile_load[t](accs + 256 * t, 64)
+        else:
+            _tile_zero[t]()
     for s in range(s0, s1):
         _split_step[P, FAR](b, buf, 32 * s, j0, cols, top)
         var a = ap + (s - s0) * A_STEP
@@ -166,7 +169,7 @@ def _few_worker[
     R: Int, FAR: Bool, b_org: ImmOrigin, a_org: ImmOrigin, c_org: MutOrigin
 ](
     b: Tile[_F16, b_org], a: Tile[_F16, a_org], c: Tile[_F16, c_org],
-    s0: Int, s1: Int, j0: Int, j1: Int, parts: _Accs, to_c: Bool, bad: _Accs, ap: _Bytes,
+    s0: Int, s1: Int, j0: Int, j1: Int, parts: _Accs, to_c: Bool, bad: _Accs, ap: _Bytes, piece: Int,
 ):
     """The columns j0 .. j1 of the product, j0 a multiple of 32, over the K
     steps s0 .. s1: rounded into C with `to_c`, else left in `parts`, one
@@ -176,58 +179,64 @@ def _few_worker[
     comptime A_STEP = _PAIR * ceildiv(R, 2)
     var rows = ceildiv(a.rows, R)
     var top = _Top(0)
-    for r in range(R):
-        var i0 = min(r * rows, a.rows - rows)
-        for i in range(rows):
-            for s in range(s0, s1):
-                _split_row(
-                    a.addr(i0 + i, 32 * s), a.cols - 32 * s,
-                    ap + (s - s0) * A_STEP + _PAIR * (r // 2) + 1024 * (r % 2) + 64 * i, top,
-                )
     var buf = stack_allocation[2 * _PAIR, UInt8, alignment=64]()
     var own = stack_allocation[_STRIP, Float32, alignment=64]()
     _configure(rows, R)
-    var accs = own if to_c else parts
-    var j = j0
-    while j < j1:
-        var cols = min(16 * P, j1 - j)
-        var full = P
-        comptime for q in range(1, P + 1):
-            if ceildiv(cols, 16) == q:
-                full = q
-                _strip[R, q, FAR](b, ap, buf, accs, s0, s1, j, cols, top)
-        if to_c:
-            _round_strip(c, accs, rows, R, full, j, cols)
-        else:
-            accs = accs + _STRIP
-        j += 16 * P
+    var keep = not to_c or s1 - s0 > piece
+    var p0 = s0
+    while p0 < s1:
+        var p1 = min(s1, p0 + piece)
+        for r in range(R):
+            var i0 = min(r * rows, a.rows - rows)
+            for i in range(rows):
+                for s in range(p0, p1):
+                    _split_row(
+                        a.addr(i0 + i, 32 * s), a.cols - 32 * s,
+                        ap + (s - p0) * A_STEP + _PAIR * (r // 2) + 1024 * (r % 2) + 64 * i, top,
+                    )
+        var accs = parts if keep else own
+        var j = j0
+        while j < j1:
+            var cols = min(16 * P, j1 - j)
+            var full = P
+            comptime for q in range(1, P + 1):
+                if ceildiv(cols, 16) == q:
+                    full = q
+                    _strip[R, q, FAR](b, ap, buf, accs, p0, p1, j, cols, top, p0 > s0)
+            if to_c and p1 == s1:
+                _round_strip(c, accs, rows, R, full, j, cols)
+            if keep:
+                accs = accs + _STRIP
+            j += 16 * P
+        p0 = p1
     _amx_release()
     if _special(top):
         bad[0] = 1
 
 
 def f16_few_gemm(
-    mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, split_k: Bool = False,
+    mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, split_k: Bool = False, piece: Int = 0,
 ) -> Bool:
     """C = A * B for up to 48 rows of A, on up to `workers` threads that split
     the columns, or K with `split_k`. False, with C undefined, when A or B holds
-    an inf or a NaN. The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+    an inf or a NaN. The caller guarantees AMX-BF16 (`amx_bf16_usable`).
+    `piece` sets how many 32-deep K steps to take at a time, 0 to choose."""
     comptime if not CompilationTarget.has_intel_amx():
         return False
     var ok = True
     comptime for R in range(1, 4):
         if _blocks(a.rows) == R:
             if a.cols * b.cols >= (1 << 19):
-                ok = _few_run[R, True](c, a, b, workers, split_k)
+                ok = _few_run[R, True](c, a, b, workers, split_k, piece)
             else:
-                ok = _few_run[R, False](c, a, b, workers, split_k)
+                ok = _few_run[R, False](c, a, b, workers, split_k, piece)
     return ok
 
 
 @no_inline
 def _few_run[
     R: Int, FAR: Bool
-](mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, split_k: Bool) -> Bool:
+](mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, split_k: Bool, force: Int) -> Bool:
     """The body of `f16_few_gemm`."""
     var cv = c.noalias_view()
     var av = a.noalias_view()
@@ -236,12 +245,18 @@ def _few_run[
     var steps = ceildiv(a.cols, 32)
     var units = steps if split_k else ceildiv(n, 32)
     var w = min(units, max(1, workers))
+    # On one core a K past 3500 is taken 1024 rows at a time, as in bf16few.mojo,
+    # which also keeps the split A small: 1.19x (geometric mean of 40 random
+    # shapes with K 3000 to 8000, with those it opened to this kernel). On 4
+    # cores the pieces lost with a wide N (13x1907x3637 0.87x).
+    var piece = force if force > 0 else (32 if w == 1 and steps > 110 else steps)
     var width = 16 * _panels(R)
     var strips = ceildiv(n, width)
-    var per = strips * _STRIP + 16 if split_k else 0
+    # Sums that outlive a strip: for the caller to add, or for the next piece of K.
+    var per = strips * _STRIP + 16 if split_k or steps > piece else 0
     # Each worker splits A for itself; a spare line keeps their copies off each
     # other's cache sets.
-    var a_per = (ceildiv(units, w) if split_k else steps) * _PAIR * ceildiv(R, 2) + 64
+    var a_per = min(piece, ceildiv(units, w) if split_k else steps) * _PAIR * ceildiv(R, 2) + 64
     # A line for each worker to say it saw an inf or a NaN, then its sums.
     var ws = Scratch((per * w + 16 * w) * 4 + a_per * w + 64)
     var bad = _Accs(unsafe_from_address=(Int(ws.ptr) + 63) & ~63)
@@ -250,18 +265,18 @@ def _few_run[
     for x in range(w):
         bad[16 * x] = 0
     if w == 1:
-        _few_worker[R, FAR](bv, av, cv, 0, steps, 0, n, base, True, bad, aps)
+        _few_worker[R, FAR](bv, av, cv, 0, steps, 0, n, base, True, bad, aps, piece)
     else:
-        def part(x: Int) {imm cv, imm av, imm bv, imm n, imm w, imm units, imm steps, imm split_k, imm base, imm per, imm bad, imm aps, imm a_per}:
+        def part(x: Int) {imm cv, imm av, imm bv, imm n, imm w, imm units, imm steps, imm split_k, imm base, imm per, imm bad, imm aps, imm a_per, imm piece}:
             if split_k:
                 _few_worker[R, FAR](
                     bv, av, cv, (x * units) // w, ((x + 1) * units) // w, 0, n,
-                    base + x * per, False, bad + 16 * x, aps + x * a_per,
+                    base + x * per, False, bad + 16 * x, aps + x * a_per, piece,
                 )
             else:
                 _few_worker[R, FAR](
                     bv, av, cv, 0, steps, 32 * ((x * units) // w),
-                    min(n, 32 * (((x + 1) * units) // w)), base, True, bad + 16 * x, aps + x * a_per,
+                    min(n, 32 * (((x + 1) * units) // w)), base + x * per, True, bad + 16 * x, aps + x * a_per, piece,
                 )
 
         fork_join(part, w)
@@ -297,18 +312,15 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
 
     Out, where it lost: a K under 200, or 400 on 4 cores (12x92x666 and
     16x84x492 0.6x), a narrow N on one core (23x14x3224 0.84x), up to 12 rows
-    with a large B (12x1231x1984 0.93x), and on one core a K so deep that the
-    split A fills the L2 (37x189x7548 0.72x, 31x788x5653 0.8x; on 4 cores that
-    one and 14x900x7000 0.6x) and many rows with a large B (40x3158x342 0.91x)."""
+    with a large B (12x1231x1984 0.93x), on 4 cores a wide N with a K so deep
+    that the split A fills the L2 (31x788x5653 and 14x900x7000 0.6x), and on one
+    core many rows with a large B (40x3158x342 0.91x)."""
     var elems = n * k
     if m < 8 or m > 48 or elems < 40000:
         return False
     if m <= 12 and elems > (1 << 20):
         return False
     if cores == 1:
-        # The split A has to stay in the L2.
-        if k > (8000 if m <= 16 else (4800 if m <= 32 else 3500)):
-            return False
         if m > 36 and elems > 900000:
             return False
         return m >= 10 and n >= (32 if m <= 26 else 24) and k >= 200
