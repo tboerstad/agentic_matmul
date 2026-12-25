@@ -28,6 +28,7 @@ from matmul.amx import (
     amx_note_awake,
     amx_one_caller,
     amx_small_bf16_ok,
+    _amx_load_config,
     _amx_pack_step_ragged,
     _amx_release,
     _amx_store_c_pair,
@@ -47,7 +48,7 @@ from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.memory import stack_allocation
 from std.sys import CompilationTarget
-from std.sys.intrinsics import PrefetchOptions, llvm_intrinsic, prefetch
+from std.sys.intrinsics import PrefetchOptions, masked_load, prefetch
 
 comptime _BF = DType.bfloat16
 comptime _BPtr = Pointer[BFloat16, MutUntrackedOrigin]
@@ -82,7 +83,7 @@ def _configure(rows: Int, blocks: Int):
     for t in range(8):
         cfg[16 + 2 * t] = 64
         cfg[48 + t] = UInt8(rows) if t < sums or t == 6 else 16
-    llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
+    _amx_load_config(cfg)
 
 
 @always_inline
@@ -231,10 +232,15 @@ def _few_worker[
     var k = a.cols
     var rem = k % 32
     if rem > 0 and 32 * s1 > k:
+        # Whole rows: a tile load right after element stores waits for them
+        # to reach the L1 (0.5 us, 2.4x on 10x64x65).
+        var lane = SIMD[DType.int16, 32]()
+        comptime for e in range(32):
+            lane[e] = Int16(e)
+        var live = lane.lt(SIMD[DType.int16, 32](Int16(rem)))
+        var none = SIMD[_BF, 32](0)
         for i in range(a.rows):
-            var src = a.addr(i, k - rem)
-            for e in range(32):
-                a_tail[32 * i + e] = src[e] if e < rem else BFloat16(0)
+            (a_tail + 32 * i).unsafe_store(0, masked_load[32](a.addr(i, k - rem), live, none))
     var rows = ceildiv(a.rows, R)
     _configure(rows, R)
     var keep = not to_c or s1 - s0 > piece
@@ -258,7 +264,11 @@ def _few_worker[
                 accs = accs + _STRIP
             j += 16 * P
         p0 = p1
-    _amx_release()
+    # The caller alone, on the whole product.
+    if to_c and j1 - j0 == b.cols:
+        _amx_release(a.rows * k * b.cols)
+    else:
+        _amx_release()
 
 
 @no_inline
