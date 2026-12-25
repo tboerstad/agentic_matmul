@@ -87,6 +87,70 @@ def _cast_chunk[
     vectorize[NELTS](count, conv)
 
 
+def gemv_cols_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """One row of f32 or f64 with a B of a few hundred KB: the columns split
+    into bands of whole vectors, one per core. In a loop each core keeps its
+    band of B in its L2. The caller starts first, so its band is longer."""
+    comptime W = simd_width_of[dtype]()
+    # The caller's head start in vectors x K steps.
+    comptime HEAD = 1500
+    var c_view = c.noalias_view()
+    var a_view = a.noalias_view()
+    var b_view = b.noalias_view()
+    var n = c_view.cols
+    var k = a_view.cols
+    var vecs = ceildiv(n, W)
+    # At least the share per core that the smallest call here has on 4 cores.
+    comptime SHARE = 12288 if dtype == DType.float32 else 6144
+    var nw = max(1, min(num_physical_cores(), vecs, n * k // SHARE))
+    var extra = min(HEAD * (nw - 1) // (max(k, 1) * nw), vecs // 4)
+
+    def worker(w: Int) {imm c_view, imm a_view, imm b_view, imm n, imm k, imm vecs, imm nw, imm extra}:
+        var j0 = 0 if w == 0 else (extra + w * (vecs - extra) // nw) * W
+        var j1 = min(n, (extra + (w + 1) * (vecs - extra) // nw) * W)
+        if j1 <= j0:
+            return
+        var ci = c_view.addr(0, j0)
+        var ai = a_view.row(0)
+        var b0 = b_view.addr(0, j0)
+        unsafe_memset_zero(ci, j1 - j0)
+        var p = 0
+        while p + 8 <= k:
+            _decode_fma_chunk[dtype=dtype, KU=8, NELTS=W, PF=False](ci, ai, b0, p, n, j1 - j0)
+            p += 8
+        while p < k:
+            _decode_fma_chunk[dtype=dtype, KU=1, NELTS=W, PF=False](ci, ai, b0, p, n, j1 - j0)
+            p += 1
+
+    fork_join(worker, nw)
+
+
+@always_inline
+def gemv_cols_ok[dtype: DType](n: Int, k: Int) -> Bool:
+    """One row of f32 or f64 below the sizes that `decode_gemv` takes, where a
+    warm pool pays: from 1.5 * 2^15 multiply-adds in f32 and half that in f64,
+    with 25 columns or more in f64 and 128 in f32 (f32 1x95x628 0.74x). A wide N needs more work, since a
+    short K is mostly loads and stores of C (f32 1x4000x11 0.65x), and under
+    200 columns a long K goes to the K split (f64 1x165x1264 0.74x).
+
+    Granite Rapids VM, 4 cores, in a loop: 1.2-2x up to 2^17 multiply-adds and
+    1.5-5x from there to 2^18, where one core had read B from its L2 or the L3
+    (f64 1x1000x250 16 -> 52-78 GFLOPS)."""
+    comptime F64 = 1 if dtype == DType.float64 else 0
+    var nk = n * k
+    return (
+        nk >= (3 << (14 - F64))
+        and nk < (1 << 18)
+        and n > (24 if dtype == DType.float64 else 127)
+        and (n >= 200 or nk < (5 << 15))
+        and k >= 8
+        and (n <= 2000 or nk >= (3 << (15 - F64)))
+        and num_physical_cores() > 1
+    )
+
+
 def _gemv_ksplit[
     dtype: DType, //, KU: Int, FAST: Bool
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], nw: Int):
@@ -191,6 +255,13 @@ def decode_gemv[
     # (cold) lost 0.85-0.94x on the K split (decode f32 0.87, bf16 0.85).
     # Under 2^19 the dispatcher only sends one row here once it has seen a
     # warm pool, so it is not asked again.
+    comptime if dtype == DType.float32 or dtype == DType.float64:
+        # A wide N with a B of a few MB: one fork and no partial rows
+        # (Granite Rapids VM, 4 cores, f64 1x8000x46 2.6x, f32 1x4000x92
+        # 1.6x; level or behind the K split past 2^19).
+        if m == 1 and n >= 2000 and n * k < (3 << 17):
+            gemv_cols_gemm(c, a, b)
+            return
     var l3 = l3_cache_size()
     # Granite Rapids (AMX-FP16 builds): the cpuid L3 is the whole socket's
     # (528 MB on the 4-core GNR VM), but a 4-core guest keeps only about

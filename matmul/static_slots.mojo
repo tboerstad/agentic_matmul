@@ -20,8 +20,8 @@ this code), and only the first use per slot pays for the lookup.
 A slot is written with one plain word store of a value that never changes
 afterwards, so threads racing on the first use store the same word and a
 reader sees either 0 (and looks the value up itself) or the final value.
-The one exception is `SLOT_LAST_END`, a timestamp that callers overwrite;
-a lost or stale write there only makes one warm-pool guess wrong.
+The exceptions are timestamps that callers overwrite, `SLOT_LAST_END` and
+`SLOT_RUN_*`; a lost or stale write there only makes one warm-pool guess wrong.
 
 The slots must not be read after the runtime has destroyed its globals
 (the end of `main`); nothing in the library runs then except the pool's
@@ -48,6 +48,10 @@ comptime SLOT_WORKSPACE_HUGE = 9
 comptime SLOT_L3 = 10
 # The number of physical cores + 1 (see dispatch.mojo).
 comptime SLOT_CORES = 11
+# `loop_under_way` in fork_join.mojo: its last ask, and when the unbroken run
+# of asks began. Timestamps that callers overwrite, like `SLOT_LAST_END`.
+comptime SLOT_RUN_LAST = 12
+comptime SLOT_RUN_START = 13
 
 # `amx_core_slots`: when a small bf16 product last asked on this core whether
 # the tile unit is awake, and how many asks in a row came close together.

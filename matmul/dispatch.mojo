@@ -25,8 +25,8 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.fork_join import pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
-from matmul.gemv import decode_gemv
+from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
+from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
@@ -1582,6 +1582,18 @@ def matmul_dispatch[
             row_stream_small_gemm(c, a, b, alone and warm and pool_free())
             sole_end()
             return
+        # One row over a B of a few hundred KB: the columns split
+        # (matmul/gemv.mojo) while the helpers are up or in a loop long enough
+        # to wake them, and only if no other thread is in such a call.
+        if not on_amx and m == 1 and gemv_cols_ok[dtype](n, k):
+            if pool_ready(physical_cores()) or loop_under_way():
+                var alone = sole_begin()
+                var split = alone and pool_free()
+                if split:
+                    gemv_cols_gemm(c, a, b)
+                sole_end()
+                if split:
+                    return
         # A B in the L2 but past the L1, on one core (matmul/rowstream.mojo).
         if not on_amx and row_stream_l2_ok[dtype](m, n, k):
             row_stream_l2_gemm(c, a, b)

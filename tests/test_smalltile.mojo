@@ -4,6 +4,7 @@
 # through the dispatch. Run from the repo root:
 # mojo -I . tests/test_smalltile.mojo
 from matmul import Matrix, matmul_dispatch
+from matmul.gemv import gemv_cols_gemm
 from matmul.smalltile import row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm
 from std.math import abs
 from std.time import sleep
@@ -69,16 +70,20 @@ def run[dtype: DType]() raises:
 
 def warm_bands[dtype: DType](m: Int, n: Int, k: Int) raises:
     """A medium product called in a loop, so that the later calls find the
-    helpers up and split the rows (`_row_bands_ok`): the same bits as the
-    first call and as `small_rows_gemm`. Only a built binary has a pool."""
+    helpers up and split the rows (`_row_bands_ok`) or, for one row, the columns
+    (`gemv_cols_ok`): the same bits as the first call and as the split kernel.
+    Only a built binary has a pool."""
     var a = Matrix[dtype](m, k)
     var b = Matrix[dtype](k, n)
     fill(a, 3)
     fill(b, 4)
     var want = Matrix[dtype](m, n)
-    small_rows_gemm(want, a, b)
+    if m == 1:
+        gemv_cols_gemm(want, a, b)
+    else:
+        small_rows_gemm(want, a, b)
     sleep(0.003)
-    for call in range(8):
+    for call in range(200 if m == 1 else 8):
         var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
         matmul_dispatch(c, a, b)
         for i in range(m * n):
@@ -95,6 +100,16 @@ def main() raises:
         warm_bands[DType.float64](133, 71, k + 60 if k < 60 else k)
         warm_bands[DType.float64](35, 304, k + 40 if k < 40 else k)
         warm_bands[DType.float64](1027, 60, k)
+    # One row, columns split. 34 and 1003 leave part of a vector, and a K that is
+    # no multiple of 8 leaves single steps.
+    var rows1: List[Tuple[Int, Int]] = [
+        (34, 1021), (130, 500), (501, 203), (1003, 250), (4001, 60), (8000, 23)
+    ]
+    for nk in rows1:
+        warm_bands[DType.float32](1, nk[0], nk[1])
+        warm_bands[DType.float64](1, nk[0], nk[1])
+        check[DType.float32](1, nk[0], nk[1], dispatch_only=True)
+        check[DType.float64](1, nk[0], nk[1], dispatch_only=True)
     run[DType.float32]()
     run[DType.float64]()
     print("All small-tile checks passed.")
