@@ -21,6 +21,7 @@ from matmul.amx import (
     amx_awake,
     amx_loop,
     amx_note_awake,
+    amx_one_caller,
     amx_small_bf16_ok,
     _amx_pack_step_ragged,
     _amx_release,
@@ -298,10 +299,11 @@ def bf16_few_gemm(
         _few_run[False, False](c, a, b, workers, split_k, 0, 0)
 
 
-def _few_threads(m: Int, n: Int, k: Int) -> Int:
+def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
     """How many threads this kernel should run a shape of up to 16 rows on at
     this moment, 0 to leave it to the other routes. Asks the pool and the tile
-    unit's clock, so once per call.
+    unit's clock, so once per call. `asks_again` says that a route further on
+    asks the clock too.
 
     Emerald Rapids, random shapes, against the routes it takes over: one core
     in loops 1.54x (geometric mean of 120) and 1.94x past K 2900 (32); 4 cores
@@ -325,8 +327,7 @@ def _few_threads(m: Int, n: Int, k: Int) -> Int:
     if m > 8 and k <= 48 and n >= 4000:
         return 0
     if work < (1 << 19):
-        # The route further on for 9 rows and more asks the clock again.
-        if amx_small_bf16_ok(m, n, k):
+        if asks_again and amx_small_bf16_ok(m, n, k):
             if not amx_awake[RECORD=False](m, n, k):
                 return 0
         elif not amx_awake(m, n, k):
@@ -334,12 +335,15 @@ def _few_threads(m: Int, n: Int, k: Int) -> Int:
     # The time follows the size of B, whatever the rows: about 2 us for 2^15
     # elements on one core. Under 3 * 2^14 four threads were slower than one.
     var elems = n * k
-    var cores = physical_cores()
-    if cores == 1 or elems < (3 << 14):
+    # At least 3 * 2^12 elements of B for each thread (measured on 4 cores).
+    var cores = min(physical_cores(), elems // (3 << 12))
+    if cores <= 1 or elems < (3 << 14):
         return 1
     if elems <= (1 << 17):
         var four = min(cores, 4)
-        return four if amx_loop(four) or pool_ready(four) else 1
+        if amx_loop(four) or (pool_ready(four) and amx_one_caller()):
+            return four
+        return 1
     if elems <= (1 << 19):
         return cores if pool_is_warm() else 1
     return cores
@@ -356,9 +360,14 @@ def bf16_few_try(
     # 0.7x, 14x336x110 0.93x).
     if pre != 0 and a.rows > 10 and a.cols * b.cols < (1 << 17):
         return False
-    var threads = _few_threads(a.rows, b.cols, a.cols)
+    var threads = _few_threads(a.rows, b.cols, a.cols, pre == 0)
     if threads == 0:
         return False
-    bf16_few_gemm(c, a, b, threads, a.cols >= 8 * b.cols, pre, panel)
+    var split_k = a.cols >= 8 * b.cols
+    if split_k:
+        # Each thread leaves a set of sums for the caller to add, so it needs
+        # some depth to pay for it.
+        threads = max(1, min(threads, ceildiv(a.cols, 32) // 5))
+    bf16_few_gemm(c, a, b, threads, split_k, pre, panel)
     amx_note_awake()
     return True
