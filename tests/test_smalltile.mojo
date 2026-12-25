@@ -72,6 +72,7 @@ def warm_bands[dtype: DType](m: Int, n: Int, k: Int) raises:
     """A medium product called in a loop, so that the later calls find the
     helpers up and split the rows (`_row_bands_ok`) or, for one row, the columns
     (`gemv_cols_ok`): the same bits as the first call and as the split kernel.
+    So do small products that stay on one core otherwise (`_tiny_split`).
     Only a built binary has a pool."""
     var a = Matrix[dtype](m, k)
     var b = Matrix[dtype](k, n)
@@ -110,6 +111,18 @@ def main() raises:
         warm_bands[DType.float64](1, nk[0], nk[1])
         check[DType.float32](1, nk[0], nk[1], dispatch_only=True)
         check[DType.float64](1, nk[0], nk[1], dispatch_only=True)
+    # Small products: a short K, N in one vector, half a tile of columns, a wide
+    # C, and 12-15 rows.
+    var small: List[Tuple[Int, Int, Int]] = [
+        (71, 133, 4), (217, 105, 2), (25, 822, 3), (1500, 5, 5), (900, 8, 7),
+        (2000, 3, 2), (400, 16, 5), (3, 1999, 30), (5, 2500, 11), (4, 2047, 3),
+        (13, 150, 60), (15, 641, 6), (64, 40, 30), (90, 11, 7)
+    ]
+    for s in small:
+        warm_bands[DType.float32](s[0], s[1], s[2])
+        warm_bands[DType.float64](s[0], s[1], s[2])
+        check[DType.float32](s[0], s[1], s[2], dispatch_only=True)
+        check[DType.float64](s[0], s[1], s[2], dispatch_only=True)
     run[DType.float32]()
     run[DType.float64]()
     print("All small-tile checks passed.")
