@@ -72,6 +72,8 @@ from matmul.static_slots import (
     SLOT_POOL,
     SLOT_SHARED,
     SLOT_SPIN,
+    SLOT_RUN_LAST,
+    SLOT_RUN_START,
     SOLE_ACTIVE,
     SOLE_OVERLAP,
     loop_slots,
@@ -269,6 +271,21 @@ def pool_ready(workers: Int) -> Bool:
         return _shared()[].cells[_LOCK].load() == 0
     except:
         return False
+
+
+def loop_under_way() -> Bool:
+    """Whether calls of a few microseconds have asked this for 0.15 ms with no
+    gap over 50 us. Waking the helpers takes 30-50 us, which a loop earns back
+    and a burst of a few calls does not (f64 1x250x120, the second call after a
+    pause: 3 us on one core, 60 us with a wake)."""
+    var slots = static_slots()
+    var now = perf_counter_ns()
+    var last = slots[SLOT_RUN_LAST]
+    slots[SLOT_RUN_LAST] = now
+    if now - last > 50_000:
+        slots[SLOT_RUN_START] = now
+        return False
+    return now - slots[SLOT_RUN_START] > 150_000
 
 
 def pool_free() -> Bool:

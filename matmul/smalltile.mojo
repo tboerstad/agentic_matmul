@@ -26,7 +26,7 @@ from std.sys import num_physical_cores, simd_width_of, size_of
 
 # The caller's head start over the pool's helpers, in f32 flops (see
 # `_HEAD_FLOPS` in nopack.mojo): its band is longer by this much work.
-comptime _HEAD_FLOPS = 80000
+comptime _HEAD_FLOPS = 100000
 comptime _MAX_BANDS = 64
 
 
