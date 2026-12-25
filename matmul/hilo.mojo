@@ -742,7 +742,7 @@ def _small_c_ok(m: Int, n: Int, k: Int) -> Bool:
     """49 rows and more over 80 and more columns with under 2^14 elements of C
     and a deep K. Emerald Rapids, 4 cores, separate processes against the FMA
     routes: 26 random shapes in loops 1.0-1.6x, geometric mean 1.25x
-    (51x122x1082 1.6x, 62x201x1166 1.6x, 73x129x629 1.4x, 60x192x976 level),
+    (51x122x1082 1.6x, 99x165x394 1.5x, 73x129x629 1.4x, 60x192x976 level),
     right after an f32 300^3 call the same, 4 ms apart level. Out: up to 48
     rows (47x86x997 0.66x), and smaller products (54x248x183 0.89x,
     50x51x491 0.79x). More cores are unmeasured."""
