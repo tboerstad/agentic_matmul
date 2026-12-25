@@ -47,26 +47,19 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
     packed, tiles of C, rows of C converted, tiles of A copied, and a fixed
     part. The weights, in 1/100 ns, are least squares fits to random shapes in
     loops on one Emerald Rapids core (1140 with M 2-800, N 4-2500, K 4-1200 for
-    AVX-512 and up to 48 rows). There the kernel for few rows leads the two
-    other tile kernels or is level with them (386 shapes, 1.10x behind at
-    worst)."""
+    up to 48 rows, 366 for AVX-512). Picking by them took 1.006x of the faster
+    of the two on average (678 shapes, 12 of them 1.12-1.6x). There the kernel
+    for few rows leads the two other tile kernels or is level with them (386
+    shapes, 1.10x behind at worst)."""
     var at = ceildiv(m, 16)
     var nt = ceildiv(n, 16)
     var steps = ceildiv(k, 32)
     var products = at * nt * steps
     var packed = nt * steps
     var c_rows = m * ceildiv(n, 32)
-    # 0.92 of the fit: where the two are level AVX-512 is the better choice,
-    # since it does not depend on the state of the tile unit.
-    var avx = (
-        5780 + (182 * m * n * k + 221 * m * nt * k) // 100
-        + 72 * m * nt + 27 * m * k + 36 * k * nt + 125 * m
-    )
+    # Fitted where AVX-512 takes less than twice as long as the tiles.
+    var avx = 6705 + 19 * m * nt * k + 90 * m * nt + 7 * m * k + 34 * k * nt + 34 * m + 42 * k
     if m <= 48:
-        # Writing a large C dominates at a K this short: 42x1180x6 0.87x and
-        # 15x1562x6 0.86x on tiles.
-        if k < 7 and m * n >= 20000:
-            return (PICK_AVX, 0)
         var few: Int
         if at == 1:
             few = 4500 + 1000 * (products + packed) + 1590 * ceildiv(nt, 4) + 1310 * steps + 219 * c_rows
@@ -75,10 +68,6 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
         else:
             few = 3600 + 1580 * products + 530 * packed + 750 * steps + 205 * c_rows
         return (PICK_FEW if few < avx else PICK_AVX, avx - few)
-    # At a K of 4 or 5 the estimates are too rough: 143x19x4 to 115x118x4
-    # 1.05-1.56x on tiles, 587x13x4 and 61x450x4 0.7-0.8x.
-    if k < 6 and (n <= 16 or n >= 200):
-        return (PICK_AVX, 0)
     # The row split leads the main sweep by 1.3x (1196 random shapes from 49
     # rows and 17 columns) except on a large C at one K step, up to 1.7x behind
     # (59x2189x8), and on a narrow N once 32 rows of A at the whole K crowd the
