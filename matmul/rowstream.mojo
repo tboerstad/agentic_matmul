@@ -63,6 +63,12 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     other shapes sit near 85% of the peak on their own kernels and lose here
     (50x350x1500 0.87x).
 
+    One core and a big B, on a Granite Rapids VM (2 MB of L2): the 72 streams
+    lose to the packed kernel in f64 from a B of about 12 MB (50x4000x780
+    0.65x), or 6 MB past 64 rows (96x11008x2048 0.74x). Up to 40 rows a narrow
+    N still gains (33x300x6000 1.12x). f32 with a wide N loses from 4 MB
+    (96x11008x2048 0.81x, 96x1500x6990 0.77x).
+
     Several cores: K at least 7 N on 4 cores, up to 50 rows, or 63 with N up to
     200: mean 1.32x in f64 and 1.29x in f32 over B from 0.75 of the cores' L2s
     (6 MB). From half of them (4 MB) the other routes drop to a quarter of their
@@ -96,10 +102,13 @@ def _more_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if n == 4 * W or (n <= 3 * W and m >= (72 if F64 else 64)):
         return False
     comptime if F64:
-        return m <= 96 or k <= 1000
+        return (m <= 96 or k <= 1000) and (
+            b_bytes <= (6 if m <= 64 else 3) * l2 or (m <= 40 and n <= 500)
+        )
     else:
         return b_bytes >= l2 and (
-            (n <= 500 and k >= 8 * n) or (n >= 1300 and 69 <= m <= 100)
+            (n <= 500 and k >= 8 * n)
+            or (n >= 1300 and 69 <= m <= 100 and b_bytes <= 2 * l2)
         )
 
 
