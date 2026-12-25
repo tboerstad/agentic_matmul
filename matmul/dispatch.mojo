@@ -28,7 +28,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv
 from matmul.bf16few import bf16_few_try
-from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
+from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1376,6 +1376,8 @@ def matmul_dispatch[
                                                K 48-248 (`bf16_rows_ok`),
                                                and loops of products up to 2^21
                                                thread (`bf16_loop_gemm`)
+        bf16 + AMX, small        bf16_rows_gemm  on one thread, K from 8
+                                               (`bf16_small_ok`, `bf16_short_ok`)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
@@ -1747,8 +1749,19 @@ def matmul_dispatch[
         # Under 2^19 bf16 takes the tiles on 9-31 rows too (and on 32 rows just
         # under 2^15) while the tile unit is awake, up to 4.5x faster in a loop.
         comptime if dtype == DType.bfloat16:
-            if not tiles and amx_small_bf16_ok(m, n, k):
-                tiles = amx_usable[dtype]() and amx_awake(m, n, k)
+            if not tiles:
+                var short = bf16_short_ok(m, n, k)
+                if short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
+                    # AVX-512 threads these, so only a loop on all cores beats it.
+                    if amx_usable[dtype]() and bf16_loop_gemm(
+                        rebind[Matrix[DType.bfloat16]](c),
+                        rebind[Matrix[DType.bfloat16]](a),
+                        rebind[Matrix[DType.bfloat16]](b),
+                    ):
+                        amx_note_awake()
+                        return
+                elif short or amx_small_bf16_ok(m, n, k):
+                    tiles = amx_usable[dtype]() and amx_awake(m, n, k)
         if tiles:
             comptime if dtype == DType.bfloat16:
                 if bf16_loop_gemm(
@@ -1759,6 +1772,8 @@ def matmul_dispatch[
                     amx_note_awake()
                     return
                 var rows_w = bf16_rows_workers(m, n, k) if bf16_rows_ok(m, n, k) else 0
+                if rows_w == 0 and bf16_small_ok(m, n, k):
+                    rows_w = 1
                 if rows_w > 0:
                     bf16_rows_gemm(
                         rebind[Matrix[DType.bfloat16]](c),
@@ -1766,7 +1781,8 @@ def matmul_dispatch[
                         rebind[Matrix[DType.bfloat16]](b),
                         rows_w,
                     )
-                    amx_note_awake()
+                    if m * n * k >= (1 << 19):
+                        amx_note_awake()
                     return
             amx_bf16_gemm(c, a, b)
             comptime if dtype == DType.bfloat16:
