@@ -614,13 +614,15 @@ def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     long enough for on one core that the threads pay. Emerald Rapids, 4 cores,
     against the fastest other kernel on one core or several, by that time: from
     2.4 us on 1.22x faster (441 random shapes, 0.84x at worst), at 2.0 to 2.4 us
-    1.09x (0.92x at worst), below that slower. Out: 48 rows and fewer, which make three
-    blocks of 16 (0.3-0.9x under 2^19), and a K under 12 with a wide N, which
-    AVX-512 runs on all cores from 2^19 (54x1179x9 0.69x, 154x788x8 0.75x;
-    776x97x9 1.4x)."""
+    1.09x (0.92x at worst), below that slower. Out: 48 rows and fewer, which
+    make three blocks of 16 (0.3-0.9x under 2^19), and a K under 12 with a wide
+    N, which AVX-512 runs on all cores from 2^19 (54x1179x9 0.69x, 154x788x8
+    0.75x; 776x97x9 1.4x)."""
     if m <= 48 or k > 500:
         return False
-    if k < 12 and n > 400 and m * n * k >= (1 << 19):
+    # AVX-512 threads these over every core from 2^19, and more than four cores
+    # are not measured.
+    if k < 16 and m * n * k >= (1 << 19) and (n > 400 and k < 12 or physical_cores() > 4):
         return False
     return bf16_rows_cost(m, n, k) * (workers - 1) >= 185_000 * workers
 
@@ -647,9 +649,10 @@ def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 
 def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int = 0, pre_panel: Int = 0) -> Bool:
     """C = A * B on several cores for a product of 2^17 to 2^21 multiply-adds
-    (to 2^22 at K under 16; from 2^19 over a prepacked B), 2-6 us on one core, if it is one of a loop of them or follows a threaded
-    AMX call (`amx_loop`). False, with nothing done, otherwise. `pre` and
-    `pre_panel` as in `bf16_rows_gemm`.
+    (to 2^22 at K under 16; from 2^19 over a prepacked B), 2-6 us on one core,
+    if it is one of a loop of them or follows a threaded AMX call (`amx_loop`).
+    False, with nothing done, otherwise. `pre` and `pre_panel` as in
+    `bf16_rows_gemm`.
 
     Emerald Rapids, 4 cores, against one core, 40 random shapes in loops of
     their own, separate processes: 1.0-2.5x, geometric mean 1.6x (32 more with
@@ -664,7 +667,7 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
     if pre != 0:
         least = 1 << 19
     # Past 2^21 the main sweep leads at K under 16, apart from a narrow C.
-    var most = (1 << 22) if k < 16 and not bf16_short_sweep_ok(m, n, k) else (1 << 21)
+    var most = (1 << 22) if k < 16 and bf16_short_ok(m, n, k) and not bf16_short_sweep_ok(m, n, k) else (1 << 21)
     if work < least or work > most:
         return False
     var workers = min(physical_cores(), 4)

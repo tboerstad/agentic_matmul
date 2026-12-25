@@ -377,10 +377,10 @@ def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int, gain: Int = 0) -> Boo
     would take the first one for a loop.
 
     A caller that has an estimate of how much sooner the tiles finish once they
-    are awake passes it as `gain`, in 1/100 ns: it sends the call to the tiles
-    when it covers the wake-up. After an f32 300^3 call the two meet at an
-    estimated 0.75 us on 4 cores (34 random bf16 shapes, 0.48-0.9x below,
-    1.0-4.1x above) and at 1.2 us on one."""
+    are awake passes it as `gain`, in 1/100 ns: that decides instead of the
+    size, by whether it covers the wake-up. After an f32 300^3 call the two
+    meet at an estimated 0.75 us on 4 cores (34 random bf16 shapes, 0.48-0.9x
+    below, 1.0-4.1x above) and at 1.2 us on one."""
     var here = _ticks_and_core()
     var slots = amx_core_slots(here[1])
     var gap = here[0] - slots[AMX_SLOT_ASK]
@@ -402,8 +402,9 @@ def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int, gain: Int = 0) -> Boo
             >= 8192 * (ceildiv(m, 16) * ceildiv(n, 16) * ceildiv(k, 32))
         )
     )
-    if gain > (_AMX_NAP_WAKE if gap < _AMX_NAP_TICKS else _AMX_COLD_WAKE):
-        big = True
+    if gain > 0:
+        var nap = _AMX_NAP_WAKE_ONE if physical_cores() == 1 else _AMX_NAP_WAKE
+        big = gain > (nap if gap < _AMX_NAP_TICKS else _AMX_COLD_WAKE)
     comptime if RECORD:
         slots[AMX_SLOT_STREAK] = _AMX_STREAK if big else streak
     return big
@@ -411,7 +412,8 @@ def amx_awake[RECORD: Bool = True](m: Int, n: Int, k: Int, gain: Int = 0) -> Boo
 
 # The `gain` from which waking the tile unit pays, in 1/100 ns: up to 0.4 ms
 # after the last ask, and after longer.
-comptime _AMX_NAP_WAKE = 120_000
+comptime _AMX_NAP_WAKE = 75_000
+comptime _AMX_NAP_WAKE_ONE = 120_000
 comptime _AMX_COLD_WAKE = 300_000
 
 
@@ -4665,7 +4667,8 @@ def _amx_sweep_worker[
             _tile_store[3](sc + 768, 64)
             _amx_narrow_rows(tl_row, pn_step, sc, 0, tl_n)
 
-    if num_workers == 1:
+    # A K split hands each helper a sweep of its own.
+    if num_workers == 1 and not KS:
         _amx_release(m * n * k)
     else:
         _amx_release()
