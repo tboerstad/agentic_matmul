@@ -255,6 +255,12 @@ def main() raises:
     check(27, 421, 170)
     check(103, 135, 412)
     check(45, 60, 600)
+    # The same tiles split over 4 cores (`pack_tile_bands`): one, two and four
+    # bands of rows.
+    check(22, 542, 738)
+    check(50, 201, 160)
+    check(111, 501, 333)
+    check(201, 203, 199)
     # Column bands on one core (`_one_core_band_ok`): B near and past the L2,
     # K in one chunk and several, N and M tails.
     check(69, 368, 1133)

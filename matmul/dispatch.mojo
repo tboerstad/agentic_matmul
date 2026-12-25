@@ -47,7 +47,12 @@ from matmul.packed import (
 )
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.colblock import row_order_gemm, row_order_ok
-from matmul.packtile import pack_tile_gemm, pack_tile_ok
+from matmul.packtile import (
+    pack_tile_bands,
+    pack_tile_gemm,
+    pack_tile_ok,
+    pack_tile_split_gemm,
+)
 from matmul.rowstream import (
     row_stream_gemm,
     row_stream_l2_gemm,
@@ -1387,6 +1392,8 @@ def matmul_dispatch[
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
         M in 20..200, one core   pack_tile_gemm  f32/f64 on AVX-512, B in the L2
                                                (`pack_tile_ok`)
+        medium boxes, 4 cores    pack_tile_split_gemm  the same with C in one
+                                               piece per core (`pack_tile_bands`)
         M in 33..300, one core   colband_gemm  f32/f64 on AVX-512, B near or past
                                                the L2 (`_one_core_band_ok`)
         M in 65..300, N 65..256  nopack_gemm   f64 on AVX-512, B in the L2: rows
@@ -1483,6 +1490,14 @@ def matmul_dispatch[
         if not on_amx and physical_cores() == 1 and pack_tile_ok[dtype](m, n, k):
             pack_tile_gemm(c, a, b)
             return
+        # The same tiles with one piece of C per core. Under 2^20 multiply-adds
+        # the small kernels below win in a loop (f32 80x72x100 0.90x, 90x80x101
+        # 0.89x, f64 60x130x120 0.94x).
+        if not on_amx and mnk_s >= (1 << 20):
+            var bands = pack_tile_bands[dtype](m, n, k)
+            if bands > 0:
+                pack_tile_split_gemm(c, a, b, bands)
+                return
         # Medium M on one core, B packed under the first row block's FMAs.
         if (
             not on_amx
