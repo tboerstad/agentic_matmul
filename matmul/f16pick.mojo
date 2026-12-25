@@ -9,7 +9,8 @@ The weights, in 1/100 ns, are least squares fits to random shapes in loops on
 Emerald Rapids: 934 of 2^12 to 2^21 multiply-adds on one core and 1230 of 2^14
 to 2^22 on four. Taking the shortest estimate came within 0.6% of the best
 kernel on one core and within 2.1% on four (geometric means), where the limits
-on M, N and K before it were 4.7% and 4.5% behind (510 and 500 shapes).
+on M, N and K before it were 4.7% and 4.5% behind (510 and 500 shapes). Where N
+is a multiple of 32 it is 0.8% and 3.0% (229 shapes).
 """
 from std.math import ceildiv
 
@@ -47,6 +48,15 @@ def f16_pick_range(m: Int, n: Int, k: Int) -> Bool:
     if cores == 1:
         return work <= (1 << 21)
     return cores == 4 and work >= (1 << 14)
+
+
+# With N a multiple of 32 the tiles store whole vectors of C and threads can
+# split the columns without sharing a line of it. The fits hold hardly any such
+# shape, so the estimates are cut to these percentages for them: medians of 229
+# more shapes on one core and on four.
+comptime _WHOLE_FEW_ONE = 76
+comptime _WHOLE_FEW_FOUR = 80
+comptime _WHOLE_HILO_ONE = 84
 
 
 def _avx_one(m: Int, n: Int, k: Int) -> Int:
@@ -134,12 +144,20 @@ def _hilo_four(m: Int, n: Int, k: Int) -> Int:
     var nb = ceildiv(n, 32)
     var nt = ceildiv(n, 16)
     var steps = ceildiv(k, 32)
+    var whole = n % 32 == 0
     if m <= 16:
-        return 110418 + 3356 * nb * steps + 19399 * steps + 385 * nb + 38 * n * k // 32 + 141 * m * nt
+        var t = 110418 + 3356 * nb * steps + 19399 * steps + 385 * nb + 38 * n * k // 32 + 141 * m * nt
+        return 90 * t // 100 if whole else t
     if m <= 32:
-        return 78734 + 4352 * nb * steps + 24672 * steps + 63 * n * k // 32 + 184 * m * nt
+        var t = 78734 + 4352 * nb * steps + 24672 * steps + 63 * n * k // 32 + 184 * m * nt
+        return 87 * t // 100 if whole else t
     if m <= 48:
-        return 65790 + 16410 * steps + 10592 * nb + 361 * m * steps + 434 * n * k // 32 + 40 * m * nt
+        var t = 65790 + 16410 * steps + 10592 * nb + 361 * m * steps + 434 * n * k // 32 + 40 * m * nt
+        return 74 * t // 100 if whole else t
+    if whole:
+        # 90 of those shapes: 64x512x64, 56x1024x60 and 128x512x32 read
+        # 0.54-0.64x on AVX-512, where the general fit put them.
+        return 183756 + 1086 * ceildiv(m, 32) * nb * steps + 136 * m * steps + 207 * n * k // 32 + 75 * m * nt + 503 * k
     return (
         126748 + 13605 * nb * steps + 2701 * ceildiv(m, 32) * nb + 129 * m * steps
         + 263 * n * k // 32 + 54 * m * nt + 556 * k
@@ -152,7 +170,10 @@ def f16_pick(m: Int, n: Int, k: Int) -> F16Pick:
     var four = physical_cores() == 4
     # On four cores the estimates are rougher, and AVX-512 is the safe side.
     var avx = 95 * _avx_four(m, n, k) // 100 if four else _avx_one(m, n, k)
+    var whole = n % 32 == 0
     var best = _hilo_one(m, n, k)
+    if whole:
+        best = _WHOLE_HILO_ONE * best // 100
     var pick = F16Pick(False, False, 1, 0)
     # Under 2^15 multiply-adds a fork costs more than the whole product.
     var fork = four and m * n * k >= (1 << 15)
@@ -163,11 +184,15 @@ def f16_pick(m: Int, n: Int, k: Int) -> F16Pick:
             pick.workers = 4
     if m <= 48:
         var t = _few_one(m, n, k)
+        if whole:
+            t = _WHOLE_FEW_ONE * t // 100
         if t < best:
             best = t
             pick = F16Pick(False, True, 1, 0)
         if fork:
             t = _few_four(m, n, k, k >= 8 * n)
+            if whole:
+                t = _WHOLE_FEW_FOUR * t // 100
             if t < best:
                 best = t
                 pick = F16Pick(False, True, 4, 0)
