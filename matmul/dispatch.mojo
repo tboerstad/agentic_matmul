@@ -29,6 +29,7 @@ from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin
 from matmul.gemv import decode_gemv
 from matmul.bf16few import bf16_few_try
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
+from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
@@ -1769,6 +1770,13 @@ def matmul_dispatch[
     # two bf16 parts and the sweep runs three bf16 products over K
     # (`amx_f16_hilo_gemm`).
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
+        # Few rows over a B that would not stay in the L2 (matmul/hilofew.mojo).
+        if m >= 8 and m <= 48 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_few_try(
+            rebind[Matrix[DType.float16]](c),
+            rebind[Matrix[DType.float16]](a),
+            rebind[Matrix[DType.float16]](b),
+        ):
+            return
         # `f16_hilo_gemm` is a kernel written for the split and takes nearly
         # all of these shapes and many smaller ones. It declines operands
         # with an inf or a NaN, which the sweep below handles. The warm-pool
