@@ -1758,7 +1758,7 @@ def matmul_dispatch[
             if not tiles:
                 var short = bf16_short_ok(m, n, k)
                 var sweep = bf16_short_sweep_ok(m, n, k)
-                if sweep and m * n * k >= (1 << 19):
+                if sweep and m * n * k >= (1 << 20):
                     tiles = amx_usable[dtype]()
                 elif short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
                     # AVX-512 threads these, so only a loop on all cores beats it.
