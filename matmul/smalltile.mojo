@@ -10,19 +10,24 @@ accumulators without spills.
 
 `small_gemm` runs on the calling thread. `small_rows_gemm` and
 `small_cols_gemm` split M or N into one static band per
-worker.
+worker, and `row_bands_gemm` splits M for larger products and lets a core that
+is done help the others.
 """
 
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.walktile import WalkPtr, walk_block
+from std.atomic import Atomic
 from std.math import ceildiv
+from std.memory import stack_allocation
 from std.sys import num_physical_cores, simd_width_of, size_of
 
 
 # The caller's head start over the pool's helpers, in f32 flops (see
 # `_HEAD_FLOPS` in nopack.mojo): its band is longer by this much work.
 comptime _HEAD_FLOPS = 80000
+comptime _MAX_BANDS = 64
 
 
 @no_inline
@@ -198,6 +203,63 @@ def small_rows_gemm[
             )
 
     fork_join(worker, nw)
+
+
+def row_bands_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B with one band of rows per core for medium products. A core
+    walks its band one column tile at a time, a tall tile in several chunks of
+    rows, and takes each chunk from a cursor. Once done it helps a band that has
+    more than `LAG` chunks left. Helping sooner moved C and A between the cores
+    in every call and cost up to a third of the speed.
+    Every chunk covers all of K, so the result doesn't depend on who runs it."""
+    comptime W = simd_width_of[dtype]()
+    comptime LAG = 2
+    var cp = _ptr(c)
+    var ap = _ptr(a)
+    var bp = _ptr(b)
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var nw = min(physical_cores(), max(1, m // 4), _MAX_BANDS)
+    var vecs = ceildiv(n, W)
+    var tiles = ceildiv(vecs, 4 if vecs == 4 or k < 24 else 3)
+    var width = vecs // tiles
+    var more = vecs - width * tiles
+    # Chunks of rows per tile, of 18 rows or more.
+    var parts = max(1, min(m // nw // 18, ceildiv(6, tiles)))
+    # One cursor per band, each on its own cache line.
+    var cells = stack_allocation[_MAX_BANDS * 8, Int64, alignment=64]()
+    for t in range(nw):
+        cells[t * 8] = 0
+    var cursors = cells.unsafe_bitcast[Atomic[Int64]]()
+
+    def work(me: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm tiles, imm width, imm more, imm parts, imm cursors}:
+        for s in range(nw):
+            var t = (me + s) % nw
+            var i0 = m * t // nw
+            var rows = m * (t + 1) // nw - i0
+            # Whole 9-row blocks per chunk, the rest in the last one.
+            var step = ceildiv(rows, parts * 9) * 9
+            var cursor = cursors + t * 8
+            var stop = tiles * parts - (0 if s == 0 else LAG)
+            while Int(cursor[].load()) < stop:
+                var q = Int(cursor[].fetch_add(1))
+                if q >= tiles * parts:
+                    break
+                var y = q // parts
+                var i = i0 + (q % parts) * step
+                var r = min(step, i0 + rows - i)
+                if r <= 0:
+                    continue
+                var j = (y * width + min(y, more)) * W
+                var cols = min((width + (1 if y < more else 0)) * W, n - j)
+                _best_sweep[dtype](
+                    cp + (i * n + j), n, ap + i * k, k, bp + j, n, r, cols, k
+                )
+
+    fork_join(work, nw)
 
 
 def small_cols_gemm[

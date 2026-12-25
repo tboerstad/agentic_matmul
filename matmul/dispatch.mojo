@@ -25,7 +25,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.fork_join import pool_free, pool_is_warm, pool_warm_peek, sole_begin, sole_end
+from matmul.fork_join import pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv
 from matmul.bf16few import bf16_few_try
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
@@ -61,7 +61,7 @@ from matmul.rowstream import (
     row_stream_small_gemm,
     row_stream_small_ok,
 )
-from matmul.smalltile import small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.smalltile import row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -305,6 +305,51 @@ def _one_core_band_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return m >= 45 or n >= 600
     else:
         return n >= 1400 or (m >= 45 and (n >= 640 or n % W == 0))
+
+
+@always_inline
+def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """f32 and f64 from 2^19 multiply-adds with K up to 160: a band of rows per
+    core, B read in place in tall tiles. The routes below pack B, or read it in
+    shorter tiles. Under 2^21 the bands are static (`small_rows_gemm`), and
+    from there on a core that is done helps one that is well behind
+    (`row_bands_gemm`). With another program on one core, static bands were
+    level under 2^21 and read 0.8-0.9x above. Helping moves C and A between
+    the cores, which cost more than it gave under 2^21 and at a K under 32
+    (f32 314x262x16 0.77x).
+
+    Granite Rapids VM, 4 cores, separate processes, random shapes in a loop:
+    f32 1.03-1.06x and f64 1.02-1.10x by size, with single shapes up to 1.8x.
+    After a pause the helpers wake one by one, and bands wait for the last of
+    them (f32 1229x334x31 0.81x), so the caller asks for helpers that are up.
+    More than 4 cores are unmeasured, hence the rows per core.
+
+    What lost and stays out: up to 24 and 33-42 columns in f32 and up to 20 in
+    f64, where the half-vector tiles below win (0.93x on average), under 32
+    rows in f64 (0.97x), B past 400 KB, or past 200 KB under 32 rows
+    in f32 (17x869x98 0.85x). A deeper K gains less, and the routes below cut it,
+    so the result would follow from the pool's state. Up to 160 it does not:
+    either way each element of C is one chain of FMAs, except for the last one
+    or two columns past whole vectors in f64, which some routes below sum in
+    vectors. Those stay out as well."""
+    comptime F64 = 1 if dtype == DType.float64 else 0
+    var mnk = m * n * k
+    if (
+        k < (16 if mnk < (1 << 21) else 32) or k > 160
+        or mnk < (1 << 19) or mnk > (1 << (24 - F64))
+        or physical_cores() == 1
+    ):
+        return False
+    var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    comptime if dtype == DType.float32:
+        return (
+            n > 24
+            and not (33 <= n <= 42)
+            and m >= 4 * physical_cores()
+            and b_kb < (200 if m < 32 else 400)
+        )
+    else:
+        return n > 20 and (n % 8 == 0 or n % 8 > 2) and m >= 8 * physical_cores() and b_kb < 400
 
 
 @always_inline
@@ -1495,6 +1540,20 @@ def matmul_dispatch[
         # (matmul/packtile.mojo).
         if not on_amx and physical_cores() == 1 and pack_tile_ok[dtype](m, n, k):
             pack_tile_gemm(c, a, b)
+            return
+        # Medium products while the pool is warm: rows split, B read in place.
+        # The first check asks for a recent call, the second for helpers that are
+        # up, since a question to `pool_is_warm` counts as a call too.
+        if (
+            not on_amx
+            and _row_bands_ok[dtype](m, n, k)
+            and pool_warm_peek()
+            and pool_ready(physical_cores())
+        ):
+            if mnk_s < (1 << 21):
+                small_rows_gemm(c, a, b)
+            else:
+                row_bands_gemm(c, a, b)
             return
         # The same tiles with one piece of C per core. Under 2^20 multiply-adds
         # the small kernels below win in a loop (f32 80x72x100 0.90x, 90x80x101
