@@ -1297,10 +1297,12 @@ def _bf16_fma_rows_ok() -> Bool:
     16x2000x100 2.4x, 24x4000x16 1.8x, 8x4096x64 1.33x). The callers keep
     the FMA routes on one core where the tile kernel held or lost: 2-8 rows
     on the K split (4x64x4000 0.72x, 2x64x8000 0.48x, 8x128x4000 0.73x
-    through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and
-    25-31 rows under 2^21 on the column split (28x986x54 0.94x). The core
-    count comes from a static slot: the runtime query costs a cold call
-    2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold on 4 cores)."""
+    through dispatch), under 2^21 on the K split (9x40x4000 0.92x), and 25-31
+    rows with K under 16 on the column split. From K = 16 the tile kernel runs
+    those rows 1.2-2.7x faster (65 shapes, N 1000-3500, K 16-64, geometric
+    mean 1.7x). The core count comes from a static slot: the runtime query
+    costs a cold call 2-3 us, which slowed 5-15 us calls (8x4096x64 0.82x cold
+    on 4 cores)."""
     return physical_cores() > 1
 
 
@@ -1636,7 +1638,9 @@ def matmul_dispatch[
             and pool_is_warm()
             and (
                 dtype != DType.bfloat16
-                or (m >= 25 and mnk_b < (1 << 21))
+                # Under K = 16 the tile kernel declines, and the cascade reads
+                # 0.78-0.90x of this split on one core (28x4000x12, 26x8000x9).
+                or (m >= 25 and k < 16 and mnk_b < (1 << 21))
                 or _bf16_fma_rows_ok()
             )
         ):
