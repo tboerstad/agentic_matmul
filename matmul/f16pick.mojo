@@ -57,6 +57,13 @@ def f16_pick_range(m: Int, n: Int, k: Int) -> Bool:
 comptime _WHOLE_FEW_ONE = 76
 comptime _WHOLE_FEW_FOUR = 80
 comptime _WHOLE_HILO_ONE = 84
+comptime _WHOLE_AVX_ONE = 91
+
+# How much more than `amx_awake` asks for f16 has to gain on four cores to wake
+# the tile unit, in 1/100 ns. Right after an f32 300^3 call shapes with an
+# estimated gain up to 1.2 us read 0.66-0.82x (17x64x391, 6x128x488,
+# 1983x20x29), those from 1.9 us 1.2-1.9x (13 shapes, 2 of them level).
+comptime _FOUR_WAKE = 60_000
 
 
 def _avx_one(m: Int, n: Int, k: Int) -> Int:
@@ -65,7 +72,8 @@ def _avx_one(m: Int, n: Int, k: Int) -> Int:
     if n <= 4 and k >= 32 and m >= (8 if n == 2 else 16):
         # Row dots.
         return 6754 + (125 * m * n * k) // 100 + 78 * m * n + 353 * m + 44 * n * k + 2 * m * k
-    return 8009 + 19 * m * nt * k + 44 * m * nt + 4 * m * k + 38 * k * nt + 44 * m + 3 * k
+    var t = 8009 + 19 * m * nt * k + 44 * m * nt + 4 * m * k + 38 * k * nt + 44 * m + 3 * k
+    return _WHOLE_AVX_ONE * t // 100 if n % 32 == 0 else t
 
 
 def _avx_four(m: Int, n: Int, k: Int) -> Int:
@@ -211,7 +219,8 @@ def f16_pick_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
     var n = b.cols
     var k = a.cols
     var pick = f16_pick(m, n, k)
-    if not pick.tiles or not amx_awake(m, n, k, pick.gain):
+    var gain = pick.gain if physical_cores() == 1 else max(1, pick.gain - _FOUR_WAKE)
+    if not pick.tiles or not amx_awake(m, n, k, gain):
         return False
     var done: Bool
     if pick.few:
