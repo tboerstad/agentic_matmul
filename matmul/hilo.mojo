@@ -678,7 +678,7 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     the cores), under 42 rows or 48 columns (102x37x1336 0.75x) or K."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
         return True
-    if _tall_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
+    if _tall_ok(m, n, k) or _narrow_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -704,8 +704,7 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     0.96-1.8x. Spaced calls level; an f32 128^3 call right after one of these
     0.93-1.05x.
     Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), under 40
-    columns below 2^23 (276x31x827 0.93x, 1349x24x80 0.89x), under 32 columns
-    at a K under 128, K of 27 and less (level) and half-empty tiles
+    columns below 2^23 (`_narrow_ok` takes most of those), K of 27 and less (level) and half-empty tiles
     (246x1073x33 0.89x)."""
     var work = m * n * k
     var fill = _half_tile_fill(m, n, k)
@@ -722,6 +721,27 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     return m >= 600 and work >= (1 << 23) and (
         (n >= 19 and k >= 128) or (n >= 64 and k >= 28)
     )
+
+
+def _narrow_ok(m: Int, n: Int, k: Int) -> Bool:
+    """17 to 47 columns on 192 rows and more, for all cores. Emerald Rapids, 4
+    cores, against the FMA routes in one process, random shapes in loops:
+    1.0-1.9x, geometric mean 1.2x (2528x36x56 1.93x, 1786x24x191 1.77x,
+    768x28x62 1.62x, 1103x17x406 1.54x, 196x37x214 0.99x; in separate
+    processes 276x31x827 1.11x, 1349x24x80 1.04x). Out: under 17
+    columns (1097x15x97 0.85x, 592x12x591 1.04x), fewer rows (144x30x432
+    0.86x), 17 to 21 columns under 2^22 (240x17x390 0.89x) and smaller
+    products (1983x20x29 0.82x, 974x38x30 0.96x)."""
+    var work = m * n * k
+    if m < 192 or n < 17 or n >= 48 or k < 24 or work < (3 << 19):
+        return False
+    # More cores than blocks would leave some without work.
+    if ceildiv(m, 32) * ceildiv(n, 32) < physical_cores():
+        return False
+    var fill = _half_tile_fill(m, n, k)
+    if n < 22:
+        return work >= (1 << 22) and fill >= 50
+    return fill >= (50 if work >= (1 << 21) else 63)
 
 
 def _few_wide_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -750,16 +770,34 @@ def _one_core_ok(m: Int, n: Int, k: Int) -> Bool:
     build, in one process with the FMA routes: 130 random shapes from 2^19 to
     40M 1.0-2.0x, median 1.3x (139x179x103 1.95x, 57x226x84 1.8x, 524x87x46
     1.6x, 60x96x92 1.4x, 438x56x47 1.5x, 84x290x70 1.5x, 38x78x1015 1.4x).
-    Level or behind: under 40 columns at the small end
-    (267x28x76 0.95x, 295x31x81 0.98x) and
-    under 2048 elements of C at a short K (`_one_core_small_c_ok`)."""
+    Level or behind: under 2048 elements of C at a short K
+    (`_one_core_small_c_ok`). From 60 rows `_one_core_half_ok` takes narrower
+    N and emptier tiles."""
     var work = m * n * k
+    # Smaller ones ask first whether the tile unit is awake
+    # (`f16_hilo_loop_ok`): 758x38x41 0.77x when calls are 4 ms apart.
+    if work >= (1 << 21) and _one_core_half_ok(m, n, k):
+        return True
     if work >= (1 << 21) and (_one_core_few_ok(m, n, k) or _one_core_small_c_ok(m, n, k)):
         return True
     return (
         m >= 28 and n >= 24 and k >= 28 and m * n >= 2048 and work >= (1 << 19)
         and (n >= 40 or work >= (1 << 20)) and _half_tile_fill(m, n, k) >= 57
     )
+
+
+def _one_core_half_ok(m: Int, n: Int, k: Int) -> Bool:
+    """60 rows and more on one core with tiles from half full, so a narrower N
+    and a shorter K. Emerald Rapids, one-core build, in one process with the
+    FMA routes: 60 random shapes from 2^18 in loops 1.0-1.8x, median 1.3x
+    (1236x113x27 1.83x, 1917x35x50 1.73x, 345x23x54 1.57x, 142x255x25 1.36x,
+    68x36x197 level; in separate processes 267x28x76 1.12x, 295x31x81 1.17x).
+    Out: under 17 columns (1020x10x75 0.88x), a K up to 18
+    (402x306x15 0.75x) and emptier tiles (1947x100x33 0.88x)."""
+    if m < 60 or n < 17 or m * n * k < (1 << 18):
+        return False
+    var fill = _half_tile_fill(m, n, k)
+    return (k >= 21 and fill >= 50) or (k >= 19 and n >= 100 and fill >= 57)
 
 
 def _one_core_small_c_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -786,9 +824,10 @@ def f16_hilo_small_ok(m: Int, n: Int, k: Int) -> Bool:
     separate processes: loops 1.33x (15 random shapes, 1.05-1.77x), right
     after an f32 128^3 call 1.4x, calls 3 ms apart level."""
     var work = m * n * k
-    return (
-        work < (1 << 19) and work >= (1 << 17) and physical_cores() == 1
-        and m >= 28 and n >= 40 and k >= 28 and m * n >= 2048
+    if work < (1 << 17) or work >= (1 << 19) or physical_cores() != 1:
+        return False
+    return _one_core_half_ok(m, n, k) or (
+        m >= 28 and n >= 40 and k >= 28 and m * n >= 2048
         and _half_tile_fill(m, n, k) >= 57
     )
 
@@ -797,14 +836,15 @@ def f16_hilo_loop_ok(m: Int, n: Int, k: Int) -> Bool:
     """Products under 2^21 for one core that gain only in loops, while the tile
     unit is awake: 1.32x (60 random shapes, one-core build, separate
     processes), but 0.76-1.07x 4 ms apart (19x77x591 0.76x, 84x24x693 0.88x).
-    None of them are in `f16_hilo_small_ok`."""
+    None of them are in `f16_hilo_small_ok`. The half-full tiles of
+    `_one_core_half_ok` from 2^19 too."""
     var work = m * n * k
     if work >= (1 << 21) or work < (1 << 18) or physical_cores() != 1:
         return False
     if _one_core_few_ok(m, n, k):
         # 17x78x275 0.95x.
         return m >= 19 or work >= (1 << 19)
-    return work >= (1 << 19) and _one_core_small_c_ok(m, n, k)
+    return work >= (1 << 19) and (_one_core_small_c_ok(m, n, k) or _one_core_half_ok(m, n, k))
 
 
 def _aligned_ok(m: Int, n: Int, k: Int) -> Bool:
