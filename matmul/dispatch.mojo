@@ -1509,6 +1509,40 @@ def matmul_dispatch[
         rowdot_gemm(c, a, b)
         return
 
+    # Two to four columns of f16 or bf16 the same way over a transposed copy
+    # of B, from a few thousand multiply-adds: Emerald Rapids, 4 cores, 35
+    # random f16 shapes up to 2^17 against the 12x1 tile, 1.0-1.8x up to 2^14
+    # and 1.3-4.4x above, right after an f32 300^3 call too. With K under 32
+    # that tile stays ahead (974x2x17 0.82x). Larger ones come here further
+    # down, and so does bf16 where the AMX tiles go first (392x3x67 0.54x).
+    comptime if (dtype == DType.float16 or dtype == DType.bfloat16) and not FAST and CompilationTarget.has_avx512f():
+        if (
+            2 <= n <= ROWDOT_MAX_N and k >= 32 and m >= (8 if n == 2 else 16)
+            and m * n * k >= 4096 and m * n * k < (1 << 17)
+            and not (dtype == DType.bfloat16 and amx_usable[dtype]())
+        ):
+            rowdot_gemm(c, a, b)
+            return
+        # The tiles are 1 in 5 full at 2 or 3 columns, so with bf16 too the
+        # row dots win on several cores, random shapes in this range: 1.2-2.9x
+        # in loops where K is at least M (9), 1.4-3.8x right after an f32
+        # 300^3 call (18). Taller ones in a loop stay on the tiles, which are
+        # awake then (1260x2x92 0.79x, 235x3x188 0.69x). One
+        # core gains with 2 columns over a deep K (139x2x936 1.6x), not
+        # otherwise (265x2x274 0.81x, 704x2x894 0.72x).
+        comptime if dtype == DType.bfloat16:
+            var work_r = m * n * k
+            if (n == 2 or n == 3) and m >= 48 and k >= 32 and work_r < (3 << 19) and (
+                (
+                    work_r >= (1 << 17) and num_physical_cores() > 1
+                    # A gain of next to nothing: only a loop reads as awake.
+                    and (k >= m or not amx_awake(m, n, k, 1))
+                )
+                or (n == 2 and m > 48 and k >= 300 and work_r < (1 << 19))
+            ):
+                rowdot_gemm(c, a, b)
+                return
+
     # Small f32 and f64 products on even row blocks and column tiles
     # (matmul/smalltile.mojo). Below about 2^17 multiply-adds (2^16 in f64),
     # counting N in whole vectors, one core runs them. Past that a warm pool
@@ -2409,8 +2443,13 @@ def matmul_dispatch[
     if (
         2 <= n <= ROWDOT_MAX_N
         and k >= 32
-        and m >= (16 if n == 2 else 32)
-        and m * n * k >= (1 << 17)
+        and (
+            (m >= (16 if n == 2 else 32) and m * n * k >= (1 << 17))
+            or (
+                dtype == DType.bfloat16 and not FAST and not _IS_16_REG
+                and m >= (8 if n == 2 else 16) and m * n * k >= 4096
+            )
+        )
     ):
         rowdot_gemm(c, a, b)
         return
@@ -2796,6 +2835,17 @@ def matmul_dispatch[
     # (64x64x32) and under 48 rows (32x64x64) the serial tile is faster.
     comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
         var mnk_h = m * n * k
+        # Up to 16 columns take the one-vector tile on a widened B instead,
+        # from the size one core needs about 3 us for (52 random shapes in
+        # loops 1.1-2.9x, 902x4x93 4.3x; after an f32 300^3 call 0.9-3.4x).
+        # From 2^18 under 48 rows the 6-row tile below splits more evenly
+        # (33x12x755 0.8x).
+        if (
+            n <= 16 and m >= (24 if mnk_h < (1 << 18) else 48) and m * k >= 9000
+            and mnk_h < (1 << 19) and pool_is_warm()
+        ):
+            nopack_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
+            return
         if (
             (1 << 17) <= mnk_h < (1 << 19)
             and m >= (32 if mnk_h >= (1 << 18) else (48 if n % 16 != 0 else Int.MAX))
@@ -2824,24 +2874,40 @@ def matmul_dispatch[
     ):
         # f16 (ACCURATE) widens A, and B from 32 rows, before the serial
         # tile, like the threaded no-pack routes (an f16 A broadcast costs two
-        # ALU ops per row and K step): 64x64x64 1.67x, 80x80x50 1.61x,
+        # ALU ops per row and K step), and so does bf16: 64x64x64 1.67x, 80x80x50 1.61x,
         # 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x; under 32 rows B
         # stays f16 (16x100x100 1.35x, 10x500x50 1.3x, 8x64x200 1.23x,
-        # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more,
-        # most of all right after a bigger call left the caches cold
-        # (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
-        # and so did the 6x4 copy route at 16 columns or fewer (2x2x5000
-        # 0.80x, 2x16x5000 0.96x).
-        comptime if dtype == DType.float16 and not FAST and not _IS_16_REG:
-            if m * n * k < 32768:
-                serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+        # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more on
+        # the 6x4 tile, most of all right after a bigger call left the caches
+        # cold (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
+        # and at 16 columns or fewer (2x2x5000 0.80x, 2x16x5000 0.96x).
+        # Up to that size the 12x1 tile alone runs nearly all of them, since
+        # each kernel more costs its first call an instruction miss: from 5 rows
+        # and about 1000 multiply-adds 1.70x in a loop and 1.32x right after
+        # an f32 300^3 call (31 random shapes, 0.91x at worst). bf16 gains
+        # as much, to 2^19 multiply-adds (34 shapes 1.2-1.8x).
+        comptime if (dtype == DType.float16 or dtype == DType.bfloat16) and not FAST and not _IS_16_REG:
+            var work = m * n * k
+            if work < 32768:
+                if m >= 2 and m < 16 and n >= 64 and work >= 8000:
+                    serial_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+                elif (m >= 5 and work >= (1000 if n <= 16 else 1500)) or (m >= 3 and n <= 16 and work >= 4096):
+                    if m >= 16:
+                        serial_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
+                    else:
+                        serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
+                else:
+                    serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
             elif n <= 16:
-                # One vector of N: the 12x1 tile on widened A, B read in f16
-                # (a B copy would be most of the call), 2-4x the in-place
+                # One vector of N: the 12x1 tile on widened A, 2-4x the in-place
                 # tile, few rows included (Emerald Rapids, warm: 100x16x64
                 # 34 -> 127 GFLOPS, 200x10x50 22 -> 66, 20x16x200 3.6x,
                 # 6x16x500 3.4x, 2x16x5000 1.5x).
-                serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
+                # From 16 rows the copy of B pays too (1.1-1.18x).
+                if m >= 16:
+                    serial_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
+                else:
+                    serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
             elif m >= 32:
                 serial_gemm[dtype, 6, 4, WIDEN=True](c, a, b)
             elif m >= 2:
