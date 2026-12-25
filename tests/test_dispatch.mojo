@@ -250,6 +250,14 @@ def main() raises:
     check(601, 109, 110)
     check(100, 499, 200)
     check(250, 85, 110)
+    # Column bands on one core (`_one_core_band_ok`): B near and past the L2,
+    # K in one chunk and several, N and M tails.
+    check(69, 368, 1133)
+    check(45, 300, 200)
+    check(41, 1403, 513)
+    check(97, 701, 1601)
+    check(299, 643, 259)
+    check(35, 4001, 901)
     # Masked-N partial-panel microkernel (last j-tile of an N-not-a-multiple-of-NR
     # shape). With TILE_N=64, NR=32 the last tile's remainder panel is (N mod 64)
     # wide if that is <= 32, else (N mod 64) - 32. These N sweep the remainder
