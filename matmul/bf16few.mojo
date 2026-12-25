@@ -385,6 +385,37 @@ def _some_rows_ok(m: Int, n: Int, k: Int) -> Bool:
     return n >= 64 or k < 4000 or physical_cores() == 1
 
 
+def _idle_threads(m: Int, n: Int, k: Int) -> Int:
+    """The threads for this kernel on shapes of 17 to 42 rows that
+    `_some_rows_ok` leaves out and the other routes run on one core, 0 unless
+    the helpers are up. The main sweep threads no product of under 32 rows up to
+    2^22, and the loop rules of matmul/bf16rows.mojo want more row blocks or
+    columns. Emerald Rapids, 4 cores, in loops: 17 to 31 rows from 2^21 to 2^22
+    1.0-2.9x, geometric mean 1.8x (40 random shapes: 17x1080x148 2.9x,
+    30x118x740 2.4x, 31x564x129 1.5x, 30x2645x29 level); 29 to 42 rows from
+    2^20 to 2^21 1.0-2.0x, geometric mean 1.3x (21 shapes:
+    33x253x249 1.9x, 34x182x294 1.7x, 36x114x505 level).
+    Out there: a shorter K (36x163x173 0.87x, 31x226x129 0.92x) and a wide N
+    (31x1300x117 0.8x)."""
+    var work = m * n * k
+    var cores = physical_cores()
+    if cores < 3 or m < 17:
+        return 0
+    var four = min(cores, 4)
+    if m < 32 and work > (1 << 21) and work <= (1 << 22) and k >= 28:
+        # `pool_is_warm` says yes to calls 4 ms apart too, whose helpers sleep
+        # (21x1264x101 0.43x).
+        if amx_loop(four) or (pool_ready(four) and amx_one_caller()):
+            return four
+        return 0
+    if (
+        m >= 29 and m <= 42 and n >= 88 and n <= 256 and n % 32 != 0 and k >= 180
+        and work >= (1 << 20) and work <= (1 << 21)
+    ):
+        return four if amx_loop(four) else 0
+    return 0
+
+
 def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
     """How many threads this kernel should run a shape of up to 48 rows on at
     this moment, 0 to leave it to the other routes. Asks the pool and the tile
@@ -409,7 +440,7 @@ def _few_threads(m: Int, n: Int, k: Int, asks_again: Bool) -> Int:
     if m < 2 or m > 48 or k < 16:
         return 0
     if m > 16 and not _some_rows_ok(m, n, k):
-        return 0
+        return _idle_threads(m, n, k)
     if work < (22000 if k < 64 else (14000 if k < 128 else 6000)):
         return 0
     if m > 8 and k <= 48 and n >= 4000:
