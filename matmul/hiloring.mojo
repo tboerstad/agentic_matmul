@@ -236,7 +236,8 @@ def f16_ring_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
 
     Four: 1.2x (80 shapes; 6450x13x1931 1.85x, 135x32x487 1.7x). Out: fewer rows
     than give each thread a block or two (96x21x481 0.72x), and a K deep against
-    the rows, where a split of K leads (162x20x4739 0.79x, 300x32x20000 0.83x)."""
+    the rows, where a split of K leads (162x20x4739 0.79x, 300x32x20000
+    0.83x; 171x32x2053 1.69x)."""
     if n > 32 or k < 14:
         return False
     if workers == 1:
@@ -248,7 +249,9 @@ def f16_ring_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
         return m >= 22 and n >= 20 and k >= 600
     if workers != 4 or n < 11 or m < 129:
         return False
-    return k <= (8 * m if m < 230 else 7500) or m > 512
+    if m < 230:
+        return k <= (max(8 * m, 2500) if n > 16 else 8 * m)
+    return k <= 7500 or m > 512
 
 
 def f16_ring_run(
@@ -269,7 +272,8 @@ def f16_ring_run(
 def f16_ring_now(m: Int, n: Int, k: Int) -> Bool:
     """Whether a product of 2^19 multiply-adds or more on one core, or 2^21 on four,
     runs on this kernel (`f16_ring_run` with all cores) at this moment. Smaller ones
-    get to it from `f16_pick_try`."""
+    get to it from `f16_pick_try`. Four cores from 2^18: 1.23x in one process with
+    that (64 random shapes), but 0.99x in separate ones (24)."""
     var work = m * n * k
     var cores = physical_cores()
     if work < (1 << (19 if cores == 1 else 21)) or not f16_ring_ok(m, n, k, cores):

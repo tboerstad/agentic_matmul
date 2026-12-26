@@ -130,7 +130,7 @@ def main() raises:
             check(ms[i], ns[(i + 4 * d) % len(ns)], ks[(3 * i + d) % len(ks)])
     # Shapes the dispatch gives to this kernel, on one core or four, at the ends of
     # its limits.
-    for s in [(49, 14, 1000), (65, 11, 900), (200, 10, 300), (22, 20, 1300), (48, 32, 601), (129, 17, 1032),
+    for s in [(49, 14, 1000), (65, 11, 900), (200, 10, 300), (22, 20, 1300), (48, 32, 601), (129, 17, 1032), (131, 17, 2500), (229, 31, 2500),
               (230, 11, 2600), (1500, 32, 45), (3000, 25, 28), (6000, 12, 30)]:
         if not (f16_ring_ok(s[0], s[1], s[2], 1) or f16_ring_ok(s[0], s[1], s[2], 4)):
             raise Error("not a shape for this kernel", s[0], s[1], s[2])
