@@ -1615,8 +1615,8 @@ One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
 
 Those were up to 8 columns in f32 and 6 in f64. With 9 to 13 columns of f32 and 5
 to 8 of f64 the other kernels fill half of their lanes or more, and still lose from
-100 rows and K of 80 to 400 on (`_many_columns_ok`). 50 new random shapes there,
-in loops: f32 1.30x on one core and 1.19-1.33x on 4, f64 1.20x and 1.23x. One call
+100 rows and K of 80 to 400 on (`_many_columns_ok`). 60 new random shapes there,
+in loops: f32 1.29x on one core and 1.31x on 4, f64 1.17x and 1.26x. One call
 every 2 ms, with the helpers asleep, reads 1.07x on 4 cores, between 0.7x and 2.5x.
 Handing those calls out in 16 pieces read the same as in 4. f32 with 14 columns
 gains only on some sizes of A, and under FAST the AMX tiles are up to 1.9x faster
