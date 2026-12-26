@@ -319,8 +319,10 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
     loops: 1.6x on 4 cores (34 shapes) and 1.4x on one (30), up to 4x under 256
     columns, where the old routes leave cores idle (10x128x11559 4.1x,
     12x215x23558 2.3x). Out: 10x697x4579 0.90x, on one core 10x527x2653 0.83x
-    and 9x389x6659 0.89x, and on 4 cores more than 3.2M elements over 700
-    columns (0.8-1.2x).
+    and 9x389x6659 0.89x, and on 4 cores over 700 columns more than 3.2M
+    elements (0.8-1.2x) or a K past 1700 (12x1231x1984 0.86x, 12x850x3500
+    0.74x), unless N is a multiple of 32 (10x800x2600 1.28x, 12x736x3645
+    1.23x).
 
     Out, where it lost: a K under 200, or 400 on 4 cores (12x92x666 and
     16x84x492 0.6x), a narrow N on one core (23x14x3224 0.84x), on 4 cores a wide
@@ -335,7 +337,7 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
             return m >= 9 and 100 <= n <= (550 if m >= 10 else 256) and (n <= 256 or k >= 8 * n)
         if m < 10 or n < 100 or k < 600 or (k > 4000 and k < 8 * n):
             return False
-        return n <= 700 or elems <= 3_200_000
+        return n <= 700 or (elems <= 3_200_000 and (k <= 1700 or n % 32 == 0))
     if cores == 1:
         if m > 36 and elems > 900000:
             return False

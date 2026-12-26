@@ -10,6 +10,7 @@ from std.math import ceildiv
 from std.sys import simd_width_of
 from std.sys.info import CompilationTarget
 
+from matmul.amx import amx_bf16_usable
 from matmul.bfrows import bf16_ksplit_gemm
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
@@ -17,6 +18,13 @@ from matmul.kblock import prefetch_ncols_gemm
 from matmul.matrix import Matrix
 
 comptime _F16 = DType.float16
+
+
+def _tiles() -> Bool:
+    comptime if CompilationTarget.has_intel_amx():
+        return amx_bf16_usable()
+    else:
+        return False
 
 
 def _ksplit_one_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -34,7 +42,7 @@ def _ksplit_one_ok(m: Int, n: Int, k: Int) -> Bool:
         return False
     if n < 256:
         # The tiles take 9 rows of a B past the L2 (matmul/hilofew.mojo).
-        return m < 9 or n < 100 or k * n <= (1 << 20)
+        return m < 9 or n < 100 or k * n <= (1 << 20) or not _tiles()
     return n <= 1100 and k * n <= ((3 << 19) if m == 2 else 560_000)
 
 
