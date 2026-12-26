@@ -231,18 +231,24 @@ def f16_ring_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     process. One core: 1.25x (geometric mean of 150 with 12 to 32 columns;
     2355x16x959 2.1x, 1917x32x857 1.7x, 742x32x1466 1.5x). Out: 9 columns or
     fewer, where the dot products of widedots.mojo lead (571x5x1980 0.6x), and
-    few rows with a short K or few columns (33x26x383 0.93x, 34x12x639 0.75x).
+    few rows with a short K or few columns (33x26x383 0.93x, 34x12x639 0.75x), and
+    from 17 columns a K past 9000 (300x32x30000 0.84x, 40x32x20000 0.62x).
 
     Four: 1.2x (80 shapes; 6450x13x1931 1.85x, 135x32x487 1.7x). Out: fewer rows
     than give each thread a block or two (96x21x481 0.72x), and a K deep against
-    the rows, where a split of K leads (162x20x4739 0.79x)."""
+    the rows, where a split of K leads (162x20x4739 0.79x, 300x32x20000 0.83x)."""
     if n > 32 or k < 14:
         return False
     if workers == 1:
+        # Every block of 32 rows reads all of the split B, 1.1 MB at K 9000.
+        if k > 9000 and n > 16:
+            return False
         if m >= 49:
             return n >= 14 or (n >= 11 and m >= 65) or (n >= 10 and m >= 200)
         return m >= 22 and n >= 20 and k >= 600
-    return workers == 4 and n >= 11 and m >= 129 and (m >= 230 or k <= 8 * m)
+    if workers != 4 or n < 11 or m < 129:
+        return False
+    return k <= (8 * m if m < 230 else 7500) or m > 512
 
 
 def f16_ring_run(
