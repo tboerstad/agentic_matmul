@@ -315,16 +315,27 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
     level. One core in loops: 1.32x with 10 to 28 rows (50), 1.15x with up to 48
     (60). While other tenants slow the machine it is only level on 4 cores.
 
+    With 9 to 12 rows and a B past the L2 (2^20 elements), separate processes in
+    loops: 1.6x on 4 cores (34 shapes) and 1.4x on one (30), up to 4x under 256
+    columns, where the old routes leave cores idle (10x128x11559 4.1x,
+    12x215x23558 2.3x). Out: 10x697x4579 0.90x, on one core 10x527x2653 0.83x
+    and 9x389x6659 0.89x, and on 4 cores more than 3.2M elements over 700
+    columns (0.8-1.2x).
+
     Out, where it lost: a K under 200, or 400 on 4 cores (12x92x666 and
-    16x84x492 0.6x), a narrow N on one core (23x14x3224 0.84x), up to 12 rows
-    with a large B (12x1231x1984 0.93x), on 4 cores a wide N with a K so deep
-    that the split A fills the L2 (31x788x5653 and 14x900x7000 0.6x), and on one
-    core many rows with a large B (40x3158x342 0.91x)."""
+    16x84x492 0.6x), a narrow N on one core (23x14x3224 0.84x), on 4 cores a wide
+    N with a K so deep that the split A fills the L2 (31x788x5653 and
+    14x900x7000 0.6x), and on one core many rows with a large B (40x3158x342
+    0.91x)."""
     var elems = n * k
     if m < 8 or m > 48 or elems < 40000:
         return False
     if m <= 12 and elems > (1 << 20):
-        return False
+        if cores == 1:
+            return m >= 9 and 100 <= n <= (550 if m >= 10 else 256) and (n <= 256 or k >= 8 * n)
+        if m < 10 or n < 100 or k < 600 or (k > 4000 and k < 8 * n):
+            return False
+        return n <= 700 or elems <= 3_200_000
     if cores == 1:
         if m > 36 and elems > 900000:
             return False
@@ -332,7 +343,7 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
     if k >= 600 and k >= 16 * n and n <= 100:
         return n >= 20 or (m >= 19 and n >= 6)
     # Split by columns, each core holds the split A for all of K.
-    if (m <= 12 and k < 1000) or elems < 80000 or (k > 5000 and k < 8 * n):
+    if (m <= 12 and k < (600 if m >= 10 and n >= 450 else 1000)) or elems < 80000 or (k > 5000 and k < 8 * n):
         return False
     return k >= (400 if m > 12 and n >= 100 else 600) and n >= (32 if m <= 26 else 20)
 

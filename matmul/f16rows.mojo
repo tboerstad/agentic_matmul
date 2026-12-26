@@ -33,7 +33,8 @@ def _ksplit_one_ok(m: Int, n: Int, k: Int) -> Bool:
     if m * n * k < (1 << 19) and (n >= 64 if m <= 6 else k < n):
         return False
     if n < 256:
-        return True
+        # The tiles take 9 rows of a B past the L2 (matmul/hilofew.mojo).
+        return m < 9 or n < 100 or k * n <= (1 << 20)
     return n <= 1100 and k * n <= ((3 << 19) if m == 2 else 560_000)
 
 
