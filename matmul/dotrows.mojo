@@ -171,11 +171,37 @@ def _few_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return n == 4 and m == 4 and k >= 80 and k < 4096
 
 
+def _one_column_split_ok[dtype: DType](m: Int, k: Int) -> Bool:
+    """Whether one column gains from its rows split over all cores where
+    rowdot.mojo runs on one, or on fewer: up to 2^18 multiply-adds. Emerald
+    Rapids, 4 cores, 90 shapes per type: 1.2x on average and up to
+    2x at 120000. With few rows the longer blocks of rowdot.mojo are level or
+    ahead from about 80000 (f32 8x1x15000 0.8x)."""
+    var size = m * k
+    if size >= (1 << 18) or physical_cores() == 1 or not dot_split_pays[dtype](m, 1, k):
+        return False
+    return m >= 16 or (dtype == DType.float64 and m >= 8 and size < (1 << 17))
+
+
+def dot_split_pays[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether `dot_rows_gemm` gains from all cores while the pool is up: from
+    5800 FMAs (about 1 us) on 4 cores. One column reads all of A for one FMA per
+    vector, mostly from the L2, and gains from 50000 multiply-adds, or 40000 but for calls right
+    after a large product (f32 555x1x80 0.75x)."""
+    var cores = max(4, physical_cores())
+    return dot_rows_work[dtype](m, n, k) * 4 >= 5800 * cores or (
+        n == 1 and m * k * 4 >= 50000 * cores
+    )
+
+
 def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
     """`_fits` for N = 1, against rowdot.mojo. On small products the
     masked end of a row is what gains, so K must leave one there. Past 3 MB of
     A, 8 rows with 2 vectors each read it faster than 12 rows with one (f64
-    3000x1x480 90 us against 420), unless most of a row is its end."""
+    3000x1x480 90 us against 420), unless most of a row is its end. Several cores
+    also get what `_one_column_split_ok` says."""
+    if _one_column_split_ok[dtype](m, k):
+        return True
     comptime STEP = 2 * simd_width_of[dtype]()
     var end = k % STEP
     if m * k < (1 << 17):
