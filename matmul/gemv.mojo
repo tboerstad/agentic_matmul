@@ -7,12 +7,19 @@ from matmul.matrix import Matrix
 from matmul.microkernel import compute_dtype
 from std.algorithm.functional import vectorize
 from matmul.fork_join import fork_join, pool_is_warm
+from matmul.onerow import one_row, one_row_narrow
+from matmul.walktile import WalkPtr
 from matmul.workspace import Scratch
 from std.math import ceildiv
 from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from std.sys import num_physical_cores, simd_width_of, size_of
 from std.sys.intrinsics import prefetch, PrefetchOptions
+
+
+@always_inline
+def _walk[dtype: DType](p: Pointer[Scalar[dtype], _]) -> WalkPtr[dtype]:
+    return WalkPtr[dtype](unsafe_from_address=Int(p))
 
 
 @always_inline
@@ -115,14 +122,10 @@ def gemv_cols_gemm[
         var ci = c_view.addr(0, j0)
         var ai = a_view.row(0)
         var b0 = b_view.addr(0, j0)
-        unsafe_memset_zero(ci, j1 - j0)
-        var p = 0
-        while p + 8 <= k:
-            _decode_fma_chunk[dtype=dtype, KU=8, NELTS=W, PF=False](ci, ai, b0, p, n, j1 - j0)
-            p += 8
-        while p < k:
-            _decode_fma_chunk[dtype=dtype, KU=1, NELTS=W, PF=False](ci, ai, b0, p, n, j1 - j0)
-            p += 1
+        if one_row_narrow[dtype](n):
+            one_row[dtype, True](_walk(ci), _walk(ai), _walk(b0), n, j1 - j0, k)
+        else:
+            one_row[dtype](_walk(ci), _walk(ai), _walk(b0), n, j1 - j0, k)
 
     fork_join(worker, nw)
 
@@ -188,6 +191,11 @@ def _gemv_ksplit[
         var p0 = wid * kp
         var p1 = min(p0 + kp, k)
         var ci = part + wid * npad
+        comptime if dtype == DType.float32 or dtype == DType.float64:
+            one_row[dtype](
+                _walk(ci.unsafe_bitcast[Scalar[dtype]]()), _walk(ai + p0), _walk(b_view.addr(p0, 0)), n, n, p1 - p0
+            )
+            return
         unsafe_memset_zero(ci, npad)
         var b0 = b_view.addr(0, 0)
         var p = p0

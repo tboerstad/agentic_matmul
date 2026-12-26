@@ -34,7 +34,7 @@ def few_sums_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 @no_inline
 def _few_tile[
-    dtype: DType, R: Int, V: Int, FULL: Bool
+    dtype: DType, R: Int, V: Int, FULL: Bool, U: Int = ceildiv(8, R * V)
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
@@ -46,7 +46,6 @@ def _few_tile[
     comptime W = simd_width_of[dtype]()
     comptime Vec = SIMD[dtype, W]
     comptime SUMS = R * V
-    comptime U = ceildiv(8, SUMS)
     var mask = _lane_mask[W](tail)
     var acc = Array[Vec, SUMS * U](fill=Vec(0))
     var ap = a
