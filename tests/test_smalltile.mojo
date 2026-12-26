@@ -3,6 +3,7 @@
 # on every row-block height and ragged column tile, then random small shapes
 # through the dispatch. Run from the repo root:
 # mojo -I . tests/test_smalltile.mojo
+from matmul.cpu_cache import physical_cores
 from matmul import Matrix, matmul_dispatch
 from matmul.gemv import gemv_cols_gemm
 from matmul.smalltile import row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm
@@ -73,7 +74,10 @@ def warm_bands[dtype: DType](m: Int, n: Int, k: Int) raises:
     helpers up and split the rows (`_row_bands_ok`) or, for one row, the columns
     (`gemv_cols_ok`): the same bits as the first call and as the split kernel.
     So do small products that stay on one core otherwise (`_tiny_split`).
-    Only a built binary has a pool."""
+    Only a built binary has a pool. On one core one row keeps to a kernel that
+    adds in another order (matmul/fewsums.mojo); `check` covers its values."""
+    if m == 1 and physical_cores() == 1:
+        return
     var a = Matrix[dtype](m, k)
     var b = Matrix[dtype](k, n)
     fill(a, 3)
