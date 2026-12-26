@@ -29,7 +29,7 @@ from matmul.amx import (
 from matmul.bf16few import _blocks, _panels
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join, pool_warm_peek
-from matmul.hilo import f16_hilo_loop_ok, f16_hilo_small_ok, f16_hilo_wide_try, _F16, _Top, _exp_max, _load32, _special, _split_pair, _split_row
+from matmul.hilo import f16_hilo_loop_ok, f16_hilo_small_ok, f16_hilo_wide_ok, hilo_gemm_grid, _F16, _Top, _exp_max, _load32, _special, _split_pair, _split_row
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -361,7 +361,10 @@ def f16_few_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
     var n = b.cols
     var k = a.cols
     var cores = physical_cores()
-    if cores == 1 and f16_hilo_wide_try(c, a, b):
+    if cores == 1 and f16_hilo_wide_ok(m, n, k):
+        # Only an inf or a NaN makes it decline, and this kernel would too.
+        if not hilo_gemm_grid(c, a, b, 1, 1, 4, 4, 32):
+            return False
         amx_note_awake()
         return True
     if not _few_ok(m, n, k, cores):

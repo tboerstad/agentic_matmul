@@ -943,23 +943,20 @@ def _whole_k_ok(m: Int, n: Int, kb: Int, gm: Int, gn: Int) -> Bool:
     )
 
 
-def f16_hilo_wide_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
-    """C = A * B on one core for 12 to 48 rows over a wide B with a deep K, in
-    chunks of B 128 rows deep and 1024 columns wide, if the shape is one of these.
-    False, with C undefined, otherwise or when A or B holds an inf or a NaN.
+def f16_hilo_wide_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The shapes with 12 to 48 rows over a wide B with a deep K that run in
+    chunks of B 128 rows deep and 1024 columns wide on one core.
 
     The kernel for few rows (hilofew.mojo) reads B in strips of 32 to 64 columns,
     and in a B of this width every row of a strip is on another page, which the
     hardware prefetcher does not follow. Wide chunks read long stretches of each
-    row. Emerald Rapids, one core, random shapes in one process with that kernel:
-    1.0-2.1x (17x7058x4087 2.1x, 26x1412x4781 1.6x, 24x443x3479 1.4x,
+    row. Emerald Rapids, one core, random shapes in one process with the routes before
+    (that kernel, or AVX-512 for most with 12 rows): 1.0-2.1x (17x7058x4087 2.1x, 26x1412x4781 1.6x, 24x443x3479 1.4x,
     12x1320x2000 1.0x). Out: a shorter K (12x4554x1501 0.92x, 21x2112x701
     0.86x), N under 400 (28x345x3661 1.0x), and N a multiple of 32, where every
     piece of a row of B that the strips load is one cache line (13x3424x2500
     0.74x, 33x1888x3500 0.79x)."""
-    if a.rows < 12 or a.rows > 48 or b.cols < 400 or a.cols < 1900 or b.cols % 32 == 0:
-        return False
-    return hilo_gemm_grid(c, a, b, 1, 1, 4, 4, 32)
+    return 12 <= m <= 48 and n >= 400 and k >= 1900 and n % 32 != 0
 
 
 def f16_hilo_gemm(
@@ -1002,7 +999,10 @@ def f16_hilo_gemm(
     # and 1.04x. Out: a K that
     # one chunk held (1909x1066x416 0.91x) and more rows (1221x96x3860 0.74x on
     # one core, 2312x880x608 0.93x on 4).
-    if kb >= 14 and ceildiv(blocks, g[0]) <= (20 if g[0] * g[1] == 1 else 16):
+    # Up to 23 steps were one chunk, over which a worker can take rows from another,
+    # so there only with few rows each (695x1054x588 0.89-0.95x, 1525x749x472 0.95x).
+    var each = ceildiv(blocks, g[0])
+    if kb >= 14 and each <= (20 if g[0] * g[1] == 1 else 16) and (kb >= 24 or g[0] == 1 or each <= 3):
         steps = ceildiv(kb, (kb + 4) // 8)
     # At up to 4 steps, 32 panels of a B split beforehand take 512 KB at most,
     # and every group splits A anew (180x1300x64 and 180x1300x96 1.05x,
