@@ -1705,6 +1705,19 @@ shapes per cell (60 for the second row):
 | 4 cores, right after an f32 300^3 | mean 1.22x | mean 1.22x |
 | 1 core, in a loop | mean 1.42x | mean 1.38x |
 
+## Few columns, one core: K in pieces
+
+With 250-420 rows by 15-31 columns and a K near 300 MKL was up to 1.25x ahead on one core.
+Our no-pack tiles read all of K for every row block. For 2 vectors of f64 columns that is
+38 KB of B, which leaves no room in the L1 for the rows of A. `chunk_sweep_gemm`
+(matmul/smalltile.mojo) runs the small tiles with K cut into pieces of at most 200 steps.
+Pieces of 100 and 150 were level, and copying B gained only on N just under whole vectors.
+
+Granite Rapids VM, one core, separate processes against main, 60 new random shapes per
+dtype in the range of `_chunk_sweep_ok`: 1.08x in f32 and 1.07x in f64 in a loop, 1.05x and
+1.04x right after a large product. The group that started this reads 1.16x (f64 420x31x284
+1.19x).
+
 ## One row: along B, 12 rows at a time
 
 One row of f32 or f64 used to run on the 6x2 tile on one core. With one row in A that tile

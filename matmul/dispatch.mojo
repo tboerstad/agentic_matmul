@@ -69,7 +69,7 @@ from matmul.rowstream import (
     row_stream_small_ok,
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
-from matmul.smalltile import _ptr, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.smalltile import _ptr, chunk_sweep_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -247,6 +247,36 @@ def _box_fits_l2[dtype: DType, FAST: Bool = False](m: Int, n: Int, k: Int) -> Bo
             and m >= n
             and (b_bytes <= (1 << 19) or b_bytes <= _box_l2_budget())
         )
+
+
+def _chunk_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether `chunk_sweep_gemm` beats the other f32 and f64 kernels on one core.
+    The no-pack tiles read a tile of B all the way down K for every row block: at a
+    K of 300 and 2 vectors in f64 that is 38 KB, which leaves no room in the L1 for
+    the rows of A. MKL was up to 1.25x ahead there.
+
+    Granite Rapids VM, one process, 1100 random shapes per dtype, mean 1.06x with
+    1-3% of the shapes under 0.93x: up to 1.2-1.3x with 2 vectors of columns. A
+    last vector of half its lanes or less loses to the half-vector tiles on 1 to 3
+    vectors (f32 0.89x, 0.93x), and an A near the L2 or past it to the kernels that
+    read A once (0.8-0.9x)."""
+    comptime W = simd_width_of[dtype]()
+    comptime ELEM = size_of[Scalar[dtype]]()
+    var vecs = ceildiv(n, W)
+    if m < 16 or k < 200 or n < 9 or vecs > 7:
+        return False
+    var l2 = l2_cache_size()
+    if m * k * ELEM > l2 * 3 // 4 or n * k * ELEM > l2 // 4:
+        return False
+    var tail = n - (vecs - 1) * W
+    var half = tail <= W // 2
+    comptime if dtype == DType.float64:
+        return vecs >= 2 and not (half and vecs <= 3)
+    if vecs == 4:
+        return tail < W or m < 200
+    if vecs <= 3:
+        return not half
+    return vecs <= 6 and tail == W
 
 
 def _one_core_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
@@ -1645,6 +1675,9 @@ def matmul_dispatch[
                                                row order, B copied in blocks
         M in 2..5                _small_batch  packed MR=M, reuse B across rows
         thin-N  N<=8*NELTS, M>=64  _thin_n     M-parallel no-pack
+        K from 200, few columns  chunk_sweep_gemm  f32/f64 on AVX-512, one core: the
+                                               small tiles, K in pieces
+                                               (`_chunk_sweep_ok`)
         M in 20..200, one core   pack_tile_gemm  f32/f64 on AVX-512, B in the L2
                                                (`pack_tile_ok`)
         medium boxes, 4 cores    pack_tile_split_gemm  the same with C in one
@@ -1863,6 +1896,11 @@ def _cascade[
             on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
         # A short K from 2^15 multiply-adds, where the front function stops.
         if not on_amx and 1 <= k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
+            return
+        # Few columns and K from 200 on one core: K in pieces
+        # (matmul/smalltile.mojo).
+        if not on_amx and k >= 200 and physical_cores() == 1 and _chunk_sweep_ok[dtype](m, n, k):
+            chunk_sweep_gemm(c, a, b)
             return
         # A B inside the L2 under a few dozen rows, on one core
         # (matmul/packtile.mojo).
