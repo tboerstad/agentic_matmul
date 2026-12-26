@@ -82,7 +82,8 @@ The code targets Mojo 1.4.0 (it was ported from 1.0.0b3 in December 2026).
   them, `tests/test_f16rows.mojo` for 2 to 11 rows on AVX-512), and
   `mojo -I . tests/test_bf16rows.mojo` and `mojo -I . tests/test_bf16few.mojo`
   for the bf16 row-split and few-row kernels, and
-  `mojo -I . tests/test_rowdot.mojo` for 1 to 4 columns
+  `mojo -I . tests/test_rowdot.mojo` and `mojo -I . tests/test_widedots.mojo`
+  for few columns
 
 ## Judging a perf change (read before you claim a win or a loss)
 
