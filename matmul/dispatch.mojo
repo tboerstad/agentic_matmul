@@ -26,7 +26,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok, dot_rows_work
+from matmul.dotrows import dot_rows_gemm, dot_rows_ok, dot_rows_work
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_bands_try, bf16_few_try
@@ -532,6 +532,22 @@ def _short_k_try[
         return False
     small_gemm(c, a, b)
     return True
+
+
+@always_inline
+def _tiles_beat_dots[
+    dtype: DType, precision: Precision
+](m: Int, n: Int, k: Int) -> Bool:
+    """Whether an f32 product with over 8 columns goes to the AMX tiles, as
+    `on_amx` in `_cascade` says, instead of the dot products."""
+    comptime if dtype == DType.float32 and precision == Precision.FAST:
+        return (
+            n > 8
+            and m * n * k >= (1 << 15)
+            and amx_f32_shape_ok(m, n, k)
+            and amx_bf16_usable()
+        )
+    return False
 
 
 @no_inline
@@ -1695,7 +1711,7 @@ def matmul_dispatch[
                                                time (matmul/f16pick.mojo)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
-        N in 1..8, K from 8-80   dot_rows_gemm  f32/f64 on AVX-512: dot products in
+        N in 1..13, K from 8-400 dot_rows_gemm  f32/f64 on AVX-512: dot products in
                                                whole vectors (`dot_rows_ok`)
         M in 1..4, few vectors   few_sums_gemm  f32/f64 on AVX-512, under 2^15 or on one
                                                core: several sums per element
@@ -1772,10 +1788,10 @@ def matmul_dispatch[
         var m = a.rows
         var n = c.cols
         var k = a.cols
-        # Up to 8 columns: dot products along A's rows, in whole vectors
-        # (matmul/dotrows.mojo). Under FAST too, where the AMX tiles took over
-        # from 2^15 multiply-adds: 2.3x over them on 70 random f32 shapes.
-        if dot_rows_ok[dtype](m, n, k):
+        # Up to 13 columns: dot products along A's rows, in whole vectors
+        # (matmul/dotrows.mojo). Under FAST f32 the AMX tiles win from 9 columns
+        # (3459x12x209 1.8x); up to 8 they read 2.3x slower on 70 random shapes.
+        if dot_rows_ok[dtype](m, n, k) and not _tiles_beat_dots[dtype, precision](m, n, k):
             _dot_rows[dtype](c, a, b)
             return
         # As in the first rule of `_cascade`.
