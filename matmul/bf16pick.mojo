@@ -10,10 +10,11 @@ the balance, so this estimates the time of a kernel from the work it does.
 """
 from std.math import ceildiv
 
-from matmul.amx import _amx_geometry_bf16, amx_bf16_gemm, amx_bf16_gemm_geo, amx_note_awake
+from matmul.amx import _amx_geometry_bf16, amx_bf16_gemm, amx_bf16_gemm_geo, amx_few_rows_ks, amx_note_awake
 from matmul.bf16few import bf16_few_gemm
 from matmul.bf16rows import bf16_rows_cost, bf16_rows_gemm
 from matmul.cpu_cache import physical_cores
+from matmul.fork_join import pool_ready, sole_begin, sole_end
 from matmul.matrix import Matrix
 
 comptime _BF = DType.bfloat16
@@ -90,11 +91,14 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
 
 @always_inline
 def bf16_four_range(m: Int, n: Int, k: Int) -> Bool:
-    """The products `bf16_four_try` decides about."""
+    """The products `bf16_four_try` decides about, K within the range of its
+    fits. A deep K over few rows has a kernel of its own (`amx_few_rows_ks`), and
+    under K 12 AVX-512 leads on a wide N (90x1500x8 0.72x in loops)."""
     var work = m * n * k
     return (
-        work >= (1 << 20) and work < (1 << 22) and m > 48 and n >= 4 and k >= 4 and k % 32 != 0
-        and physical_cores() == 4
+        work >= (1 << 20) and work < (1 << 22) and m > 48 and n >= 4
+        and k >= 6 and k <= 2500 and k % 32 != 0 and (k >= 12 or n <= 7 * m)
+        and physical_cores() == 4 and amx_few_rows_ks(m, n, k) == 0
     )
 
 
@@ -167,14 +171,16 @@ def bf16_four_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
     """C = A * B on four threads, for a product in `bf16_four_range` while the
     pool is up, on the main sweep or the row split by the shorter estimate.
     False, with nothing done, when the row split on one thread is estimated to
-    take less than 1.3x as long. The caller guarantees AMX-BF16 (`amx_usable`).
+    take less than 1.3x as long, when the helpers are not up, or when another
+    thread multiplies at the same time (`sole_begin`). The caller guarantees
+    AMX-BF16 (`amx_usable`).
 
     The weights, in 1/100 ns, are least squares fits to 890 shapes in loops on
     Emerald Rapids (M 49-1500, N 5-3000, K 6-2500), taken over up to 2^23
     multiply-adds. Before this, only a loop of such products or a call right
     after another AMX call ran on more than one thread. Against that, 4 cores,
-    196 shapes in separate processes: 1.5x right after an f32 300^3 call, 1.08x
-    in loops. Below 2^20 one thread is level, from 2^22 the sweep threads by
+    60 shapes outside the fits, separate processes: 1.3x right after an f32
+    300^3 call, level in loops and 4 ms apart. Below 2^20 one thread is level, from 2^22 the sweep threads by
     itself, and at a K of whole tiles this read level or lost (0.85x under 2^21
     after the f32 call)."""
     var m = a.rows
@@ -182,7 +188,16 @@ def bf16_four_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
     var k = a.cols
     var sweep = _sweep_four(m, n, k)
     var rows = _rows_four(m, n, k)
+    # On two row blocks and whole tiles of N the sweep beat the row split at any
+    # K (1.0-1.8x, 15 of 16 shapes), more than the fits say.
+    if m <= 64 and n % 32 == 0:
+        rows = Int.MAX
     if 10 * _rows_one(m, n, k) < 13 * min(sweep, rows):
+        return False
+    if not pool_ready(4):
+        return False
+    if not sole_begin():
+        sole_end()
         return False
     if rows < sweep:
         bf16_rows_gemm(c, a, b, 4)
@@ -190,6 +205,7 @@ def bf16_four_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
         # `amx_bf16_gemm` would mostly stay on one thread here.
         var g = _amx_geometry_bf16(m, k, n, True, True)
         amx_bf16_gemm_geo(c, a, b, g[0], g[1], g[2], 4, g[3], g[4])
+    sole_end()
     amx_note_awake()
     return True
 

@@ -871,11 +871,11 @@ def _amx_split_m_short[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bo
     shapes 1.0-1.8x in loops (geometric mean 1.3x), 1.0-2.5x right after an f32
     300^3 call (1.4x), 1.0-2.3x over a prepacked B (1.46x). Out: K = 64
     (256x512x64 0.89x), a wide N over few rows (160x2048x24 0.95x, 160x1408x32
-    0.84x), and f32 on a wide N or past K 32 (134x1376x16 0.76x, 220x960x48
-    0.77x)."""
+    0.84x), N past 2048 (not measured; every worker packs all of B), and f32 on
+    a wide N or past K 32 (134x1376x16 0.76x, 220x960x48 0.77x)."""
     if dtype != DType.bfloat16 and dtype != DType.float32:
         return False
-    if workers != 4 or n % 32 != 0 or m <= 128 or m > 480 or k > 48:
+    if workers != 4 or n % 32 != 0 or n > 2048 or m <= 128 or m > 480 or k > 48:
         return False
     if m * n * 2 < ((180 << 10) if k <= 24 else (256 << 10)):
         return False
