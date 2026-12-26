@@ -146,6 +146,7 @@ matmul/           the library (a Mojo package)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
   dotrows.mojo      f32/f64 with 1-8 columns, dot products in whole vectors
+  fewsums.mojo      f32/f64 with 1-4 rows and few columns, several sums per element
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
@@ -490,6 +491,7 @@ mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and 
 mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
 mojo -I . tests/test_dotrows.mojo       # dot products for 1-8 columns vs naive, f32 and f64
+mojo -I . tests/test_fewsums.mojo       # 1-4 rows by a few columns vs naive, f32 and f64
 mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
 mojo -I . tests/test_dtypes.mojo         # f32 small-box routing + bf16 all-route correctness (vs f64 naive)

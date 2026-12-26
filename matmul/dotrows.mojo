@@ -55,8 +55,9 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     5 and 6 columns an A past the L2 loses too (8547x6x208 0.7x), and from 7
     columns the FMAs of the other kernels are nearly full."""
     comptime F32 = dtype == DType.float32
-    if m < 2:
-        return False
+    if m < 5:
+        # Against the several sums per element of fewsums.mojo.
+        return _few_rows_ok[dtype](m, n, k)
     if n == 1:
         return _one_column_ok[dtype](m, k)
     if n == 2:
@@ -88,6 +89,31 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             and (n == 5 or m >= 96 or k < 256)
             and m * k <= (1 << 18)
         )
+
+
+@always_inline
+def _few_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`_fits` for 1 to 4 rows. fewsums.mojo is full on these rows with n lanes
+    in each FMA, so dot products win where W lanes make up for turning B: from a
+    K that falls with the rows and grows with the columns."""
+    comptime F32 = dtype == DType.float32
+    if n == 1:
+        return m > 1 and _one_column_ok[dtype](m, k)
+    if m == 1:
+        # Past this size the K split runs on all cores.
+        return n == 2 and k >= 64 and k <= 12288
+    if n == 2:
+        return k >= 40 and k <= (1 << 17 if F32 else 1 << 15)
+    if n == 3:
+        return k >= (96 if F32 else 128) and k <= (8192 if F32 else 4096)
+    comptime if F32:
+        if n == 4:
+            return k >= 64 and k <= 8192
+        if n == 5:
+            return k >= (320 if m == 2 else 200 if m == 3 else 160) and k < 4096
+        return n == 6 and k >= (512 if m == 2 else 400 if m == 3 else 200) and k < 4096
+    else:
+        return n == 4 and m == 4 and k >= 80 and k < 4096
 
 
 def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
