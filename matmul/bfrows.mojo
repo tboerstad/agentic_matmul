@@ -24,6 +24,7 @@ A vdpbf16ps tile on the same drivers (B pair-interleaved on load, A pairs
 broadcast from source) ran at 0.6-0.7x of these FMA tiles.
 """
 
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -173,19 +174,20 @@ comptime _KS_AS = _KS_KP + 16
 
 def bf16_ksplit_gemm[
     dtype: DType, MRMAX: Int = 14
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], threads: Int = 0):
     """C = A * B in bf16 with K split across the cores and B read in place,
     for 2-31 rows over a deep K and a narrow N. Each worker walks its K
     slice in pieces of 256 steps: per row block it widens the piece of A
     (L1 sized) and runs the tiles over the piece of B, added into a private
-    f32 partial C. The partials are summed in f32 and narrowed into C once."""
+    f32 partial C. The partials are summed in f32 and narrowed into C once.
+    `threads` caps the workers; 0 takes every core."""
     var c_view = c.noalias_view()
     var a_view = a.noalias_view()
     var b_view = b.noalias_view()
     var m = a_view.rows
     var n = c_view.cols
     var k = a_view.cols
-    var nw = max(1, min(num_physical_cores(), ceildiv(k, 64)))
+    var nw = max(1, min(threads if threads > 0 else physical_cores(), ceildiv(k, 64)))
     var steps = ceildiv(k, 64)
     # Row blocks as even as possible: floor or ceil of m / nb rows each.
     var nb = ceildiv(m, MRMAX)
