@@ -1639,7 +1639,8 @@ adds into one register runs at an eighth of the peak (f64 1x3x2024 5 GFLOPS).
 matmul/fewsums.mojo gives each vector of C enough sums to reach 8, which take
 turns along K. Leftover steps of K also go to different sums; when they all went
 to the first, f32 2x13x35 lost its gain. One element of C is a plain dot product
-in whole vectors (1x1x2000 27x).
+in whole vectors (1x1x2000 27x). The sums are added up in pairs, 12 cycles for 8
+of them against 28 one after the other.
 
 It takes up to 7 vectors of C on 4 rows or fewer. With 8 or more the other kernels
 are full. On 4 cores it stops at 2^15 multiply-adds (3 * 2^13 for one row), where
@@ -1651,9 +1652,9 @@ shapes per cell (60 for the second row):
 
 | | f32 | f64 |
 |---|---|---|
-| 4 cores, in a loop | mean 1.36x | mean 1.29x |
-| 4 cores, right after an f32 300^3 | mean 1.25x | mean 1.26x |
-| 1 core, in a loop | mean 1.40x | mean 1.32x |
+| 4 cores, in a loop | mean 1.37x | mean 1.36x |
+| 4 cores, right after an f32 300^3 | mean 1.22x | mean 1.22x |
+| 1 core, in a loop | mean 1.42x | mean 1.38x |
 
 ## Tiny products and the size of the dispatch function
 

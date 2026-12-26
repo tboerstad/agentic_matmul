@@ -24,21 +24,12 @@ comptime FEW_MAX_SUMS = 7
 @always_inline
 def few_sums_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Whether `few_sums_gemm` can take the shape. It beats the serial kernels
-    by 1.2-3x on Granite Rapids. What it loses: a K of 1 to 3 on one vector, where
-    clearing and adding up the sums is most of the work (f32 1x1x1 0.5x), and in
-    f64 two or more full vectors with a short K (1x16x4 0.75x, 1x16x24 0.86x).
-    `dot_rows_ok` has the shapes where dot products are faster still, so ask it
-    first. Every small product asks this one too, hence the table: 7 // m
-    vectors, a hex digit for each m."""
-    comptime W = simd_width_of[dtype]()
-    if m > FEW_MAX_M:
+    by 1.2-3x on Granite Rapids, but for a K of 1. `dot_rows_ok` has the shapes
+    where dot products are faster still, so ask it first. Every small product
+    asks this one too, hence the table: 7 // m vectors, a hex digit for each m."""
+    if m > FEW_MAX_M or k < 2:
         return False
-    if k < 4 and (k == 1 or n <= W):
-        return False
-    comptime if dtype == DType.float64:
-        if k <= 24 and n % W == 0 and n > W and (k <= 10 or (m == 1 and n == 2 * W)):
-            return False
-    return n <= ((0x12370 >> (4 * m)) & 15) * W
+    return n <= ((0x12370 >> (4 * m)) & 15) * simd_width_of[dtype]()
 
 
 @no_inline
@@ -87,9 +78,13 @@ def _few_tile[
                     acc[q] = Vec(ap[r * lda + u]).fma(y, acc[q])
     comptime for r in range(R):
         comptime for v in range(V):
-            var s = acc[(r * V + v) * U]
-            comptime for u in range(1, U):
-                s = s + acc[(r * V + v) * U + u]
+            comptime Q = (r * V + v) * U
+            # In pairs: one after the other took 28 cycles for 8 sums, not 12.
+            comptime for step in range(3):
+                comptime S = 1 << step
+                comptime for u in range(0, U - S, 2 * S):
+                    acc[Q + u] = acc[Q + u] + acc[Q + u + S]
+            var s = acc[Q]
             comptime if v == V - 1 and not FULL:
                 masked_store(s, c + (r * ldc + v * W), mask)
             else:
@@ -122,12 +117,13 @@ def _dot[dtype: DType](a: WalkPtr[dtype], b: WalkPtr[dtype], k: Int) -> Scalar[d
     return ((acc[0] + acc[1]) + (acc[2] + acc[3])).reduce_add()
 
 
-@no_inline
+@always_inline
 def few_sums_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
     """C = A * B on the calling thread, for up to `FEW_MAX_M` rows and
-    `FEW_MAX_SUMS` vectors of C."""
+    `FEW_MAX_SUMS` vectors of C. Inlined, since a second call around the tile's
+    cost 2 ns, a quarter of the shortest products."""
     comptime W = simd_width_of[dtype]()
     if a.rows == 1 and c.cols == 1:
         c.data[0] = _dot[dtype](_ptr(a), _ptr(b), a.cols)
