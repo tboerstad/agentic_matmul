@@ -17,7 +17,7 @@ is done help the others.
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
-from matmul.shortk import SHORT_MAX_K, short_k_sweep
+from matmul.shortk import short_k_ok, short_k_sweep
 from matmul.walktile import WalkPtr, walk_block
 from std.atomic import Atomic
 from std.math import ceildiv
@@ -99,8 +99,8 @@ def _best_sweep[
     to 18% on a wider N, and a cost model that chose among the three took
     60-90 ns of each call.
 
-    A K up to 14 keeps B in registers (matmul/shortk.mojo)."""
-    if k <= SHORT_MAX_K and (m >= 5 or k <= 7):
+    A K up to 14 keeps B in registers (`short_k_ok`)."""
+    if short_k_ok[dtype](m, n, k):
         short_k_sweep(c, ldc, a, lda, b, ldb, m, n, k)
         return
     var vecs = ceildiv(n, simd_width_of[dtype]())
@@ -133,7 +133,7 @@ def small_sweep_ok[
         return False
     if k < 16:
         var c_bytes = m * n * ELEM
-        if not SPLIT and k <= SHORT_MAX_K and (m >= 5 or k <= 7):
+        if not SPLIT and short_k_ok[dtype](m, n, k):
             return c_bytes <= (1 << 20) and (k > 2 or c_bytes <= (100 << 10))
         if k < 6 or c_bytes > (512 << 10) or (k < 12 and c_bytes > (32 << 10)):
             return False

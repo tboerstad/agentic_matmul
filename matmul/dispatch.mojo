@@ -369,7 +369,7 @@ def _tiny_split_try[
     var m = c.rows
     var k = a.cols
     var vecs = ceildiv(c.cols, simd_width_of[dtype]())
-    if k <= SHORT_MAX_K and m >= 16:
+    if 1 <= k <= SHORT_MAX_K and m >= 16:
         return _short_k_try[dtype](c, a, b)
     # The floors are for 4 cores: with more, each needs its share of work.
     var work = m * vecs * (k + 6) * 4 // max(physical_cores(), 4)
@@ -420,7 +420,6 @@ def _short_k_try[
     var k = a.cols
     var cores = physical_cores()
     var work = m * ceildiv(c.cols, simd_width_of[dtype]()) * (k + 6)
-    var share = work * 4 // max(cores, 4)
     if work >= (1 << 19):
         return False
     if cores == 1:
@@ -428,25 +427,31 @@ def _short_k_try[
             return False
         small_gemm(c, a, b)
         return True
-    if share < 11500:
+    if work < 11500:
         small_gemm(c, a, b)
         return True
+    # A quarter of that per worker.
+    var workers = min(cores, work // 2875)
     # From about 15 us on one core a sleeping pool is always worth waking, from
     # 3 us with another call just before, under that only in a loop.
     if (
-        share >= (1 << 17)
-        or pool_ready(cores)
-        or (pool_is_warm() if share >= 20000 else loop_under_way())
+        work >= (1 << 18)
+        or pool_ready(workers)
+        or (pool_is_warm() if work >= 20000 else loop_under_way())
     ):
         var alone = sole_begin()
         var split = alone and pool_free()
         if split:
             short_k_bands[dtype](
-                _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, cores
+                _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, workers
             )
         sole_end()
         if split:
             return True
+    # Without the pool, products past the serial cutoff of the cascade go on to
+    # its threaded routes, which have a launcher of their own.
+    if m * c.cols * k >= (1 << 19):
+        return False
     small_gemm(c, a, b)
     return True
 
@@ -1815,7 +1820,7 @@ def _cascade[
         comptime if precision == Precision.FAST and dtype == DType.float32:
             on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
         # A short K from 2^15 multiply-adds, where the front function stops.
-        if not on_amx and k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
+        if not on_amx and 1 <= k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
             return
         # A B inside the L2 under a few dozen rows, on one core
         # (matmul/packtile.mojo).

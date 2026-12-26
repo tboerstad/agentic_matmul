@@ -1661,7 +1661,8 @@ shapes per cell (60 for the second row):
 With so short a K the time goes into what surrounds the FMAs. The even tiles of
 matmul/smalltile.mojo load B again for every block of rows and set up a loop over K
 for each. matmul/shortk.mojo loads the K rows of B under a tile once, up to 28
-registers, and goes down all rows of A. The tile is 8 vectors wide up to K 3, 4 at
+registers, and goes down 32 rows of A at a time. Longer walks touch a new page of a
+wide C with every row, and f64 300x840x2 after a pause ran at half the speed. The tile is 8 vectors wide up to K 3, 4 at
 K 7 and 2 at K 14. Sums run along K in order as before.
 
 On 4 cores it runs from 16 rows, split into one band of rows per core. The caller
@@ -1672,13 +1673,25 @@ that way, 1.2 us with the right head start and 1.8 us on one core. The split pay
 from about 1.5 us of work on one core. A sleeping pool is woken on the second call
 in a row from about 3 us of work, and below that only in a longer loop.
 
-Kept on the older routes: under 5 rows with K 8-14, C over 1 MB on one core, and on
-4 cores products of 2^19 units and more (vectors of C times K + 6).
+Kept on the older routes: the few rows that `short_k_ok` leaves out, C over 1 MB on
+one core, and on 4 cores products of 2^19 units and more (vectors of C times K + 6).
 
 Granite Rapids VM, separate processes against main in random order, 60 random
 shapes of 2^4 to 2^21 multiply-adds per range of sizes, mean:
 
-@@T@@
+| | f32 | f64 |
+|---|---|---|
+| 4 cores in a loop, 2^4 to 2^12 | 1.36x | 1.34x |
+| 4 cores in a loop, 2^12 to 2^16 | 1.20x | 1.10x |
+| 4 cores in a loop, 2^16 to 2^21 | 1.14x | 1.17x |
+| 4 cores, right after an f32 300^3 | 1.18x | 1.15x |
+| 4 cores, 2 ms apart (30 shapes) | 1.13x | 1.17x |
+| 1 core in a loop, 2^4 to 2^20 | 1.27x | 1.23x |
+
+Right after a large call, products of 2-6 rows under about 150 ns read up to 45 ns slower
+in some builds and level in others. They run the same instructions as before there; what
+changes is which of them are still in the L2, and that moves with the layout of the
+program.
 
 ## Tiny products and the size of the dispatch function
 

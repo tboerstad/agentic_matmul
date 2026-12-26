@@ -91,6 +91,18 @@ def check_special[dtype: DType](m: Int, n: Int, k: Int) raises:
                 raise Error("Inf or NaN in the wrong place")
 
 
+def check_empty[dtype: DType](m: Int, n: Int) raises:
+    """K = 0 clears C."""
+    var a = Matrix[dtype](m, 0)
+    var b = Matrix[dtype](0, n)
+    var c = Matrix[dtype](m, n, fill=Scalar[dtype](7))
+    matmul_dispatch(c, a, b)
+    for i in range(m * n):
+        if c.data[i] != 0:
+            print("  M=", m, "N=", n, "K= 0 at", i // n, i % n, c.data[i])
+            raise Error("K = 0 left C as it was")
+
+
 def run[dtype: DType]() raises:
     var ms: List[Int] = [1, 2, 4, 5, 7, 16, 19, 33, 64]
     var count = 0
@@ -109,6 +121,9 @@ def run[dtype: DType]() raises:
             check[dtype](300 + 97 * r + k, 3 + 5 * r, k)
             check[dtype](16 + 41 * r + k, 700 - 90 * r - k, k)
             count += 2
+    for m in ms:
+        for n in [1, 3, 40, 100, 200, 3000]:
+            check_empty[dtype](m, n)
     check[dtype](1500, 211, 3)
     check[dtype](1201, 299, 13)
     print("  ", dtype, count + 2, "shapes OK")
