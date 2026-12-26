@@ -1680,6 +1680,34 @@ What stays with the older routes:
   column whose K is a whole number of steps. The setup costs more there.
 - f64 with 5-6 columns when A is past the L2.
 
+## bf16 with 97 to 511 rows and few columns on four cores: every core gets a share
+
+The main sweep shares a product out by columns when N is a multiple of 32, since
+its workers then write separate lines of C. At N = 32 that left one core with all
+of the work, at N = 64 two cores. From 16 row blocks (481 rows) it split the rows
+already, so 520x32x650 (10 us) was twice as fast as 400x32x650 (22 us). Now
+`_amx_few_columns_split_m` splits the rows from one row block per worker.
+
+Past K 4000 (3400 from 65 columns) splitting K gains more, because the threads
+then share the packing of B as well. `amx_few_rows_ks` held these rows back up to
+K 8000 on older timings. Over a packed B that reason is gone and the split lost
+on some sizes (484x91x4462 0.72x), so there the older limits stay.
+
+Emerald Rapids, 4 cores, separate processes in turns against main, random shapes,
+geometric mean of the best times (half of the shapes in the last two rows):
+
+| | rows split, 26 shapes | K split, 20 shapes |
+|---|---|---|
+| in a loop | 1.65x | 1.29x |
+| right after an f32 product | 1.44x | 1.42x |
+| 4 ms apart | 1.07x | 1.04x |
+
+f32 under `Precision.FAST` runs on the same tiles and gains 2.5x from the row
+split (16 shapes, in loops). From 2^20 to 2^22 multiply-adds `bf16_four_try`
+picks by estimated time, and its estimate for N = 32 past K 416 now counts four
+workers (158x32x822 right after an f32 product 1.5x). Parts with AMX-FP16 are
+unmeasured. They split the rows at N = 32 only and keep the older K limits.
+
 ## Up to 4 rows by a few columns: several sums per element
 
 An FMA takes 4 cycles and a core starts two per cycle, so it needs 8 independent
