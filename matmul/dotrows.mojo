@@ -1,5 +1,5 @@
-"""f32 and f64 products with 1 to 8 columns: dot products along A's rows, in
-whole vectors.
+"""f32 products with 1 to 13 columns and f64 with 1 to 8: dot products along
+A's rows, in whole vectors.
 
 The other kernels hold a row of C in vectors, so with 3 columns of f32 an FMA
 does 3 useful multiply-adds out of 16. Here each element of C is the dot product
@@ -13,6 +13,7 @@ A tile takes R rows and NC columns. The R * NC sums end as one vector each, and
 by one they take about 8.
 """
 
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.smalltile import _ptr
@@ -23,7 +24,9 @@ from std.sys import simd_width_of, size_of
 from std.sys.intrinsics import masked_load
 
 
-comptime DOT_MAX_N = 8
+# The most columns, and at most one vector of them (`dot_max_n`): `_many_columns_ok`
+# has where they stop paying.
+comptime DOT_MAX_N = 13
 # B's K block, for the columns of one call: half the L1. When A is past
 # `_BIG_A` it comes from the L3 or from memory, and fewer breaks in reading its
 # rows matter more (f64 744x2x1490 right after a large call 0.55x -> 1.07x of
@@ -33,12 +36,15 @@ comptime _B_BYTES_BIG = 64 << 10
 comptime _BIG_A = 5 << 19
 
 
-@always_inline
+def dot_max_n[dtype: DType]() -> Int:
+    return min(simd_width_of[dtype](), DOT_MAX_N)
+
+
 @always_inline
 def dot_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """`_fits`, after one comparison with a K below which it never passes.
     Every small product asks this, and a call of `_fits` took 6 ns of 36."""
-    if n < 1 or n > DOT_MAX_N or k < 7 * n + 4:
+    if n < 1 or n > dot_max_n[dtype]() or k < 7 * n + 4:
         return False
     return _fits[dtype](m, n, k)
 
@@ -51,9 +57,7 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     Below it, calls of 30-120 ns took up to twice as long (f32 2x3x16).
 
     With few rows and a deep K the older routes split K over the cores and win
-    (f64 3x3x100000 0.3x, f32 3x4x100000 0.6x, f64 9x6x21297 0.4x). In f64 with
-    5 and 6 columns an A past the L2 loses too (8547x6x208 0.7x), and from 7
-    columns the FMAs of the other kernels are nearly full."""
+    (f64 3x3x100000 0.3x, f32 3x4x100000 0.6x, f64 9x6x21297 0.4x)."""
     comptime F32 = dtype == DType.float32
     if m < 5:
         # Against the several sums per element of fewsums.mojo.
@@ -67,6 +71,8 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         if m < 16:
             return k >= (48 if m >= 8 else 80) and k <= (8192 if F32 else 4096)
         return k >= 32 and k <= 1 << 16
+    if n >= (9 if F32 else 5):
+        return _many_columns_ok[dtype](m, n, k)
     comptime if F32:
         if n == 4:
             if m < 8:
@@ -81,14 +87,63 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             if m < 16:
                 return m >= 4 and k >= (48 if m >= 8 else 80) and k < 4096
             return k >= 32 and k <= 1 << 14
-        return (
-            n <= 6
-            and m >= 16
-            and k >= (48 if n == 5 else 80)
-            and k < (512 if m < 32 else 1 << 15)
-            and (n == 5 or m >= 96 or k < 256)
-            and m * k <= (1 << 18)
-        )
+        return False
+
+
+def _many_columns_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`_fits` for f32 with 9 to 13 columns and f64 with 5 to 8, where the FMAs
+    of the other kernels are half full or better. Turning B and adding up the
+    sums cost more here, so K has to be deeper, and more so with few rows. In
+    loops over 60 random shapes this read 1.3x (f32) and 1.2x (f64), on 4 cores
+    and on one. An A past the L2 gains too in f64 with 5 and 6 columns (8547x6x208
+    1.17x). On 4 cores, few rows leave the older routes a split of K. The rows
+    needed there grow with the cores, since each one turns B for itself."""
+    var cores = physical_cores()
+    var one = cores == 1
+    # 40 and 100 rows on 4 cores.
+    var some = 10 * max(cores, 4)
+    var many = 25 * max(cores, 4)
+    var least: Int
+    comptime if dtype == DType.float32:
+        if n > 13 or m < (18 if one else some):
+            return False
+        if n == 9:
+            least = 80 if m >= some else 120
+        elif n == 10:
+            least = 80 if m >= many else 120 if m >= some else 400
+        elif n == 11:
+            least = 120 if m >= many else 200 if one and m >= some else 400
+        elif n == 12:
+            least = 200 if m >= many else 256 if one and m >= some else 400
+        else:
+            least = 400
+            if m < some:
+                return False
+        # A past the L2.
+        if n >= 10 and k >= 1500 and m * k > 1 << 19:
+            return False
+        return k >= least and (one or m >= many or k < 1500)
+    else:
+        if n <= 6:
+            if m < 16:
+                return one and m >= 12 and k >= 80
+            least = 48 if n == 5 else 80
+            if one or m >= some:
+                return k >= least
+            # 32x6x30000 0.74x.
+            var deepest = 1 << 14 if m >= 8 * cores else 512 if n == 5 else 256
+            return k >= least and k <= deepest
+        if m < (18 if one else some):
+            return False
+        if n == 7:
+            least = 100 if m >= (some if one else many) else 200 if one and m >= 24 else 400
+        else:
+            if m < some:
+                return False
+            least = 800 if m < 60 else 200 if one else 500
+        if k >= (1500 if n == 7 else 1200) and m * k > 1 << 18:
+            return False
+        return k >= least and (one or m >= many or k < 1500)
 
 
 @always_inline
@@ -265,7 +320,7 @@ def _dot_tile[
 def _tile_rows(columns: Int) -> Int:
     """Rows per tile: with its sums, one vector per row and one of B it stays
     within 32 registers."""
-    return [0, 12, 6, 6, 6, 5, 4, 3, 3][columns]
+    return [0, 12, 6, 6, 6, 5, 4, 3, 3, 3, 2, 2, 2, 2][columns]
 
 
 def _unroll(columns: Int) -> Int:
@@ -341,12 +396,12 @@ def _turn[
 def dot_rows_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], workers: Int):
-    """C = A * B for N up to `DOT_MAX_N`, the rows split evenly over `workers`.
+    """C = A * B for N up to `dot_max_n`, the rows split evenly over `workers`.
     Each turns B for itself, on its own stack: a K block of it is at most 65 KB,
     and memory that another core wrote last took longer. The result doesn't
     depend on `workers`."""
     comptime W = simd_width_of[dtype]()
-    comptime assert W >= DOT_MAX_N, "a vector must hold a row of B"
+    comptime MAX_N = dot_max_n[dtype]()
     comptime ELEM = size_of[Scalar[dtype]]()
     var m = a.rows
     var n = c.cols
@@ -380,9 +435,12 @@ def dot_rows_gemm[
                 _turn[dtype, 2](src, n, depth, dst)
             elif n <= 4:
                 _turn[dtype, 4](src, n, depth, dst)
-            else:
+            elif n <= 8:
                 _turn[dtype, 8](src, n, depth, dst)
-            comptime for nc in range(1, DOT_MAX_N + 1):
+            else:
+                comptime if W >= 16:
+                    _turn[dtype, 16](src, n, depth, dst)
+            comptime for nc in range(1, MAX_N + 1):
                 if n == nc:
                     _dot_band[dtype, nc](
                         cp + i * n, n, ap + i * k + p, k, dst, depth, rows, p > 0

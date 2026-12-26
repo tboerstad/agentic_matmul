@@ -1592,15 +1592,15 @@ serial kernel (one unrolled step is 32 f32 lanes; 9x1x17 lost 0.63x).
 On AVX-512, f32 and f64 take the next section's kernel instead for most of these
 shapes (`dot_rows_ok`). This one keeps one column over an A past 3 MB.
 
-## Up to 8 columns of f32 and f64: dot products in whole vectors
+## Few columns of f32 (up to 13) and f64 (up to 8): dot products in whole vectors
 
 rowdot.mojo reduces every sum by itself, copies B element by element and keeps
 131072 multiply-adds per worker. matmul/dotrows.mojo adds up to 16 sums at a time
 with blends and one shuffle per pair, and copies B with shuffles, each worker for
 itself on its stack. The other kernels hold C's rows in vectors and leave most
-lanes empty with so few columns, so dot products also win up to 8 columns in f32
-and 6 in f64, from a K that grows with the columns (`dot_rows_ok`). Under FAST f32
-takes them too: 2.3x over the AMX tiles on 70 random shapes.
+lanes empty with so few columns, so dot products win from a K that grows with
+the columns (`dot_rows_ok`). Under FAST f32 takes them up to 8 columns: 2.3x over
+the AMX tiles on 70 random shapes.
 
 Granite Rapids VM, separate processes against main in random order, 90 random
 shapes per type with M times K from 2^7 to 2^20:
@@ -1612,6 +1612,15 @@ shapes per type with M times K from 2^7 to 2^20:
 | 1 core, in a loop | mean 1.72x | mean 1.41x |
 
 One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
+
+Those were up to 8 columns in f32 and 6 in f64. With 9 to 13 columns of f32 and 5
+to 8 of f64 the other kernels fill half of their lanes or more, and still lose from
+100 rows and K of 80 to 400 on (`_many_columns_ok`). 50 new random shapes there,
+in loops: f32 1.30x on one core and 1.19-1.33x on 4, f64 1.20x and 1.23x. One call
+every 2 ms, with the helpers asleep, reads 1.07x on 4 cores, between 0.7x and 2.5x.
+Handing those calls out in 16 pieces read the same as in 4. f32 with 14 columns
+gains only on some sizes of A, and under FAST the AMX tiles are up to 1.9x faster
+from 9 columns.
 
 ## f16 and bf16 with few columns: the same, widened on load
 

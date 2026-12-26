@@ -145,7 +145,7 @@ matmul/           the library (a Mojo package)
   rowstream.mojo    few rows over a B past the L1 or L2, read in row order (f32, f64)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
-  dotrows.mojo      f32/f64 with 1-8 columns, dot products in whole vectors
+  dotrows.mojo      f32 with 1-13 columns and f64 with 1-8, dot products in whole vectors
   widedots.mojo     f16/bf16 with 2 to 20 columns, dot products in whole vectors; splits the rows or K over the cores
   fewsums.mojo      f32/f64 with 1-4 rows and few columns, several sums per element
   onerow.mojo       f32/f64 with one row, 12 rows of B per pass over C
@@ -494,7 +494,7 @@ mojo -I . tests/test_packtile.mojo       # copy-as-you-go tiles vs naive, f32 an
 mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and f64
 mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
-mojo -I . tests/test_dotrows.mojo       # dot products for 1-8 columns vs naive, f32 and f64
+mojo -I . tests/test_dotrows.mojo       # dot products for 1-13 columns (f64: 1-8) vs naive
 mojo -I . tests/test_widedots.mojo      # the same for f16 and bf16, 1-32 columns
 mojo -I . tests/test_fewsums.mojo       # 1-4 rows by a few columns vs naive, f32 and f64
 mojo -I . tests/test_onerow.mojo        # one row by many columns vs naive, f32 and f64
