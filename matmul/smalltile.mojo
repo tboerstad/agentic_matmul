@@ -117,6 +117,32 @@ def _best_sweep[
         _even_sweep[dtype, 9, 3, PF=True, ACC=ACC](c, ldc, a, lda, b, ldb, m, n, k)
 
 
+def deep_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """The shapes with a K past 512 where the even sweep still wins on one core:
+    7 to 15 rows, or to 23 in f64 with one or two vectors of columns. The serial
+    kernel cuts them into blocks of 6 rows by 2 vectors, half the sums a core needs
+    or less. Granite Rapids VM, 1200 random shapes per dtype: 1.2-1.5x (f32 8x16x800
+    82 -> 130 GFLOPS, MKL 127). How deep a K still gains falls with the columns,
+    since each row block reads all of B, by then from the L2."""
+    comptime W = simd_width_of[dtype]()
+    var vecs = ceildiv(n, W)
+    if k <= 512 or m < 7 or vecs > 8 or 2 * n <= W:
+        return False
+    if m >= (24 if dtype == DType.float64 and vecs <= 2 else 16):
+        return False
+    # The serial kernel's blocks fit 12 rows of 2 whole vectors (f32 12x32x990
+    # 0.94x), and in f32 the exception of `small_sweep_ok` goes on.
+    if m == 12 and n == 2 * W:
+        return False
+    if dtype == DType.float32 and 10 <= m <= 12 and n > 64:
+        return False
+    if vecs == 1:
+        return k < 8000
+    if vecs == 2:
+        return k < (4000 if 2 * n > 3 * W else 2000)
+    return k < 1000
+
+
 @always_inline
 def small_sweep_ok[
     dtype: DType, SPLIT: Bool = False
@@ -132,7 +158,9 @@ def small_sweep_ok[
     short K fall away on one core. SPLIT keeps them, for callers that choose
     between this and other threaded kernels."""
     comptime ELEM = size_of[Scalar[dtype]]()
-    if m < 2 or k > 512:
+    if k > 512:
+        return not SPLIT and deep_sweep_ok[dtype](m, n, k)
+    if m < 2:
         return False
     if k < 16:
         var c_bytes = m * n * ELEM
