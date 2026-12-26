@@ -29,7 +29,7 @@ from matmul.amx import (
 from matmul.bf16few import _blocks, _panels
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join, pool_warm_peek
-from matmul.hilo import f16_hilo_loop_ok, f16_hilo_small_ok, _F16, _Top, _exp_max, _load32, _special, _split_pair, _split_row
+from matmul.hilo import f16_hilo_loop_ok, f16_hilo_small_ok, f16_hilo_wide_ok, hilo_gemm_grid, _F16, _Top, _exp_max, _load32, _special, _split_pair, _split_row
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -339,7 +339,10 @@ def _few_ok(m: Int, n: Int, k: Int, cores: Int) -> Bool:
             return False
         return n <= 700 or (elems <= 3_200_000 and (k <= 1700 or n % 32 == 0))
     if cores == 1:
-        if m > 36 and elems > 900000:
+        # At N a multiple of 32 no load of B crosses a cache line, and it holds:
+        # 1.46-1.76x (12 shapes, 37x480x2500 to 48x3424x2500), under K 300 not
+        # (48x8000x208 0.87x).
+        if m > 36 and elems > 900000 and (n % 32 != 0 or k < 300):
             return False
         return m >= 10 and n >= (32 if m <= 26 else 24) and k >= 200
     if k >= 600 and k >= 16 * n and n <= 100:
@@ -358,6 +361,12 @@ def f16_few_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
     var n = b.cols
     var k = a.cols
     var cores = physical_cores()
+    if cores == 1 and f16_hilo_wide_ok(m, n, k):
+        # Only an inf or a NaN makes it decline, and this kernel would too.
+        if not hilo_gemm_grid(c, a, b, 1, 1, 4, 4, 32):
+            return False
+        amx_note_awake()
+        return True
     if not _few_ok(m, n, k, cores):
         return False
     var work = m * n * k

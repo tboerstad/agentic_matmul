@@ -117,6 +117,7 @@ def main() raises:
         check(m, ns[(3 * m + 1) % 16], ks[(7 * m) % 16])
     # B of 2^19 elements and more is fetched early.
     check(18, 803, 657)
+    check(45, 1024, 900)
     # Deep and narrow, where the dispatch splits K.
     check(20, 40, 2302)
     check(31, 19, 2540)
