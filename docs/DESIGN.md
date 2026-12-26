@@ -1633,10 +1633,10 @@ also when one core does them all, so a result never depends on which helpers are
 
 It takes over from about 3200 FMAs in f32 and 5800 in f64, with K at least 60 times
 the rows (`_ksplit_fits`). On a 4-core Granite Rapids VM, 60 random shapes per type
-against main in separate processes: 1.57x in a loop in both types, and with a pause
-of 2 ms before each call 1.20x in f32 and 1.04x in f64 (40 shapes). With C's rows
-nearly full vectors (f32 from 9 columns, f64 from 7) the older split of K is ahead
-on a deep K, up to 1.4x with 2 to 11 rows, and keeps those.
+against main in separate processes: 1.60x (f32) and 1.43x (f64) in a loop, and with a
+pause of 2 ms before each call 1.20x and 1.04x (40 shapes). With C's rows nearly full
+vectors (f32 from 9 columns, f64 from 7) the older split of K is ahead on a deep K,
+up to 1.4x with 2 to 11 rows, and keeps those.
 
 ## f16 and bf16 with few columns: the same, widened on load
 
