@@ -1723,6 +1723,25 @@ against main, 22 random shapes, geometric mean of the best times: 1.36x in a loo
 1.45x right after an f32 product, 1.03x 4 ms apart. Over a packed B, where only A
 is left to turn, it leads from K 2000 (1.08-1.9x).
 
+## f16 over a wide B on one core: how much of B to turn at a time
+
+The f16 kernel for bf16 tiles turned 512 rows of B by 512 columns at a time, 1 MB
+of two-part tiles. With the accumulators and C that crowds a 2 MB L2. At 256 rows
+random shapes of 49 to 640 rows read 1.18x on one core and, up to 16 row blocks per
+core, 1.05x on four (in one process). More rows want the longer chunks, since the
+accumulators go out and back once per chunk.
+
+With 12 to 48 rows the kernel for few rows reads B in strips of 32 to 64 columns.
+Once a row of B is longer than a page, every step down a strip is on a new page.
+Chunks of 128 rows by 1024 columns read long stretches of each row (17x7058x4087
+2.1x). At N a multiple of 32 the strips stay ahead: each load is one cache line,
+where another N makes most of them cross two. So there the few-row kernel now also
+takes 37 to 48 rows on one core (1.46-1.76x).
+
+Emerald Rapids, separate processes in turns against main, random shapes in loops,
+geometric mean of the best times: one core 1.27x with 12 to 48 rows (28 shapes) and
+1.08x with 49 to 640 (22), four cores 1.07x (22 with N past 608).
+
 ## Up to 4 rows by a few columns: several sums per element
 
 An FMA takes 4 cycles and a core starts two per cycle, so it needs 8 independent
