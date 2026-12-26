@@ -17,6 +17,9 @@ The tiles for A and C are configured with as many rows as A has, which makes
 a tile product on 4 rows take a quarter of the time of one on 16. A very deep K
 is taken in pieces (`_piece`).
 
+More rows, with few columns and a deep K, go in bands of up to 48 rows
+(`bf16_bands_gemm`).
+
 On several cores the workers split the columns, or K where the columns are few
 and K is deep: each worker then sums its part of K, and the caller adds the
 parts and rounds them into C.
@@ -41,7 +44,9 @@ from matmul.amx import (
     amx_threads_done,
 )
 from matmul.cpu_cache import physical_cores
-from matmul.fork_join import fork_join, pool_is_warm, pool_ready
+from matmul.fork_join import (
+    fork_join, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end,
+)
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -317,8 +322,6 @@ def _few_run[
         ws.release()
         return
 
-    var rows = ceildiv(a.rows, R)
-
     def slices(x: Int) {imm cv, imm av, imm bv, imm n, imm w, imm units, imm base, imm per, imm pp, imm panel, imm piece}:
         _few_worker[R, FAR, PRE](
             bv, av, cv, (x * units) // w, ((x + 1) * units) // w, 0, n,
@@ -327,17 +330,7 @@ def _few_run[
 
     fork_join(slices, w)
     amx_threads_done(w)
-    for t in range(strips):
-        var sums = base + t * _STRIP
-        var cols = min(width, n - width * t)
-        for q in range(R * ceildiv(cols, 16)):
-            for i in range(rows):
-                var at = sums + 256 * q + 16 * i
-                var v = at.unsafe_load[width=16]()
-                for x in range(1, w):
-                    v += (at + x * per).unsafe_load[width=16]()
-                at.unsafe_store(offset=0, val=v)
-        _round_strip(cv, sums, rows, R, ceildiv(cols, 16), width * t, cols)
+    _add_parts[R](cv, base, per, w, a.rows, n)
     ws.release()
 
 
@@ -371,6 +364,93 @@ def bf16_few_gemm(
             _few_run[R, True, False](c, a, b, workers, split_k, 0, 0, piece)
         else:
             _few_run[R, False, False](c, a, b, workers, split_k, 0, 0, piece)
+
+
+# The rows of one band of `bf16_bands_gemm`, at most.
+comptime _BAND = 48
+
+
+@always_inline
+def _rows_of[
+    org: Origin
+](t: Tile[_BF, org], i: Int, rows: Int) -> Tile[_BF, org]:
+    return Tile[_BF, org](t.addr(i, 0), rows, t.cols, t.stride)
+
+
+def bf16_bands_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int):
+    """C = A * B for more rows than one strip holds, with K split over up to
+    `workers` threads. Each takes its part of K in even bands of up to 48 rows,
+    one after the other, and packs B anew for each: B has few columns here, and
+    A is most of what is read. The caller adds up the sums. It guarantees
+    AMX-BF16 (`amx_bf16_usable`)."""
+    comptime if not CompilationTarget.has_intel_amx():
+        return
+    var cv = c.noalias_view()
+    var av = a.noalias_view()
+    var bv = b.noalias_view()
+    var m = a.rows
+    var n = b.cols
+    var steps = ceildiv(a.cols, 32)
+    var w = max(1, min(workers, steps))
+    var bands = ceildiv(m, _BAND)
+    # The sums of a band, and a spare line between those of two threads.
+    var strips = ceildiv(n, 32)
+    var band = strips * _STRIP
+    var per = bands * band + 16
+    var ws = Scratch(per * w * 4 + 64)
+    var base = _Accs(unsafe_from_address=(Int(ws.ptr) + 63) & ~63)
+    var far = a.cols * n >= (1 << 19)
+    var none = _BPtr(unsafe_from_address=64)
+
+    def slices(x: Int) {imm}:
+        var s0 = x * steps // w
+        var s1 = (x + 1) * steps // w
+        for q in range(bands):
+            var i = m * q // bands
+            var rows = m * (q + 1) // bands - i
+            var at = _rows_of(av, i, rows)
+            var ct = _rows_of(cv, i, rows)
+            var parts = base + x * per + q * band
+            comptime for R in range(1, 4):
+                if _blocks(rows) == R:
+                    if far:
+                        _few_worker[R, True, False](bv, at, ct, s0, s1, 0, n, parts, False, none, 0, steps)
+                    else:
+                        _few_worker[R, False, False](bv, at, ct, s0, s1, 0, n, parts, False, none, 0, steps)
+
+    if w == 1:
+        slices(0)
+    else:
+        fork_join(slices, w)
+        amx_threads_done(w)
+    for q in range(bands):
+        var i = m * q // bands
+        var rows = m * (q + 1) // bands - i
+        var ct = _rows_of(cv, i, rows)
+        comptime for R in range(1, 4):
+            if _blocks(rows) == R:
+                _add_parts[R](ct, base + q * band, per, w, rows, n)
+    ws.release()
+
+
+@always_inline
+def _add_parts[
+    R: Int, c_org: MutOrigin
+](c: Tile[_BF, c_org], base: _Accs, per: Int, w: Int, m: Int, n: Int):
+    """Adds the sums of `w` threads, `per` floats apart, and rounds them into C."""
+    comptime WIDTH = 16 * _panels(R)
+    var rows = ceildiv(m, R)
+    for t in range(ceildiv(n, WIDTH)):
+        var sums = base + t * _STRIP
+        var cols = min(WIDTH, n - WIDTH * t)
+        for q in range(R * ceildiv(cols, 16)):
+            for i in range(rows):
+                var at = sums + 256 * q + 16 * i
+                var v = at.unsafe_load[width=16]()
+                for x in range(1, w):
+                    v += (at + x * per).unsafe_load[width=16]()
+                at.unsafe_store(offset=0, val=v)
+        _round_strip(c, sums, rows, R, ceildiv(cols, 16), WIDTH * t, cols)
 
 
 def _some_rows_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -513,3 +593,83 @@ def bf16_few_try(
     bf16_few_gemm(c, a, b, threads, split_k, pre, panel)
     amx_note_awake()
     return True
+
+
+@always_inline
+def _bands_one_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Where `bf16_bands_gemm` leads on one core: it reads A, most of these
+    products, a tile row at a time from where it lies, and keeps B in the L1.
+    Emerald Rapids, 200 random shapes against the dispatch in turns: 1.46x on
+    average over the 99 that pass, none slower. More columns make B the larger
+    part, which each band packs anew (175x34x627 0.73x)."""
+    if k < 500 or m * n * k < (1 << 17):
+        return False
+    if m <= 48:
+        return m > 40 and k >= (1300 if n >= 20 else 5000)
+    if n > 16:
+        return m <= (96 if n <= 35 else 70)
+    if m <= 130:
+        return True
+    if m <= 200:
+        return k >= 900 and (n <= 11 or (m <= 145 and k >= 1400))
+    return m <= 470 and k >= 3500
+
+
+@always_inline
+def _bands_four_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The same with K split over four cores, against routes that split the rows
+    or run on one: 1.74x on average over 68 of 200 random shapes, none slower. K
+    has to be deep for each thread to earn back its own sums."""
+    if m > 450 or k < (4000 if n == 4 else 900):
+        return False
+    if m <= 40:
+        return m >= 33 and k >= 5000
+    if m <= 48:
+        return k >= 4000 or (k >= 1300 and m * n * k >= (1 << 19))
+    # At 32 columns the row split writes whole tiles and lines of C, and leads
+    # (96x32x2048 0.79x, 80x32x3000 0.89x).
+    if n == 32 and k < 8000:
+        return False
+    return k >= 20 * m and (n <= 16 or (m <= 100 and k >= 1400))
+
+
+def bf16_bands_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
+    """C = A * B in bands, where that is the fastest for the shape and the
+    moment; False otherwise. The caller guarantees AMX-BF16
+    (`amx_bf16_usable`). Core counts other than 1 and 4 are unmeasured."""
+    var m = a.rows
+    var n = b.cols
+    var k = a.cols
+    if m < 33 or n < 4 or n > 48:
+        return False
+    var cores = physical_cores()
+    var one_ok = _bands_one_ok(m, n, k)
+    var threads = 1
+    if cores == 4 and _bands_four_ok(m, n, k):
+        # Elements to read: 2^17 take one core about 14 us.
+        var elems = k * (m + n)
+        if elems > (1 << 19):
+            threads = 4
+        elif not one_ok:
+            # The next routes ask the pool themselves.
+            if pool_warm_peek():
+                threads = 4
+        elif elems > (1 << 17):
+            threads = 4 if pool_is_warm() else 1
+        elif amx_loop(4) or (pool_ready(4) and amx_one_caller()):
+            threads = 4
+    elif cores != 1:
+        return False
+    # Several threads calling at once each keep to their own core, and leave the
+    # large products to the next routes, as does a pool that is off.
+    var asked = threads > 1
+    if asked and not (sole_begin() and pool_free()):
+        threads = 1
+        one_ok = one_ok and k * (m + n) <= (1 << 19)
+    var runs = threads > 1 or one_ok
+    if runs:
+        bf16_bands_gemm(c, a, b, threads)
+        amx_note_awake()
+    if asked:
+        sole_end()
+    return runs

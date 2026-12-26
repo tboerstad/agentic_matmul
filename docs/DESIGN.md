@@ -1641,6 +1641,27 @@ main, 24 to 32 random shapes that take this route, geometric mean of the best ti
 Core counts other than 1 and 4, and f16 on parts with AMX-FP16, are unmeasured
 and keep the older routes.
 
+## bf16 with 33 to 470 rows, few columns and a deep K: bands of rows
+
+A is most of what such a product reads. The main sweep copies it into aligned
+tiles, or crosses it once per K block, and on four cores several of these shapes
+ran on one. `bf16_bands_gemm` (matmul/bf16few.mojo) runs the few-row kernel on
+bands of up to 48 rows, which loads A from where it lies and packs 32 rows of B
+at a time into the L1. Each band packs B anew, so N stays under 48. On four cores
+the threads split K, from a K of about 20 times the rows.
+
+Emerald Rapids, separate processes in turns against main, 24 random shapes that
+take this route, geometric mean of the best times:
+
+| | 4 cores | 1 core |
+|---|---|---|
+| in a loop | 1.59x | 1.38x |
+| right after an f32 product | 1.83x | 1.47x |
+| 4 ms apart | 1.60x | 1.51x |
+
+At N = 32 on four cores the row split writes whole lines of C and stays ahead
+(96x32x2048 0.79x).
+
 B's K blocks are 24 KB, and 64 KB when A is past 2.5 MB. With the short block a
 large A lost up to half its speed right after another call, since every block
 starts all of A's row streams again. A software prefetch of A and 4 rows per tile
