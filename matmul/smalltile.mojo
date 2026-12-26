@@ -333,9 +333,9 @@ def row_bands_gemm[
 
 def small_cols_gemm[
     dtype: DType
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], workers: Int = 0):
     """C = A * B with one static band of whole vectors of columns per
-    worker."""
+    worker, `workers` of them or as many as `_band_workers` says."""
     comptime HEAD = _HEAD_FLOPS * 4 // size_of[Scalar[dtype]]()
     comptime W = simd_width_of[dtype]()
     var cp = _ptr(c)
@@ -345,8 +345,10 @@ def small_cols_gemm[
     var n = c.cols
     var k = a.cols
     var vecs = ceildiv(n, W)
-    var nw = _band_workers[dtype](ceildiv(vecs, 2), m, n, k)
-    var extra = min(HEAD * (nw - 1) // (2 * m * W * (k + 12) * nw), vecs // 4)
+    var nw = min(workers, vecs) if workers > 0 else _band_workers[dtype](
+        ceildiv(vecs, 2), m, n, k
+    )
+    var extra = min(HEAD * (nw - 1) // (2 * m * W * (k + 12) * nw), vecs // max(4, nw))
 
     def worker(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm nw, imm vecs, imm extra}:
         var j0 = _band_start(w, vecs, nw, extra) * W

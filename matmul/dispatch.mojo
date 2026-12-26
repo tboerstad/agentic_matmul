@@ -390,6 +390,45 @@ def _tiny_split[
 
 
 @no_inline
+def _few_rows_split_try[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
+    """Split the columns of 2 to 7 rows over the cores while the pool is up, or
+    return False. Work is counted as in `_tiny_split_try`. Such products of 1 to 3
+    us ran on one core. It pays earlier with fewer rows, as each core then reads
+    less of A.
+
+    Emerald Rapids, 4 cores, separate processes in loops, random shapes in this
+    range: 1.27x in f64 and 1.2x in f32, up to 2.3x. With a K under 40 or 8 rows
+    and more the other splits are ahead, most of all right after a large product
+    (f64 11x831x7 0.53x)."""
+    var m = c.rows
+    var k = a.cols
+    var vecs = ceildiv(c.cols, simd_width_of[dtype]())
+    var cores = physical_cores()
+    if m < 2 or m > 7 or vecs < 2 * cores or vecs >= 120 or k < 40 or k > 512 or cores == 1:
+        return False
+    # Wider f32 products already had a split that is level or ahead (2x966x108
+    # 0.86x).
+    if dtype == DType.float32 and vecs > 28:
+        return False
+    # For 4 cores, and the same share per core on more.
+    var work = m * vecs * (k + 6) * 4 // max(cores, 4)
+    if work < (7400 if m == 2 else 9000 if m <= 4 else 12000):
+        return False
+    if work > (40000 if m >= 5 and dtype == DType.float64 else 19000):
+        return False
+    if not (pool_ready(cores) or loop_under_way()):
+        return False
+    var alone = sole_begin()
+    var split = alone and pool_free()
+    if split:
+        small_cols_gemm(c, a, b, cores)
+    sole_end()
+    return split
+
+
+@no_inline
 def _tiny_split_try[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
@@ -411,6 +450,8 @@ def _tiny_split_try[
     var vecs = ceildiv(c.cols, simd_width_of[dtype]())
     if 1 <= k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
         return True
+    if m < 8 and vecs < 120:
+        return _few_rows_split_try[dtype](c, a, b)
     # The floors are for 4 cores: with more, each needs its share of work.
     var work = m * vecs * (k + 6) * 4 // max(physical_cores(), 4)
     if work < 8000:
@@ -2043,6 +2084,9 @@ def _cascade[
                 sole_end()
                 if split:
                     return
+        # Few rows at 1 to 5 us: the columns split.
+        if not on_amx and 2 <= m <= 7 and _few_rows_split_try[dtype](c, a, b):
+            return
         # A B in the L2 but past the L1, on one core (matmul/rowstream.mojo).
         if not on_amx and row_stream_l2_ok[dtype](m, n, k):
             row_stream_l2_gemm(c, a, b)
