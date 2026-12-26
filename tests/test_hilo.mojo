@@ -132,6 +132,11 @@ def main() raises:
     # A small C over a deep K, and few rows with a short K.
     check(51, 122, 1082, 0, 0, 0, 0, 0)
     check(47, 927, 111, 0, 0, 0, 0, 0)
+    # Few rows on one core, in wide and shallow chunks of B, and 8-step chunks.
+    check(17, 1100, 1950, 1, 1, 4, 4, 32)
+    check(48, 417, 2001, 1, 1, 4, 4, 32)
+    check(300, 517, 1701, 0, 0, 0, 0, 0)
+    check(65, 610, 449, 0, 0, 0, 0, 0)
     for in_a in [True, False]:
         for v in [inf[DType.float16](), -inf[DType.float16](), nan[DType.float16]()]:
             check_special(v, in_a, 0, 0)
