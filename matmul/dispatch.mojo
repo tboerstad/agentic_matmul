@@ -29,7 +29,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok, dot_rows_work
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
-from matmul.bf16few import bf16_few_try
+from matmul.bf16few import bf16_bands_try, bf16_few_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
@@ -1665,6 +1665,8 @@ def matmul_dispatch[
                                                estimated time (matmul/bf16pick.mojo)
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
+        bf16 + AMX, N in 4..48   bf16_bands_try  33 to 470 rows over a deep K, in bands
+                                               of up to 48 rows, K split over the cores
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16, or from
                                                5 with a large C (`amx_shape_ok`,
                                                `bf16_short_sweep_ok`); while the
@@ -1834,6 +1836,17 @@ def _cascade[
     var m = a.rows
     var n = c.cols
     var k = a.cols
+
+    # bf16 with 33 to 470 rows, few columns and a deep K, in bands of rows on AMX
+    # tiles (matmul/bf16few.mojo). Ahead of the dot products from 4 columns.
+    comptime if dtype == DType.bfloat16 and CompilationTarget.has_intel_amx():
+        if m >= 33 and 4 <= n <= 48 and k >= 500 and amx_bf16_usable():
+            if bf16_bands_try(
+                rebind[Matrix[DType.bfloat16]](c),
+                rebind[Matrix[DType.bfloat16]](a),
+                rebind[Matrix[DType.bfloat16]](b),
+            ):
+                return
 
     # f16 and bf16 with few columns: dot products along A's rows in whole
     # vectors (matmul/widedots.mojo). Unmeasured on parts with AMX-FP16.
