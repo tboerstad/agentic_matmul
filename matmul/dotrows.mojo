@@ -124,7 +124,7 @@ def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
     comptime STEP = 2 * simd_width_of[dtype]()
     var end = k % STEP
     if m * k < (1 << 17):
-        return end >= 8 and m >= 8 and m * k >= 192 and (k >= 12 or m >= 64)
+        return end >= 8 and m >= 8 and m * k >= 192 and k >= 12
     # Few rows that all fit rowdot.mojo's blocks: f32 24x1x10000 3 us against 6.6.
     if dtype == DType.float32 and m >= 16 and k >= 2048:
         return False

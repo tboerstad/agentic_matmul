@@ -65,7 +65,8 @@ from matmul.rowstream import (
     row_stream_small_gemm,
     row_stream_small_ok,
 )
-from matmul.smalltile import row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.shortk import SHORT_MAX_K, short_k_bands
+from matmul.smalltile import _ptr, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -368,6 +369,8 @@ def _tiny_split_try[
     var m = c.rows
     var k = a.cols
     var vecs = ceildiv(c.cols, simd_width_of[dtype]())
+    if k <= SHORT_MAX_K and m >= 16:
+        return _short_k_try[dtype](c, a, b)
     # The floors are for 4 cores: with more, each needs its share of work.
     var work = m * vecs * (k + 6) * 4 // max(physical_cores(), 4)
     if work < 8000:
@@ -398,6 +401,54 @@ def _tiny_split_try[
         small_gemm(c, a, b)
         return True
     return split
+
+
+@no_inline
+def _short_k_try[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
+    """f32 and f64 with K up to 14 and 16 rows or more, B in registers
+    (matmul/shortk.mojo): one core, or a band of rows per core. Returns whether
+    it ran the product.
+
+    Work is counted as in `_tiny_split_try`. Granite Rapids, 4 cores, 1400
+    random shapes with one core, split rows and split columns timed in turns:
+    the bands gain from 11500 units, about 1.5 us on one core: 1.2-1.6x there,
+    2x at 2^15 and 3x at 2^16. Larger products stay with the routes that write C in
+    row order."""
+    var m = c.rows
+    var k = a.cols
+    var cores = physical_cores()
+    var work = m * ceildiv(c.cols, simd_width_of[dtype]()) * (k + 6)
+    var share = work * 4 // max(cores, 4)
+    if work >= (1 << 19):
+        return False
+    if cores == 1:
+        if m * c.cols * size_of[Scalar[dtype]]() > (1 << 20):
+            return False
+        small_gemm(c, a, b)
+        return True
+    if share < 11500:
+        small_gemm(c, a, b)
+        return True
+    # From about 15 us on one core a sleeping pool is always worth waking, from
+    # 3 us with another call just before, under that only in a loop.
+    if (
+        share >= (1 << 17)
+        or pool_ready(cores)
+        or (pool_is_warm() if share >= 20000 else loop_under_way())
+    ):
+        var alone = sole_begin()
+        var split = alone and pool_free()
+        if split:
+            short_k_bands[dtype](
+                _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, cores
+            )
+        sole_end()
+        if split:
+            return True
+    small_gemm(c, a, b)
+    return True
 
 
 @no_inline
@@ -1556,6 +1607,8 @@ def matmul_dispatch[
                                                whole vectors (`dot_rows_ok`)
         M in 1..4, few vectors   few_sums_gemm  f32/f64 on AVX-512, under 2^15 or on one
                                                core: several sums per element
+        K in 1..14, small to mid short_k_sweep  f32/f64 on AVX-512: B in registers
+                                               (`_short_k_try` from 16 rows)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
@@ -1761,6 +1814,9 @@ def _cascade[
         var on_amx = False
         comptime if precision == Precision.FAST and dtype == DType.float32:
             on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
+        # A short K from 2^15 multiply-adds, where the front function stops.
+        if not on_amx and k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
+            return
         # A B inside the L2 under a few dozen rows, on one core
         # (matmul/packtile.mojo).
         if not on_amx and physical_cores() == 1 and pack_tile_ok[dtype](m, n, k):
@@ -1827,7 +1883,7 @@ def _cascade[
             if _row_split_ok(m, n, k):
                 nopack_gemm[dtype, 6, 4](c, a, b)
                 return
-        if not on_amx and mnk_s < (3 << 19) and small_sweep_ok[dtype](m, n, k):
+        if not on_amx and mnk_s < (3 << 19) and small_sweep_ok[dtype, SPLIT=True](m, n, k):
             var padded = m * ceildiv(n, NELTS) * NELTS * k
             var half_tile = (
                 (8 < n <= 12) or (16 < n <= 20) if dtype == DType.float64
@@ -2958,7 +3014,7 @@ def _cascade[
             comptime if CompilationTarget.has_avx512f() and not WIDEN:
                 if (
                     7 <= m < 16 and n >= 7 * NELTS and mnk >= (3 << (16 - SH))
-                    and small_sweep_ok[dtype](m, n, k)
+                    and small_sweep_ok[dtype, SPLIT=True](m, n, k)
                 ):
                     small_cols_gemm(c, a, b)
                     return

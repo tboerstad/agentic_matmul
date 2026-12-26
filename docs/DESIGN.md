@@ -1656,6 +1656,30 @@ shapes per cell (60 for the second row):
 | 4 cores, right after an f32 300^3 | mean 1.22x | mean 1.22x |
 | 1 core, in a loop | mean 1.42x | mean 1.38x |
 
+## K up to 14: B in registers
+
+With so short a K the time goes into what surrounds the FMAs. The even tiles of
+matmul/smalltile.mojo load B again for every block of rows and set up a loop over K
+for each. matmul/shortk.mojo loads the K rows of B under a tile once, up to 28
+registers, and goes down all rows of A. The tile is 8 vectors wide up to K 3, 4 at
+K 7 and 2 at K 14. Sums run along K in order as before.
+
+On 4 cores it runs from 16 rows, split into one band of rows per core. The caller
+starts about 0.6 us before the helpers, so its band is longer by the work it does
+in that time. With a shorter head start it finished early and took a helper's band,
+whose rows of C then moved between the cores in every call: f64 124x74x4 took 3.1 us
+that way, 1.2 us with the right head start and 1.8 us on one core. The split pays
+from about 1.5 us of work on one core. A sleeping pool is woken on the second call
+in a row from about 3 us of work, and below that only in a longer loop.
+
+Kept on the older routes: under 5 rows with K 8-14, C over 1 MB on one core, and on
+4 cores products of 2^19 units and more (vectors of C times K + 6).
+
+Granite Rapids VM, separate processes against main in random order, 60 random
+shapes of 2^4 to 2^21 multiply-adds per range of sizes, mean:
+
+@@T@@
+
 ## Tiny products and the size of the dispatch function
 
 `matmul_dispatch` for f32 and f64 on AVX-512 only holds the routes of the smallest
