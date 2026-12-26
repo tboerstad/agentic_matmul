@@ -16,6 +16,7 @@ from matmul.hilo import _F16, _SKEW, _STEP, _Side, _kernel, _special, _split_b, 
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
+from std.atomic import Atomic
 from std.math import ceildiv
 from std.sys import CompilationTarget
 
@@ -34,10 +35,11 @@ def _slice_worker[
 ](
     c: Tile[_F16, c_org], a: Tile[_F16, a_org], b: Tile[_F16, b_org],
     s0: Int, s1: Int, chunk: Int, buf: _Bytes, sums: _Accs, pre: Int,
-) -> Bool:
+    stop: Pointer[Int64, MutUntrackedOrigin],
+):
     """The products over the K steps s0 .. s1 with all rows of A and columns of
     B, summed into `sums`, one `_BLOCK` per 32x32 block of C, row block by row
-    block. Returns whether every operand value was finite."""
+    block. At an inf or a NaN it sets `stop`, and returns once any thread did."""
     var m = a.rows
     var n = b.cols
     var tiles = ceildiv(n, 32)
@@ -59,6 +61,11 @@ def _slice_worker[
         var aw = 0
         for i in range(0, m, 32):
             side.finish_a()
+            if _special(side.top):
+                _ = stop.unsafe_bitcast[Atomic[Int64]]()[].fetch_add(1)
+            if stop.unsafe_bitcast[Atomic[Int64]]()[].load() != 0:
+                _amx_release()
+                return
             var ab = buf + aw * ablk
             aw = 1 - aw
             if i + 32 < m:
@@ -77,7 +84,6 @@ def _slice_worker[
                 else:
                     _kernel[1, 1, False](ab.as_imm(), pb, steps, acc, more, side, 0, 2)
     _amx_release()
-    return not _special(side.top)
 
 
 def _add_up[
@@ -125,24 +131,22 @@ def f16_slices_gemm(
     # Per thread its split A and B, then its sums; a spare page in between.
     var room = (2 + (tiles if pre == 0 else 0)) * (chunk * _STEP + _SKEW)
     var per = (room + blocks * tiles * _BLOCK * 4 + 8191) & ~4095
-    var ws = Scratch(per * w + 64 * w + 4096, huge=True)
+    var ws = Scratch(per * w + 64 + 4096, huge=True)
     var base = _Bytes(unsafe_from_address=(Int(ws.ptr) + 4095) & ~4095)
-    var bad = base + per * w
+    var stop = (base + per * w).unsafe_bitcast[Int64]()
+    stop[0] = 0
     room = (room + 63) & ~63
 
     def slices(x: Int) {imm}:
         var at = base + x * per
-        var ok = _slice_worker(
+        _slice_worker(
             cv, av, bv, x * steps // w, (x + 1) * steps // w, chunk, at,
-            (at + room).unsafe_bitcast[Float32](), pre,
+            (at + room).unsafe_bitcast[Float32](), pre, stop,
         )
-        (bad + 64 * x)[0] = 0 if ok else 1
 
     fork_join(slices, w)
     amx_threads_done(w)
-    var ok = True
-    for x in range(w):
-        ok = ok and (bad + 64 * x)[0] == 0
+    var ok = stop[0] == 0
     if ok:
         var sums = (base + room).unsafe_bitcast[Float32]()
         # Sums under 8192 elements of C: one thread adds them in 2 us or less.
