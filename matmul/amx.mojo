@@ -962,7 +962,8 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
             return True
         # Enough 32-row blocks that their uneven share stays small.
         if ceildiv(m, 32) < 4 * workers:
-            pass
+            if n % 32 == 0 and _amx_few_columns_split_m(ceildiv(m, 32), n // 32, k, workers):
+                return True
         # Shallow K: writing C dominates, so give each worker contiguous rows
         # of C, whole lines in its own L2 (1024x1024x32 1.9x over the N
         # split, 4096x512x32 2.4x, 2048x2048x64 1.3x). With N above M the N
@@ -981,6 +982,27 @@ def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     if (n * 2) % 64 == 0:
         return False
     return k * n * 2 <= l2_eff // 4
+
+
+def _amx_few_columns_split_m(mblocks: Int, num_j_tiles: Int, k: Int, workers: Int) -> Bool:
+    """Whether a product with fewer 32-column j-tiles than workers, and from one
+    to four row blocks per worker, splits the rows. The column split leaves
+    workers without any columns: at N = 32 one core did all the work, at N = 64
+    two of four. N is a multiple of 32 here, since other N have rows of C that
+    share cache lines and split the rows already (see `_amx_split_m`).
+
+    Emerald Rapids, 4 cores, against the column split, in turns of 0.13 to 0.2
+    s: 32 columns 0.9-4.1x (130x32x900 1.85x, 280x32x1300 1.95x, 430x32x2600
+    3.8x), 64 columns 0.95-2.0x (180x64x650 1.43x, 350x64x650 1.68x), 96 columns
+    from 9 row blocks 1.0-1.35x. Out: 96 columns over fewer blocks (180x96x1000
+    0.80x), and two j-tiles where the two by two split (`_amx_split_2d_test`)
+    takes over (180x64x4200 0.68x, 350x64x2200 0.85x). Three or more j-tiles
+    are measured on 4 workers only."""
+    if num_j_tiles == 1:
+        return True
+    if num_j_tiles == 2:
+        return workers >= 3 and not _amx_split_2d_test(False, workers, mblocks, 2, k)
+    return num_j_tiles == 3 and workers == 4 and mblocks >= 9
 
 
 def _amx_workers[dtype: DType](m: Int, n: Int, k: Int) -> Int:
@@ -2612,7 +2634,7 @@ def _amx_low_2d[dtype: DType](
     return two_d * 10 <= one_d * 9
 
 
-def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
+def amx_few_rows_ks(m: Int, n: Int, k: Int, packed: Bool = False) -> Int:
     """The K slices for a bf16 shape of 9-31 or 33-63 rows over a deep K
     (or 64-511 rows over a narrow N and a deeper K, see below)
     (`amx_bf16_ksplit_few`), one per core, or 0 when the shape does not
@@ -2665,9 +2687,18 @@ def amx_few_rows_ks(m: Int, n: Int, k: Int) -> Int:
         # N 200 (128x128x4000 1.00x, 300x48x4000 0.78x). From 512 rows it
         # won only at N 200 (512x200x4000 1.45x; 512x48x4000 0.83x,
         # 1024x128x4000 0.88x), which is left out.
-        if m >= 512 or n < 16 or n >= 224 or k < 4000:
+        # On Emerald Rapids it wins from 128 rows at K 4000 too, and from 65
+        # columns at K 3400: 150 random shapes, in turns with the row or column
+        # split, 0.97-2.0x (178x74x7968 2.0x, 340x43x7328 1.74x, 203x89x5053
+        # 1.64x, 287x31x3944 1.45x, 246x164x4409 1.28x, 219x35x8896 1.10x).
+        # Over a packed B (`packed`) the older limits stay, since the split
+        # there read 0.72-1.41x (484x91x4462 0.72x, 229x23x7484 0.77x).
+        if m >= 512 or n < 16 or n >= 224:
             return 0
-        if m >= 128 and n < 200 and k < 8000:
+        if packed or _HAS_AMX_FP16_TARGET:
+            if k < 4000 or (m >= 128 and n < 200 and k < 8000):
+                return 0
+        elif k < (3400 if m >= 128 and n > 64 else 4000):
             return 0
         if cores < 2 or ceildiv(k, 32) < 11 * cores:
             return 0

@@ -42,7 +42,7 @@ def check(m: Int, n: Int, k: Int) raises:
     matmul_prepacked(c, a, pb)
     var c2_ref = Matrix[D](m, n)
     if pb.amx:
-        var ks_few = amx_few_rows_ks(m, n, k)
+        var ks_few = amx_few_rows_ks(m, n, k, packed=True)
         if ks_few > 0 and (
             (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
         ):
