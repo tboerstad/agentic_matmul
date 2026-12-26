@@ -956,7 +956,7 @@ def f16_hilo_wide_ok(m: Int, n: Int, k: Int) -> Bool:
     0.86x), N under 400 (28x345x3661 1.0x), and N a multiple of 32, where every
     piece of a row of B that the strips load is one cache line (13x3424x2500
     0.74x, 33x1888x3500 0.79x)."""
-    return 12 <= m <= 48 and n >= 400 and k >= 1900 and n % 32 != 0
+    return 13 <= m <= 48 and n >= 400 and k >= 1900 and n % 32 != 0
 
 
 def f16_hilo_gemm(
