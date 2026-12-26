@@ -1752,6 +1752,29 @@ Emerald Rapids, separate processes in turns against main, random shapes in loops
 geometric mean of the best times: one core 1.29x with 12 to 48 rows (28 shapes) and
 1.08x with 49 to 640 (22), four cores 1.09x (20 with 53 to 1909 rows).
 
+## f16 with up to 32 columns: split A one step ahead
+
+An f16 product on bf16 tiles splits every value into a hi and a lo part first. With
+up to 32 columns the split of A costs more than the products: 107 ns against 80 for
+32 rows, 32 columns and 32 of K. The core can do both at once, since 512-bit work and
+tile products overlap (a C loop runs 32 vector operations and 4 products in the time
+of the longer). hilo.mojo did not get there. It splits the next block of A, 9 steps
+of 4 KB, while it reads the current one and B: 108 KB through a 48 KB L1. Those steps
+took 240 ns, about 50 more than the sum of the parts.
+
+matmul/hiloring.mojo splits only the next step of K, 4 KB, into a ring of two slots,
+and keeps the sums in the tiles over the whole of K. That takes about 195 ns. On one
+core it also prefetches the next 32 rows of A into the L2, 1.0-1.2x with an A past the
+L2. On several cores each splits its own B: with one shared copy the others fetched
+every line from the core that wrote it (82x32x578 41 us against 11). The rows go out
+in ranges, since taking every fourth block broke the prefetching at a short K
+(3340x32x19 0.55x).
+
+Emerald Rapids, separate processes in turns against main, random shapes, geometric
+mean of the best times: one core 1.21x in a loop (50 shapes), 1.23x right after an f32
+product and 1.33x 4 ms apart (25); four cores 1.24x (44), 1.20x and 1.02x (22). Best
+4091x17x269 2.0x on one core and 2233x15x952 2.8x on four.
+
 ## Up to 4 rows by a few columns: several sums per element
 
 An FMA takes 4 cycles and a core starts two per cycle, so it needs 8 independent

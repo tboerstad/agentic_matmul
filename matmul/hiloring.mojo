@@ -16,9 +16,12 @@ from matmul.amx import (
     _tile_load,
     _tile_store,
     _tile_zero,
+    amx_awake,
+    amx_note_awake,
     amx_threads_done,
 )
-from matmul.fork_join import fork_join
+from matmul.cpu_cache import physical_cores
+from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.hilo import _F16, _STEP, _Top, _claim, _special, _split_b, _split_row, _store_c
 from matmul.matrix import Matrix
 from matmul.tile import Tile
@@ -53,25 +56,23 @@ struct _Ahead[a_org: ImmOrigin](Movable):
         self.dst = dst
 
     @always_inline
-    def rows[P: Int](self, r0: Int, r1: Int, mut top: _Top):
+    def rows[NEXT: Bool](self, r0: Int, r1: Int, mut top: _Top):
+        # Prefetched: these rows two K steps on, since a row of a deep A is a new
+        # stream for the prefetchers, and with NEXT the same step 32 rows on.
         var t = top
         for r in range(r0, r1):
             var live = r < self.live
             var p = self.src + (r * self.step if live else 0)
-            # Two K steps on: a row of a deep A is a new stream for the prefetchers.
-            comptime if P & 1:
-                prefetch[_NEAR](p + 64)
-            comptime if P & 2:
+            prefetch[_NEAR](p + 64)
+            comptime if NEXT:
                 prefetch[_FAR](p + 32 * self.step)
-            comptime if P & 4:
-                prefetch[_NEAR](p + 32 * self.step)
             _split_row(p, self.depth if live else 0, self.dst + (r // 16) * 1024 + (r % 16) * 64, t)
         top = t
 
 
 @always_inline
 def _ring_kernel[
-    R: Int, N: Int, P: Int, a_org: ImmOrigin
+    R: Int, N: Int, NEXT: Bool, a_org: ImmOrigin
 ](
     a: Tile[_F16, a_org], i: Int, rows: Int, next: Int, next_rows: Int, bp: _Bytes,
     ring: _Bytes, slot: Int, acc: Pointer[Float32, MutUntrackedOrigin], mut top: _Top,
@@ -116,15 +117,15 @@ def _ring_kernel[
         comptime if R == 2:
             _tile_load[5](x + 3072, 64)
         dot()
-        ahead.rows[P](0, all // 3, top)
+        ahead.rows[NEXT](0, all // 3, top)
         _tile_load[4](x, 64)
         comptime if R == 2:
             _tile_load[5](x + 1024, 64)
         dot()
-        ahead.rows[P](all // 3, 2 * all // 3, top)
+        ahead.rows[NEXT](all // 3, 2 * all // 3, top)
         load_b(2048)
         dot()
-        ahead.rows[P](2 * all // 3, all, top)
+        ahead.rows[NEXT](2 * all // 3, all, top)
     _tile_store[0](acc, 64)
     comptime if N == 2:
         _tile_store[1](acc + 256, 64)
@@ -136,7 +137,7 @@ def _ring_kernel[
 
 
 def _ring_worker[
-    P: Int, a_org: ImmOrigin, b_org: ImmOrigin, c_org: MutOrigin
+    NEXT: Bool, a_org: ImmOrigin, b_org: ImmOrigin, c_org: MutOrigin
 ](
     c: Tile[_F16, c_org], a: Tile[_F16, a_org], b: Tile[_F16, b_org], buf: _Bytes, pre: Int,
     x: Int, w: Int, ctrs: Pointer[Int64, MutUntrackedOrigin], stop: Pointer[Int64, MutUntrackedOrigin],
@@ -159,7 +160,7 @@ def _ring_worker[
     var at = _claim(ctrs, x, w, 1, 0, blocks, True)
     var slot = 0
     if at >= 0:
-        _Ahead(a, 32 * at, min(32, m - 32 * at), 0, buf).rows[0](0, 32, top)
+        _Ahead(a, 32 * at, min(32, m - 32 * at), 0, buf).rows[False](0, 32, top)
     while at >= 0:
         var next = _claim(ctrs, x, w, 1, 0, blocks, True)
         var i = 32 * at
@@ -167,13 +168,13 @@ def _ring_worker[
         var ni = 32 * max(next, 0)
         var nrows = min(32, m - ni) if next >= 0 else 0
         if rows > 16 and n > 16:
-            slot = _ring_kernel[2, 2, P](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
+            slot = _ring_kernel[2, 2, NEXT](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
         elif rows > 16:
-            slot = _ring_kernel[2, 1, P](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
+            slot = _ring_kernel[2, 1, NEXT](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
         elif n > 16:
-            slot = _ring_kernel[1, 2, P](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
+            slot = _ring_kernel[1, 2, NEXT](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
         else:
-            slot = _ring_kernel[1, 1, P](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
+            slot = _ring_kernel[1, 1, NEXT](a, i, rows, ni, nrows, bs, buf, slot, acc, top)
         if _special(top):
             _ = stop.unsafe_bitcast[Atomic[Int64]]()[].fetch_add(1)
         if stop.unsafe_bitcast[Atomic[Int64]]()[].load() != 0:
@@ -183,15 +184,19 @@ def _ring_worker[
     _amx_release()
 
 
-def f16_ring_gemm[P: Int = 1](
+def f16_ring_gemm[NEXT: Bool = False](
     mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, pre: Int = 0,
 ) -> Bool:
     """C = A * B for up to 32 columns, rows shared out over up to `workers` threads.
     False, with C undefined, when A or B holds an inf or a NaN. `pre` is the address
     of B split by `hilo_split_b` (`b` is then read only for its shape), 0 to split it
-    here. The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+    here. NEXT prefetches the next block of rows of A into the L2 (1.0-1.2x with an
+    A past the L2, 0.8x once K passes about 5000).
+    The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
     comptime if not CompilationTarget.has_intel_amx():
         # The tile intrinsics cannot be selected without the feature.
+        return False
+    if b.cols > 32:
         return False
     var cv = c.noalias_view()
     var av = a.noalias_view()
@@ -210,10 +215,60 @@ def f16_ring_gemm[P: Int = 1](
     stop[0] = 0
 
     def work(x: Int) {imm}:
-        _ring_worker[P](cv, av, bv, base + x * per, pre, x, w, ctrs, stop)
+        _ring_worker[NEXT](cv, av, bv, base + x * per, pre, x, w, ctrs, stop)
 
     fork_join(work, w)
     amx_threads_done(w)
     var ok = stop[0] == 0
     ws.release()
     return ok
+
+
+def f16_ring_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """The shapes for this kernel on one thread, or on four.
+
+    Emerald Rapids, random shapes in turns with the routes before it, in one
+    process. One core: 1.25x (geometric mean of 150 with 12 to 32 columns;
+    2355x16x959 2.1x, 1917x32x857 1.7x, 742x32x1466 1.5x). Out: 9 columns or
+    fewer, where the dot products of widedots.mojo lead (571x5x1980 0.6x), and
+    few rows with a short K or few columns (33x26x383 0.93x, 34x12x639 0.75x).
+
+    Four: 1.2x (80 shapes; 6450x13x1931 1.85x, 135x32x487 1.7x). Out: fewer rows
+    than give each thread a block or two (96x21x481 0.72x), and a K deep against
+    the rows, where a split of K leads (162x20x4739 0.79x)."""
+    if n > 32 or k < 14:
+        return False
+    if workers == 1:
+        if m >= 49:
+            return n >= 14 or (n >= 11 and m >= 65) or (n >= 10 and m >= 200)
+        return m >= 22 and n >= 20 and k >= 600
+    return workers == 4 and n >= 11 and m >= 129 and (m >= 230 or k <= 8 * m)
+
+
+def f16_ring_run(
+    mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], workers: Int, pre: Int = 0,
+) -> Bool:
+    """`f16_ring_gemm` with the prefetch that suits the shape."""
+    var ok: Bool
+    if workers == 1 and a.cols < 3000:
+        ok = f16_ring_gemm[True](c, a, b, workers, pre)
+    else:
+        ok = f16_ring_gemm(c, a, b, workers, pre)
+    # Not on smaller calls: the clock read costs them.
+    if ok and a.rows * b.cols * a.cols >= (1 << 19):
+        amx_note_awake()
+    return ok
+
+
+def f16_ring_now(m: Int, n: Int, k: Int) -> Bool:
+    """Whether a product of 2^19 multiply-adds or more on one core, or 2^21 on four,
+    runs on this kernel (`f16_ring_run` with all cores) at this moment. Smaller ones
+    get to it from `f16_pick_try`."""
+    var work = m * n * k
+    var cores = physical_cores()
+    if work < (1 << (19 if cores == 1 else 21)) or not f16_ring_ok(m, n, k, cores):
+        return False
+    # The next routes ask again, so this question leaves no trace.
+    if cores == 1:
+        return work >= (1 << 21) or amx_awake[False](m, n, 2 * k // 3)
+    return work >= (1 << 27) or pool_warm_peek()
