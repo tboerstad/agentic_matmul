@@ -153,7 +153,7 @@ matmul/           the library (a Mojo package)
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
   amx.mojo          Intel AMX bf16/f16 tile kernel (tdpbf16ps, tdpfp16ps)
-  bf16few.mojo      bf16 on AMX tiles for up to 48 rows: 32 to 64 columns of B at a time through the L1
+  bf16few.mojo      bf16 on AMX tiles for up to 48 rows, and for more over a narrow N and deep K: 32 to 64 columns of B at a time through the L1
   hilofew.mojo      f16 on bf16 AMX tiles for up to 48 rows: B split into hi and lo parts in the L1
   bf16pick.mojo     small and mid bf16 products on AMX tiles or AVX-512: picks the kernel by estimated time
   f16pick.mojo      small and mid f16 products on bf16 AMX tiles or AVX-512: picks the kernel by estimated time

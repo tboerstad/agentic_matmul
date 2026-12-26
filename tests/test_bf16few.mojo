@@ -8,7 +8,7 @@
 # Run from the repo root: mojo -I . tests/test_bf16few.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
 from matmul.amx import amx_bf16_usable
-from matmul.bf16few import bf16_few_gemm
+from matmul.bf16few import bf16_bands_gemm, bf16_few_gemm
 from std.math import isfinite, isnan
 from std.utils.numerics import inf, nan
 
@@ -69,6 +69,24 @@ def check(m: Int, n: Int, k: Int) raises:
     print("  M=", m, "N=", n, "K=", k, "| OK")
 
 
+def check_bands(m: Int, n: Int, k: Int) raises:
+    """More rows, in bands, on 1 to 4 threads and through the dispatch."""
+    var a = Matrix[BF](m, k)
+    var b = Matrix[BF](k, n)
+    fill(a, 1 + m)
+    fill(b, 7 + n)
+    var want = exact(a, b)
+    for w in range(1, 5):
+        var c = Matrix[BF](m, n, fill=nan[BF]())
+        bf16_bands_gemm(c, a, b, w)
+        same(c, want, String("bands K=", k, " threads=", w))
+    var c3 = Matrix[BF](m, n, fill=nan[BF]())
+    for _ in range(20):
+        matmul_dispatch(c3, a, b)
+    same(c3, want, String("dispatch K=", k))
+    print("  bands M=", m, "N=", n, "K=", k, "| OK")
+
+
 def check_special(v: BFloat16) raises:
     """One inf or NaN in A or B reaches its row or column of C, and nothing
     else, also from the last, partial K step."""
@@ -111,6 +129,18 @@ def main() raises:
     check(13, 100, 3100)
     # K in pieces of 32 steps.
     check(18, 201, 3601)
+    var tall = [1, 33, 47, 49, 50, 64, 65, 97, 113, 145, 230]
+    for x in range(len(tall)):
+        check_bands(tall[x], ns[(5 * x + 3) % 16], ks[(3 * x) % 16])
+        check_bands(tall[x], ns[x], ks[(7 * x + 5) % 16])
+    # Through the dispatch on four cores or one: sizes at which it wakes the
+    # helpers and at which it asks for them.
+    check_bands(35, 16, 5793)
+    check_bands(47, 21, 1401)
+    check_bands(49, 5, 1300)
+    check_bands(77, 47, 1777)
+    check_bands(101, 7, 9681)
+    check_bands(211, 9, 4333)
     for v in [inf[BF](), -inf[BF](), nan[BF]()]:
         check_special(v)
     print("  inf and NaN | OK")
