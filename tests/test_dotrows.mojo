@@ -1,9 +1,9 @@
-"""matmul/dotrows.mojo: 1 to 8 columns against a naive product, the same bits
-from any number of workers. Run from the repo root:
+"""matmul/dotrows.mojo: every column count it takes against a naive
+product, the same bits from any number of workers. Run from the repo root:
 mojo -I . tests/test_dotrows.mojo"""
 
 from matmul import Matrix, matmul_dispatch
-from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok
+from matmul.dotrows import dot_max_n, dot_rows_gemm, dot_rows_ok
 from std.sys import simd_width_of
 
 
@@ -48,7 +48,7 @@ def check[dtype: DType](m: Int, n: Int, k: Int) raises -> Int:
 def special[dtype: DType]() raises:
     """Inf and NaN stay in their own row and column, also in the masked end."""
     var inf = Scalar[dtype](1) / Scalar[dtype](0)
-    for n in range(1, DOT_MAX_N + 1):
+    for n in range(1, dot_max_n[dtype]() + 1):
         var a = Matrix[dtype](9, 85, fill=Scalar[dtype](1))
         var b = Matrix[dtype](85, n, fill=Scalar[dtype](1))
         a.data[4 * 85 + 84] = inf
@@ -71,7 +71,7 @@ def special[dtype: DType]() raises:
 def run[dtype: DType]() raises:
     var taken = 0
     # Every K up to three double steps, and every tile height with a rest.
-    for n in range(1, DOT_MAX_N + 1):
+    for n in range(1, dot_max_n[dtype]() + 1):
         for k in range(1, 100):
             taken += check[dtype](13 + k % 7, n, k)
         for m in range(1, 27):
@@ -91,8 +91,8 @@ def run[dtype: DType]() raises:
 
 def main() raises:
     # f64 on AVX2 has 4 lanes, too few for this kernel.
-    comptime if simd_width_of[DType.float32]() >= DOT_MAX_N:
+    comptime if simd_width_of[DType.float32]() >= 8:
         run[DType.float32]()
-    comptime if simd_width_of[DType.float64]() >= DOT_MAX_N:
+    comptime if simd_width_of[DType.float64]() >= 8:
         run[DType.float64]()
     print("All row-dot checks passed.")
