@@ -555,10 +555,11 @@ def _bf16_shallow_ok(m: Int, n: Int, k: Int) -> Bool:
     Emerald Rapids, separate processes, against AVX-512, in loops: 58 random
     shapes to 2^27 on four cores 1.1-1.6x (K 7 1.1-1.6x, K 5 1.1-1.25x), 40 on
     one core 0.95-2.0x (geometric mean 1.4x). Below those sizes, and with fewer
-    rows or columns (152x6510x5 0.83x, 14239x51x6 0.91x; 52x8640x6 0.82x on one
-    core), AVX-512 leads or is level. K 4 gains 1.0-1.2x at best and stays
-    there."""
-    if k < 5 or k > 7:
+    rows or columns (152x6510x5 0.83x, 14239x51x6 0.91x; on one core 52x8640x6
+    0.82x), AVX-512 leads or is level, and also with a very wide N
+    (2000x20000x5 0.77x, 1200x24000x7 0.91x; on one core 1000x20000x5 0.77x,
+    250x15000x6 0.93x). K 4 gains 1.0-1.2x at best and stays there."""
+    if k < 5 or k > 7 or n > (14000 if k == 7 else 10500):
         return False
     var work = m * n * k
     var cores = physical_cores()
@@ -578,7 +579,11 @@ def bf16_sweep_cold_ok(m: Int, n: Int, k: Int) -> Bool:
     if k >= 8:
         return True
     if physical_cores() == 1:
-        return m >= 750 and (m * n * k >= (3 << 21) or n <= 64)
+        if m < 750:
+            # Calls this long never look awake to `amx_awake`: 200x12000x7
+            # and 700x4000x7 1.5x in loops, 300x6000x5 0.93x 4 ms apart.
+            return m >= 200 and m * n * k >= (3 << 22)
+        return m * n * k >= (3 << 21) or n <= 64
     return m >= 900
 
 
