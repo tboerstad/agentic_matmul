@@ -1740,16 +1740,17 @@ random shapes of 49 to 640 rows read 1.18x on one core and, up to 16 row blocks 
 core, 1.05x on four (in one process). More rows want the longer chunks, since the
 accumulators go out and back once per chunk.
 
-With 12 to 48 rows the kernel for few rows reads B in strips of 32 to 64 columns.
+With 13 to 48 rows the kernel for few rows reads B in strips of 32 to 64 columns.
 Once a row of B is longer than a page, every step down a strip is on a new page.
 Chunks of 128 rows by 1024 columns read long stretches of each row (17x7058x4087
-2.1x). At N a multiple of 32 the strips stay ahead: each load is one cache line,
+2.1x). Up to 16 rows, one row block, lose that way while B is small or narrow
+(14x500x2000 0.78x, 15x430x3600 0.88x). At N a multiple of 32 the strips stay ahead: each load is one cache line,
 where another N makes most of them cross two. So there the few-row kernel now also
 takes 37 to 48 rows on one core (1.46-1.76x).
 
 Emerald Rapids, separate processes in turns against main, random shapes in loops,
-geometric mean of the best times: one core 1.27x with 12 to 48 rows (28 shapes) and
-1.08x with 49 to 640 (22), four cores 1.07x (22 with N past 608).
+geometric mean of the best times: one core 1.29x with 12 to 48 rows (28 shapes) and
+1.08x with 49 to 640 (22), four cores 1.09x (20 with 53 to 1909 rows).
 
 ## Up to 4 rows by a few columns: several sums per element
 

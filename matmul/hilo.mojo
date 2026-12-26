@@ -944,19 +944,22 @@ def _whole_k_ok(m: Int, n: Int, kb: Int, gm: Int, gn: Int) -> Bool:
 
 
 def f16_hilo_wide_ok(m: Int, n: Int, k: Int) -> Bool:
-    """The shapes with 12 to 48 rows over a wide B with a deep K that run in
+    """The shapes with 13 to 48 rows over a wide B with a deep K that run in
     chunks of B 128 rows deep and 1024 columns wide on one core.
 
     The kernel for few rows (hilofew.mojo) reads B in strips of 32 to 64 columns,
     and in a B of this width every row of a strip is on another page, which the
     hardware prefetcher does not follow. Wide chunks read long stretches of each
-    row. Emerald Rapids, one core, random shapes in one process with the routes before
-    (that kernel, or AVX-512 for most with 12 rows): 1.0-2.1x (17x7058x4087 2.1x, 26x1412x4781 1.6x, 24x443x3479 1.4x,
-    12x1320x2000 1.0x). Out: a shorter K (12x4554x1501 0.92x, 21x2112x701
-    0.86x), N under 400 (28x345x3661 1.0x), and N a multiple of 32, where every
-    piece of a row of B that the strips load is one cache line (13x3424x2500
-    0.74x, 33x1888x3500 0.79x)."""
-    return 13 <= m <= 48 and n >= 400 and k >= 1900 and n % 32 != 0
+    row. Emerald Rapids, one core, random shapes in one process with that kernel:
+    1.0-2.1x (17x7058x4087 2.1x, 26x1412x4781 1.6x, 24x443x3479 1.4x). Out: 12
+    rows (AVX-512 is level, 12x410x1950 0.80x), up to 16 rows with a smaller or
+    narrow B (14x500x2000 0.78x, 14x430x2300 0.86x, 15x430x3600 0.88x), a
+    shorter K (12x4554x1501 0.92x, 21x2112x701 0.86x), N under 400 (28x345x3661
+    1.0x), and N a multiple of 32, where every piece of a row of B that the strips
+    load is one cache line (13x3424x2500 0.74x, 33x1888x3500 0.79x)."""
+    if m < 13 or m > 48 or n < 400 or k < 1900 or n % 32 == 0:
+        return False
+    return m > 16 or (n >= 560 and n * k >= 1500000)
 
 
 def f16_hilo_gemm(
