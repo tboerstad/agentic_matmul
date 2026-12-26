@@ -29,6 +29,7 @@ from matmul.dotrows import DOT_MAX_N, dot_rows_gemm, dot_rows_ok, dot_rows_work
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
+from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
@@ -1521,6 +1522,10 @@ def matmul_dispatch[
                                                thread (`bf16_loop_gemm`)
         bf16 + AMX, mid          bf16_rows_gemm  on one thread, K from 8
                                                (`bf16_small_ok`, `bf16_short_ok`)
+        f16 + AMX-BF16, mid      f16_pick_try  2^13 to 2^21 on one core, 2^14 to 2^22
+                                               on four while the pool is warm: the
+                                               kernel with the shortest estimated
+                                               time (matmul/f16pick.mojo)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         N in 1..8, K from 8-80   dot_rows_gemm  f32/f64 on AVX-512: dot products in
@@ -1680,14 +1685,16 @@ def _cascade[
         # dots would wake a cold pool.
         comptime if dtype == DType.bfloat16:
             var work_r = m * n * k
-            var one_core = num_physical_cores() == 1
             if (n == 2 or n == 3) and m >= 48 and k >= 32 and work_r < (3 << 19) and (
                 (
-                    work_r >= (1 << 17) and not one_core and pool_warm_peek()
+                    work_r >= (1 << 17) and physical_cores() > 1 and pool_warm_peek()
                     # A gain of next to nothing: only a loop reads as awake.
                     and (k >= (m if n == 2 else 4 * m) or not amx_awake(m, n, k, 1))
                 )
-                or (n == 2 and m > 48 and k >= 300 and work_r < ((1 << 19) if one_core else (1 << 18)))
+                or (
+                    n == 2 and m > 48 and k >= 300
+                    and work_r < ((1 << 19) if physical_cores() == 1 else (1 << 18))
+                )
             ):
                 rowdot_gemm(c, a, b)
                 return
@@ -1860,6 +1867,17 @@ def _cascade[
                 # Not on smaller calls: the clock read costs them up to 10%.
                 if m * n * k >= (1 << 19):
                     amx_note_awake()
+                return
+            tiles_off = True
+    # The same for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
+    # is up. A call into a cold one asks the gates further down.
+    comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
+        if f16_pick_range(m, n, k) and (physical_cores() == 1 or pool_warm_peek()) and amx_bf16_usable():
+            if f16_pick_try(
+                rebind[Matrix[DType.float16]](c),
+                rebind[Matrix[DType.float16]](a),
+                rebind[Matrix[DType.float16]](b),
+            ):
                 return
             tiles_off = True
 
@@ -2102,7 +2120,7 @@ def _cascade[
     # (`amx_f16_hilo_gemm`).
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
         # Few rows over a B that would not stay in the L2 (matmul/hilofew.mojo).
-        if m >= 8 and m <= 48 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_few_try(
+        if not tiles_off and m >= 8 and m <= 48 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_few_try(
             rebind[Matrix[DType.float16]](c),
             rebind[Matrix[DType.float16]](a),
             rebind[Matrix[DType.float16]](b),
@@ -2113,7 +2131,8 @@ def _cascade[
         # with an inf or a NaN, which the sweep below handles. The warm-pool
         # question only peeks: the routes below ask it themselves.
         if (
-            CompilationTarget.has_intel_amx()
+            not tiles_off
+            and CompilationTarget.has_intel_amx()
             and amx_bf16_usable()
             # Two thirds of K: `amx_awake` weighs bf16 products, and f16 calls
             # milliseconds apart only earn the tile unit's wake-up back from
@@ -2135,7 +2154,7 @@ def _cascade[
             )
         ):
             return
-        if f16_hilo_ok(m, n, k) and amx_bf16_usable() and (m * n * k >= (1 << 27) or pool_is_warm()):
+        if not tiles_off and f16_hilo_ok(m, n, k) and amx_bf16_usable() and (m * n * k >= (1 << 27) or pool_is_warm()):
             amx_f16_hilo_gemm(rebind[Matrix[DType.float16]](c), rebind[Matrix[DType.float16]](a), rebind[Matrix[DType.float16]](b))
             return
     # f16 under ACCURATE without AMX-FP16 accumulates in f32 either way; the

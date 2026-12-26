@@ -57,6 +57,7 @@ from matmul.amx import (
 from matmul.bf16few import bf16_few_try
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers
 from matmul.dispatch import matmul_dispatch
+from matmul.f16pick import f16_pick, f16_pick_range
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
@@ -285,24 +286,27 @@ def _f16_pre_ok(m: Int, n: Int, k: Int) -> Bool:
         if work >= (1 << 19):
             if f16_hilo_gemm_ok(m, n, k) or _f16_pre_one_core_ok(m, n, k):
                 return True
-            # As in `matmul_dispatch`, which asks again after a no.
-            if not f16_hilo_loop_ok(m, n, k) or not amx_awake[RECORD=False](m, n, k // 8):
-                return False
-            return amx_awake(m, n, k // 8)
+            return f16_hilo_loop_ok(m, n, k) and _f16_pre_awake(m, n, k, k // 8)
         var small = f16_hilo_small_ok(m, n, k) or f16_hilo_loop_ok(m, n, k)
         if not small and not _f16_pre_one_core_ok(m, n, k):
             return False
-        # Two thirds of K as in `matmul_dispatch`, which asks again when this
-        # says no to one of its own shapes.
-        var awake = amx_awake[RECORD=False](m, n, 2 * k // 3)
-        if awake or not small:
-            _ = amx_awake(m, n, 2 * k // 3)
-        return awake
+        # Two thirds of K as in `matmul_dispatch`.
+        return _f16_pre_awake(m, n, k, 2 * k // 3)
     if not (f16_hilo_gemm_ok(m, n, k) or _f16_pre_more_ok(m, n, k)):
         return False
     # Smaller calls thread only while the pool is warm. From here on a call
     # every 4 ms gained too (32 random shapes 1.12x).
     return work >= (1 << 22) or pool_warm_peek()
+
+
+def _f16_pre_awake(m: Int, n: Int, k: Int, k_weight: Int) -> Bool:
+    """`amx_awake` with `k_weight` for K, counted once per call: after a no,
+    `matmul_dispatch` takes the product and asks again itself if its estimate
+    is for the tiles (`f16_pick_try`)."""
+    var awake = amx_awake[RECORD=False](m, n, k_weight)
+    if awake or not (f16_pick_range(m, n, k) and f16_pick(m, n, k).tiles):
+        _ = amx_awake(m, n, k_weight)
+    return awake
 
 
 def _f16_pre_one_core_ok(m: Int, n: Int, k: Int) -> Bool:
