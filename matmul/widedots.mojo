@@ -323,6 +323,13 @@ def _one_ok_f16(m: Int, n: Int, k: Int) -> Bool:
 
 
 @always_inline
+def _splits_k(m: Int, k: Int) -> Bool:
+    """Whether threads split K rather than the rows: with few rows, so that no
+    two of them turn the same part of B."""
+    return k >= 64 and 4 * k >= m * m
+
+
+@always_inline
 def _four_ok_f16(m: Int, n: Int, k: Int) -> Bool:
     """The same on four threads, 560 shapes: 1.8x on average over the 228 that
     pass, the slowest 0.94x. With 14 columns and more only K split over the
@@ -332,7 +339,10 @@ def _four_ok_f16(m: Int, n: Int, k: Int) -> Bool:
     if n <= 4:
         return k >= (128 if m < 9 else 16)
     if n > 13:
-        return n <= 20 and m >= 17 and m <= 150 and k >= (200 if m <= 48 else 1000)
+        return (
+            n <= 20 and m >= 17 and m <= 150 and _splits_k(m, k)
+            and k >= (200 if m <= 48 else 1000)
+        )
     if m < 9:
         return k >= 1000 and n <= (6 if m == 2 else 8)
     if n <= 6:
@@ -395,8 +405,7 @@ def wide_dots_try[
     # Vectors of K times columns, with what the sums and a row of A cost: about
     # 0.27 ns each on one core for f16 and 0.45 for bf16.
     var steps = m * (2 * n + 3) * (ceildiv(k, _step[dtype]()) + 3) // 2
-    # Few rows split K, so that no two threads turn the same part of B.
-    var split_k = k >= 64 and 4 * k >= m * m
+    var split_k = _splits_k(m, k)
     var one_ok = _one_ok_bf16(m, n, k) if BF else _one_ok_f16(m, n, k)
     if cores == 1 or steps < (
         (2500 if BF else 3500) if split_k else (5000 if BF else 9000)
