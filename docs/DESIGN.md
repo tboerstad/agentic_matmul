@@ -1661,7 +1661,8 @@ shapes per cell (60 for the second row):
 With so short a K the time goes into what surrounds the FMAs. The even tiles of
 matmul/smalltile.mojo load B again for every block of rows and set up a loop over K
 for each. matmul/shortk.mojo loads the K rows of B under a tile once, up to 28
-registers, and goes down 32 rows of A at a time. Longer walks touch a new page of a
+registers, and goes down 32 rows of A at a time, or 12 once its part of C is past the
+L1 (f64 20x300x6 1.13x). Longer walks touch a new page of a
 wide C with every row, and f64 300x840x2 after a pause ran at half the speed. The tile is 8 vectors wide up to K 3, 4 at
 K 7 and 2 at K 14. Sums run along K in order as before.
 
@@ -1693,8 +1694,9 @@ mean. In the loops the order of the shapes was shuffled for every process:
 | 4 cores, 2 ms apart (30 shapes) | 1.12x | 1.07x |
 | 1 core in a loop, 2^4 to 2^20 | 1.27x | 1.23x |
 
-A few wide f64 products with 5-16 rows are slower on 4 cores: 11x971x3 0.89x, 16x374x6,
-14x700x9 and 5x1219x13 0.93x.
+A few f64 products of 9-14 wide rows are slower on 4 cores, where the columns are split:
+11x971x3 0.87x, 14x700x9 0.91x, 14x1096x7 0.95x. Other head starts for the caller and the
+older tiles under the same split did not change that.
 
 Right after a large call, products of 2-6 rows under about 150 ns read up to 45 ns slower
 in some builds and level in others. They run the same instructions as before there; what
