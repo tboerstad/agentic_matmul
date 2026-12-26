@@ -35,6 +35,7 @@ from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick,
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
 from matmul.f16rows import f16_rows_try
 from matmul.hilofew import f16_few_try
+from matmul.hiloring import f16_ring_now, f16_ring_run
 from matmul.hiloslices import f16_slices_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1724,6 +1725,8 @@ def matmul_dispatch[
         f16, M in 2..11          f16_rows_try  AVX-512 with B read in place: K split over
                                                the cores, or the columns
                                                (matmul/f16rows.mojo)
+        f16 + AMX-BF16, N to 32  f16_ring_run  many rows, A split one K step ahead of
+                                               the tile products (matmul/hiloring.mojo)
         f16, bf16, few columns   wide_dots_try  AVX-512: dot products along A's rows,
                                                rows or K split over the cores
                                                (matmul/widedots.mojo)
@@ -1896,6 +1899,22 @@ def _cascade[
                 rebind[Matrix[DType.bfloat16]](b),
             ):
                 return
+
+    # Set when a tile kernel was the pick and had to decline: the others are not asked.
+    var tiles_off = False
+    # f16 with 10 to 32 columns, A split one K step ahead of the tile products
+    # (matmul/hiloring.mojo). Ahead of the dot products from 10 or 11 columns.
+    comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
+        if n >= 10 and n <= 32 and m >= 22 and amx_bf16_usable() and f16_ring_now(m, n, k):
+            if f16_ring_run(
+                rebind[Matrix[DType.float16]](c),
+                rebind[Matrix[DType.float16]](a),
+                rebind[Matrix[DType.float16]](b),
+                physical_cores(),
+            ):
+                return
+            # An inf or a NaN.
+            tiles_off = True
 
     # f16 and bf16 with few columns: dot products along A's rows in whole
     # vectors (matmul/widedots.mojo). Unmeasured on parts with AMX-FP16.
@@ -2105,7 +2124,6 @@ def _cascade[
     # picks between the tile kernels and the AVX-512 routes below
     # (matmul/bf16pick.mojo). When the tile unit is asleep they have to earn
     # its wake-up back.
-    var tiles_off = False
     comptime if dtype == DType.bfloat16:
         if bf16_pick_range(m, n, k) and amx_usable[dtype]():
             var picked = bf16_pick(m, n, k)
@@ -2152,7 +2170,7 @@ def _cascade[
     # The estimate again, for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
     # is up. A call into a cold one asks the gates further down.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
-        if f16_pick_range(m, n, k) and (physical_cores() == 1 or pool_warm_peek()) and amx_bf16_usable():
+        if not tiles_off and f16_pick_range(m, n, k) and (physical_cores() == 1 or pool_warm_peek()) and amx_bf16_usable():
             if f16_pick_try(
                 rebind[Matrix[DType.float16]](c),
                 rebind[Matrix[DType.float16]](a),

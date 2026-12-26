@@ -17,6 +17,7 @@ from std.math import ceildiv
 from matmul.amx import amx_awake, amx_note_awake
 from matmul.cpu_cache import physical_cores
 from matmul.hilo import f16_hilo_gemm
+from matmul.hiloring import f16_ring_ok, f16_ring_run
 from matmul.hilofew import f16_few_gemm
 from matmul.matrix import Matrix
 
@@ -225,6 +226,8 @@ def f16_pick_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
     var done: Bool
     if pick.few:
         done = f16_few_gemm(c, a, b, pick.workers, k >= 8 * n)
+    elif f16_ring_ok(m, n, k, pick.workers):
+        done = f16_ring_run(c, a, b, pick.workers)
     else:
         done = f16_hilo_gemm(c, a, b, pick.workers)
     if done and m * n * k >= (1 << 19):
