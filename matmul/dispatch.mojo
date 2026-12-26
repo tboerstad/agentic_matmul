@@ -334,6 +334,7 @@ def _tiny_widened[
         serial_gemm[dtype, 6, 2](c, a, b)
 
 
+@always_inline
 def _tiny_split[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], mnk: Int) -> Bool:
