@@ -146,6 +146,7 @@ matmul/           the library (a Mojo package)
   colblock.mojo     shallow K over a big C, written in row order (f32, f64)
   smalltile.mojo    small f32/f64 products on even row blocks and column tiles
   dotrows.mojo      f32/f64 with 1-8 columns, dot products in whole vectors
+  widedots.mojo     f16/bf16 with 2 to 20 columns, dot products in whole vectors; splits the rows or K over the cores
   fewsums.mojo      f32/f64 with 1-4 rows and few columns, several sums per element
   shortk.mojo       f32/f64 with K up to 14, B held in registers
   walktile.mojo     register tiles that walk pointers through A and B
@@ -493,6 +494,7 @@ mojo -I . tests/test_rowstream.mojo      # row-order B stream vs naive, f32 and 
 mojo -I . tests/test_colblock.mojo       # row-order sweep over C vs naive, f32 and f64
 mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 and f64
 mojo -I . tests/test_dotrows.mojo       # dot products for 1-8 columns vs naive, f32 and f64
+mojo -I . tests/test_widedots.mojo      # the same for f16 and bf16, 1-32 columns
 mojo -I . tests/test_fewsums.mojo       # 1-4 rows by a few columns vs naive, f32 and f64
 mojo -I . tests/test_shortk.mojo        # K up to 14 vs naive, f32 and f64
 mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop

@@ -12,6 +12,7 @@ from matmul.amx import (
     amx_awake,
     amx_note_awake,
     _HAS_AMX_FP16_TARGET,
+    _HAS_AVX512_BF16,
     amx_bf16_gemm,
     amx_f16_hilo_gemm,
     f16_hilo_ok,
@@ -68,6 +69,7 @@ from matmul.rowstream import (
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
 from matmul.smalltile import _ptr, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
 from std.sys import CompilationTarget, num_physical_cores, simd_width_of, size_of
@@ -1611,6 +1613,9 @@ def matmul_dispatch[
         f16, M in 2..11          f16_rows_try  AVX-512 with B read in place: K split over
                                                the cores, or the columns
                                                (matmul/f16rows.mojo)
+        f16, bf16, few columns   wide_dots_try  AVX-512: dot products along A's rows,
+                                               rows or K split over the cores
+                                               (matmul/widedots.mojo)
         f16 + AMX-BF16, mid      f16_pick_try  2^13 to 2^21 on one core, 2^14 to 2^22
                                                on four while the pool is warm: the
                                                kernel with the shortest estimated
@@ -1756,6 +1761,15 @@ def _cascade[
     var m = a.rows
     var n = c.cols
     var k = a.cols
+
+    # f16 and bf16 with few columns: dot products along A's rows in whole
+    # vectors (matmul/widedots.mojo). Unmeasured on parts with AMX-FP16.
+    comptime if (
+        (dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET)
+        or (dtype == DType.bfloat16 and _HAS_AVX512_BF16)
+    ) and CompilationTarget.has_avx512f():
+        if n <= WIDE_DOT_TRY_N and wide_dots_try[dtype](c, a, b):
+            return
 
     # Matrix times vector: dot products along A's rows (matmul/rowdot.mojo).
     # Ahead of AMX, which pads b to a 16-column panel (4096x1x4096 bf16

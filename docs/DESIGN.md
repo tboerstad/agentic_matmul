@@ -1613,6 +1613,34 @@ shapes per type with M times K from 2^7 to 2^20:
 
 One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
 
+## f16 and bf16 with few columns: the same, widened on load
+
+An AMX tile or a vector along C's rows is 1/3 full with 5 columns, and the f16
+tile kernel first splits all of A into two bf16 halves, which with 5 products per
+element of A it hardly earns back (1072x5x937 on one core 350 us, here 98).
+matmul/widedots.mojo takes 16 elements of K per step in f16, widened to f32 as A
+is loaded, and 32 in bf16 with vdpbf16ps. B is turned into strips of up to 6
+columns, already in f32 for f16. The sums stay in f32 until the last K block.
+
+Each thread turns B for itself. With few rows that is most of the work, so up to
+about 2 * sqrt(K) rows the threads split K instead, each turns only its own part,
+and the caller adds up their sums (28x13x9765 f16: 42 us with the rows split, 24
+with K split, 29 before this kernel). Fetching the next tile's rows of A ahead gained up to
+1.2x on one core with an A past the L2.
+
+For bf16 the tiles stay ahead except with 2 or 3 columns, a few rows, or a deep K
+that no tile route threads. Emerald Rapids, separate processes in turns against
+main, random shapes that take this route, geometric mean of the best times:
+
+| | f16, 4 cores | f16, 1 core | bf16, 4 cores | bf16, 1 core |
+|---|---|---|---|---|
+| in a loop | 1.73x | 2.00x | 1.80x | 1.73x |
+| right after an f32 product | 1.66x | 2.01x | 2.02x | 1.79x |
+| 4 ms apart | 1.48x | 2.17x | 1.44x | 1.42x |
+
+Core counts other than 1 and 4, and f16 on parts with AMX-FP16, are unmeasured
+and keep the older routes.
+
 B's K blocks are 24 KB, and 64 KB when A is past 2.5 MB. With the short block a
 large A lost up to half its speed right after another call, since every block
 starts all of A's row streams again. A software prefetch of A and 4 rows per tile
