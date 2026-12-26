@@ -30,8 +30,8 @@ from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
-from matmul.bf16pick import PICK_AVX, bf16_pick, bf16_pick_gemm, bf16_pick_range
-from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
+from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
+from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1593,13 +1593,14 @@ def matmul_dispatch[
                                                estimated time (matmul/bf16pick.mojo)
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
-        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16 or a
-                                               large C (`amx_shape_ok`,
+        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16, or from
+                                               5 with a large C (`amx_shape_ok`,
                                                `bf16_short_sweep_ok`); while the
                                                pool is warm bf16_rows_gemm for N <= 400,
                                                K 48-248 (`bf16_rows_ok`),
-                                               and loops of products up to 2^21
-                                               thread (`bf16_loop_gemm`)
+                                               loops of products up to 2^21
+                                               thread (`bf16_loop_gemm`), and on 4
+                                               cores 2^20 to 2^22 do (`bf16_four_try`)
         bf16 + AMX, mid          bf16_rows_gemm  on one thread, K from 8
                                                (`bf16_small_ok`, `bf16_short_ok`)
         f16 + AMX-BF16, mid      f16_pick_try  2^13 to 2^21 on one core, 2^14 to 2^22
@@ -1969,6 +1970,14 @@ def _cascade[
                     amx_note_awake()
                 return
             tiles_off = True
+        elif bf16_four_range(m, n, k) and pool_warm_peek() and amx_usable[dtype]():
+            # From 2^20 to 2^22 on four threads, while the pool is up.
+            if bf16_four_try(
+                rebind[Matrix[DType.bfloat16]](c),
+                rebind[Matrix[DType.bfloat16]](a),
+                rebind[Matrix[DType.bfloat16]](b),
+            ):
+                return
     # The same for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
     # is up. A call into a cold one asks the gates further down.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
@@ -2160,7 +2169,7 @@ def _cascade[
                 var short = bf16_short_ok(m, n, k)
                 var sweep = bf16_short_sweep_ok(m, n, k)
                 if sweep and m * n * k >= (1 << 20):
-                    tiles = amx_usable[dtype]()
+                    tiles = amx_usable[dtype]() and (bf16_sweep_cold_ok(m, n, k) or amx_awake(m, n, k))
                 elif short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
                     # AVX-512 threads these, so only a loop on all cores beats it.
                     if amx_usable[dtype]() and bf16_loop_gemm(

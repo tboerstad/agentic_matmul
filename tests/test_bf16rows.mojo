@@ -159,6 +159,23 @@ def main() raises:
     check_loop(90, 800, 13)
     check_loop(400, 460, 12)
     check_loop(40, 600, 9)
+    # 2^20 to 2^22 on four threads (`bf16_four_try`): the row split and the
+    # sweep, ragged, on whole tiles of N, and with N under 17.
+    check_loop(449, 523, 10)
+    check_loop(747, 288, 12)
+    check_loop(66, 480, 108)
+    check_loop(71, 1286, 36)
+    check_loop(612, 6, 597)
+    check_loop(682, 32, 133)
+    check_loop(235, 168, 100)
+    # The sweep split by rows at a short K (`_amx_split_m_short`).
+    check_loop(232, 864, 16)
+    check_loop(390, 1088, 30)
+    check_loop(134, 1376, 17)
+    # K 5 to 7 on tiles (`_bf16_shallow_ok`).
+    check_loop(904, 1031, 7)
+    check_loop(1900, 416, 6)
+    check_loop(1100, 800, 5)
     # 17 to 42 rows on the few-row kernel (`_idle_threads`).
     check_loop(21, 1264, 101)
     check_loop(30, 118, 740)
