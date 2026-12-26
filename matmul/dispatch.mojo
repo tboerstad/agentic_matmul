@@ -48,6 +48,7 @@ from matmul.packed import (
     packed_gemm,
     packed_ksplit_gemm,
 )
+from matmul.fewsums import few_sums_gemm, few_sums_ok
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.colblock import row_order_gemm, row_order_ok
 from matmul.packtile import (
@@ -1554,6 +1555,8 @@ def matmul_dispatch[
                                                N >= 128, M*N*K >= 2^23)
         N in 1..8, K from 8-80   dot_rows_gemm  f32/f64 on AVX-512: dot products in
                                                whole vectors (`dot_rows_ok`)
+        M in 1..4, few vectors   few_sums_gemm  f32/f64 on AVX-512, under 2^15 or on one
+                                               core: several sums per element
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
         M == 1                   decode_gemv   j-parallel GEMV, streams B once
         M in 2..128, big B       row_stream_gemm  f32/f64 on AVX-512: B read in
@@ -1629,6 +1632,18 @@ def matmul_dispatch[
         # As in the first rule of `_cascade`.
         if n == 1 and m > 1 and k >= 32:
             rowdot_gemm(c, a, b)
+            return
+        # Up to 4 rows by a few vectors of columns: several sums per element of C
+        # (matmul/fewsums.mojo). Larger ones go on to the splits of K and N,
+        # which one core has no use for.
+        if few_sums_ok[dtype](m, n, k) and (
+            m * n * k < (1 << 15 if m >= 2 else 3 << 13)
+            or (
+                n * k * size_of[Scalar[dtype]]() <= (1 << 22 if m == 1 else 1 << 20)
+                and physical_cores() == 1
+            )
+        ):
+            few_sums_gemm(c, a, b)
             return
         # Straight to a serial kernel. One row from 3 * 2^13 multiply-adds is
         # left to gemv.mojo. Wider f32 shapes that run on AMX tiles under FAST
