@@ -859,6 +859,31 @@ def _amx_thin_m(m: Int, n: Int, k: Int) -> Bool:
     return m <= 32 or (n * 2) % 4096 == 0
 
 
+@no_inline
+def _amx_split_m_short[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
+    """Whether a bf16 product (or f32 under Precision.FAST) of 5 to 15 row
+    blocks splits M at a short K where `_amx_split_m` keeps to the N split. The
+    reason is the one given there for three blocks per worker: with C past about
+    180 KB (256 KB from K = 25), four cores that store into the same pages of C
+    run at half speed. `dtype` is the storage of the operands.
+
+    Emerald Rapids, 4 cores, separate processes, against the N split: 26 random
+    shapes 1.0-1.8x in loops (geometric mean 1.3x), 1.0-2.5x right after an f32
+    300^3 call (1.4x), 1.0-2.3x over a prepacked B (1.46x). Out: K = 64
+    (256x512x64 0.89x), a wide N over few rows (160x2048x24 0.95x, 160x1408x32
+    0.84x), and f32 on a wide N or past K 32 (134x1376x16 0.76x, 220x960x48
+    0.77x)."""
+    if dtype != DType.bfloat16 and dtype != DType.float32:
+        return False
+    if workers != 4 or n % 32 != 0 or m <= 128 or m > 480 or k > 48:
+        return False
+    if m * n * 2 < ((180 << 10) if k <= 24 else (256 << 10)):
+        return False
+    if dtype == DType.float32:
+        return k <= 32 and n <= 1100
+    return n <= (1500 if k <= 24 or m >= 224 else 1100) or m >= 352
+
+
 @always_inline
 def _amx_split_m[dtype: DType](m: Int, n: Int, k: Int, workers: Int) -> Bool:
     """Whether the workers split M instead of N. Splitting N puts the
@@ -3163,7 +3188,9 @@ def _amx_bf16_gemm_geo_impl[
     var num_workers = workers_req
     if num_workers <= 0:
         num_workers = _amx_workers[TDT](m, n, k)
-    var split_m = num_workers > 1 and _amx_split_m[TDT](m, n, k, num_workers)
+    var split_m = num_workers > 1 and (
+        _amx_split_m[TDT](m, n, k, num_workers) or _amx_split_m_short[dtype](m, n, k, num_workers)
+    )
     # The K split: `ks` slices, each swept by `parts` workers.
     var ks = 0
     comptime if TDT == dtype:

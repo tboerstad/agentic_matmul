@@ -30,7 +30,7 @@ from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
-from matmul.bf16pick import PICK_AVX, bf16_pick, bf16_pick_gemm, bf16_pick_range
+from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
@@ -1541,8 +1541,9 @@ def matmul_dispatch[
                                                `bf16_short_sweep_ok`); while the
                                                pool is warm bf16_rows_gemm for N <= 400,
                                                K 48-248 (`bf16_rows_ok`),
-                                               and loops of products up to 2^21
-                                               thread (`bf16_loop_gemm`)
+                                               loops of products up to 2^21
+                                               thread (`bf16_loop_gemm`), and on 4
+                                               cores 2^20 to 2^22 do (`bf16_four_try`)
         bf16 + AMX, mid          bf16_rows_gemm  on one thread, K from 8
                                                (`bf16_small_ok`, `bf16_short_ok`)
         f16 + AMX-BF16, mid      f16_pick_try  2^13 to 2^21 on one core, 2^14 to 2^22
@@ -1893,6 +1894,14 @@ def _cascade[
                     amx_note_awake()
                 return
             tiles_off = True
+        elif bf16_four_range(m, n, k) and pool_warm_peek() and amx_usable[dtype]():
+            # From 2^20 to 2^22 on four threads, while the pool is up.
+            if bf16_four_try(
+                rebind[Matrix[DType.bfloat16]](c),
+                rebind[Matrix[DType.bfloat16]](a),
+                rebind[Matrix[DType.bfloat16]](b),
+            ):
+                return
     # The same for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
     # is up. A call into a cold one asks the gates further down.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
