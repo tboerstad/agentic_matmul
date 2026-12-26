@@ -172,6 +172,10 @@ def main() raises:
     check_loop(232, 864, 16)
     check_loop(390, 1088, 30)
     check_loop(134, 1376, 17)
+    # K 5 to 7 on tiles (`_bf16_shallow_ok`).
+    check_loop(904, 1031, 7)
+    check_loop(1900, 416, 6)
+    check_loop(1100, 800, 5)
     # 17 to 42 rows on the few-row kernel (`_idle_threads`).
     check_loop(21, 1264, 101)
     check_loop(30, 118, 740)

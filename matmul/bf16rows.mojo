@@ -547,10 +547,51 @@ def bf16_short_ok(m: Int, n: Int, k: Int) -> Bool:
     return m * n * k >= 20000 + 1000 * (ceildiv(m, 16) * ceildiv(n, 16))
 
 
+def _bf16_shallow_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The products with K from 5 to 7 that run faster on the tiles than on
+    AVX-512, although at least three quarters of each A tile are zeros: past
+    2^20 multiply-adds on one core and from 2^22 on two to four.
+
+    Emerald Rapids, separate processes, against AVX-512, in loops: 58 random
+    shapes to 2^27 on four cores 1.1-1.6x (K 7 1.1-1.6x, K 5 1.1-1.25x), 40 on
+    one core 0.95-2.0x (geometric mean 1.4x). Below those sizes, and with fewer
+    rows or columns (152x6510x5 0.83x, 14239x51x6 0.91x; on one core 52x8640x6
+    0.82x), AVX-512 leads or is level, and also with a very wide N
+    (2000x20000x5 0.77x, 1200x24000x7 0.91x; on one core 1000x20000x5 0.77x,
+    250x15000x6 0.93x). K 4 gains 1.0-1.2x at best and stays there."""
+    if k < 5 or k > 7 or n > (14000 if k == 7 else 10500):
+        return False
+    var work = m * n * k
+    var cores = physical_cores()
+    if cores == 1:
+        return work > (1 << 20) and m >= 64 and n >= 12
+    return cores <= 4 and work >= (1 << 22) and n >= 64 and m >= (200 if k >= 6 else 256)
+
+
+def bf16_sweep_cold_ok(m: Int, n: Int, k: Int) -> Bool:
+    """Whether a product of `bf16_short_sweep_ok` from 2^20 multiply-adds up
+    earns back the wake-up of a sleeping tile unit in one call.
+
+    From K = 8 it does. With K from 5 to 7 and calls 4 ms apart, fewer rows lose
+    to AVX-512 (211x6915x6 0.62x, 520x6000x6 0.77x; on one core 85x5012x6 0.65x,
+    760x900x7 0.72x) and more rows still win (1359x10310x6 1.11x, 2020x3487x7
+    1.35x; on one core 1007x2258x7 1.29x, 3859x64x6 1.29x)."""
+    if k >= 8:
+        return True
+    if physical_cores() == 1:
+        if m < 750:
+            # Calls this long never look awake to `amx_awake`: 200x12000x7
+            # and 700x4000x7 1.5x in loops, 300x6000x5 0.93x 4 ms apart.
+            return m >= 200 and m * n * k >= (3 << 22)
+        return m * n * k >= (3 << 21) or n <= 64
+    return m >= 900
+
+
 def bf16_short_sweep_ok(m: Int, n: Int, k: Int) -> Bool:
-    """The products with K from 8 to 15 and a C smaller than `amx_shape_ok` asks
-    for, that the main sweep (`amx_bf16_gemm`) still runs faster than AVX-512
-    and than `bf16_rows_gemm`. Under 2^20 the caller also asks whether the tile
+    """The products with K from 5 to 7 of `_bf16_shallow_ok`, and those with K
+    from 8 to 15 and a C smaller than `amx_shape_ok` asks for, that the main
+    sweep (`amx_bf16_gemm`) still runs faster than AVX-512 and than
+    `bf16_rows_gemm`. Under 2^20 the caller also asks whether the tile
     unit is awake (90x700x9 0.83x when calls are 60 ms apart).
 
     Emerald Rapids, one core, 25 random shapes with 20000 elements of C and
@@ -564,7 +605,9 @@ def bf16_short_sweep_ok(m: Int, n: Int, k: Int) -> Bool:
     (382x467x13 1.8x, 1235x225x11 1.3x) and 1.0-2.2x with calls 60 ms apart
     (16 shapes, geometric mean 1.6x), also where it stays on one thread. More
     than four cores are unmeasured."""
-    if k < 8 or k > 15 or m < 17 or n < 32 or m * n < 20000 or amx_shape_ok(m, n, k):
+    if k < 8:
+        return _bf16_shallow_ok(m, n, k)
+    if k > 15 or m < 17 or n < 32 or m * n < 20000 or amx_shape_ok(m, n, k):
         return False
     var work = m * n * k
     if work >= (1 << 19) and physical_cores() > 1:
@@ -580,7 +623,12 @@ def bf16_small_ok(m: Int, n: Int, k: Int) -> Bool:
     (241x206x28 0.82x, 93x382x27 0.84x, 201x127x32 0.87x), few rows with a
     longer K and N (18x156x132 0.83x, 19x84x115 0.87x), and from 2^19 a narrow
     N or a longer K (562x13x218 0.91x, 739x29x197 0.87x), from 2^20 also 33 to
-    48 columns (512x36x96 0.87x, 470x43x96 0.77x)."""
+    48 columns (512x36x96 0.87x, 470x43x96 0.77x).
+
+    K 5 to 7 (`_bf16_shallow_ok`) takes it on one core while C has under 2^20
+    elements (2249x256x7 1.15x, 881x448x7 1.11x of the main sweep)."""
+    if k < 8:
+        return physical_cores() == 1 and m >= 64 and n >= 32 and m * n < (1 << 20) and _bf16_shallow_ok(m, n, k)
     if k < 16:
         return bf16_short_ok(m, n, k) and not bf16_short_sweep_ok(m, n, k)
     if m < 17 or n > 420:

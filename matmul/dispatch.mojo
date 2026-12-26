@@ -31,7 +31,7 @@ from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_few_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
-from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok
+from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1537,8 +1537,8 @@ def matmul_dispatch[
                                                estimated time (matmul/bf16pick.mojo)
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
-        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16 or a
-                                               large C (`amx_shape_ok`,
+        bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16, or from
+                                               5 with a large C (`amx_shape_ok`,
                                                `bf16_short_sweep_ok`); while the
                                                pool is warm bf16_rows_gemm for N <= 400,
                                                K 48-248 (`bf16_rows_ok`),
@@ -2108,7 +2108,7 @@ def _cascade[
                 var short = bf16_short_ok(m, n, k)
                 var sweep = bf16_short_sweep_ok(m, n, k)
                 if sweep and m * n * k >= (1 << 20):
-                    tiles = amx_usable[dtype]()
+                    tiles = amx_usable[dtype]() and (bf16_sweep_cold_ok(m, n, k) or amx_awake(m, n, k))
                 elif short and m * n * k >= (1 << 19) and num_physical_cores() > 1:
                     # AVX-512 threads these, so only a loop on all cores beats it.
                     if amx_usable[dtype]() and bf16_loop_gemm(
