@@ -32,6 +32,7 @@ from matmul.bf16few import bf16_few_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
+from matmul.f16rows import f16_rows_try
 from matmul.hilofew import f16_few_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
@@ -1547,6 +1548,9 @@ def matmul_dispatch[
                                                cores 2^20 to 2^22 do (`bf16_four_try`)
         bf16 + AMX, mid          bf16_rows_gemm  on one thread, K from 8
                                                (`bf16_small_ok`, `bf16_short_ok`)
+        f16, M in 2..11          f16_rows_try  AVX-512 with B read in place: K split over
+                                               the cores, or the columns
+                                               (matmul/f16rows.mojo)
         f16 + AMX-BF16, mid      f16_pick_try  2^13 to 2^21 on one core, 2^14 to 2^22
                                                on four while the pool is warm: the
                                                kernel with the shortest estimated
@@ -1917,7 +1921,16 @@ def _cascade[
                 rebind[Matrix[DType.bfloat16]](b),
             ):
                 return
-    # The same for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
+    # f16 with 2 to 11 rows, B read in place (matmul/f16rows.mojo). Unmeasured
+    # on parts with AMX-FP16.
+    comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
+        if f16_rows_try(
+            rebind[Matrix[DType.float16]](c),
+            rebind[Matrix[DType.float16]](a),
+            rebind[Matrix[DType.float16]](b),
+        ):
+            return
+    # The estimate again, for f16 on the bf16 tiles (matmul/f16pick.mojo), while the pool
     # is up. A call into a cold one asks the gates further down.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
         if f16_pick_range(m, n, k) and (physical_cores() == 1 or pool_warm_peek()) and amx_bf16_usable():
