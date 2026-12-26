@@ -1748,8 +1748,17 @@ times K + 6, takes longer once a core's part of C leaves the L1, so the share fa
 The split pays from about 1.4 us of work on one core. A sleeping pool is woken on the
 second call in a row from about 3 us of work, and below that only in a longer loop.
 
-Kept on the older routes: the few rows that `short_k_ok` leaves out, C over 1 MB on
-one core, and on 4 cores products of 2^19 units and more.
+Kept on the older routes: the few rows that `short_k_ok` leaves out, and C over 1 MB on
+one core. On 4 cores, products of 2^19 units and more use these bands where N is narrow,
+and for an f32 K of 5 to 7 (`_short_k_large_ok`). f32 3000x300x7 ran at 80 GFLOPS, since the
+no-pack rule for a shallow K started at 8 and the routes below split C into too few
+pieces. That rule now starts at 5. Over 60 new random shapes per dtype in this range the
+two changes read, against main, f32 1.31x in a loop, 1.41x right after a large product and
+1.25x after a pause, and f64 1.28x, 1.34x and 1.27x. In one process the bands also looked
+1.2x ahead on wide N at other K. Separate processes read level or behind there (f64 0.97x),
+so those stay out. The bands are static, and with another program on one of the cores they
+still read 1.27x (f32) and 1.44x (f64) over 40 of the shapes. On one core the no-pack rule
+from K 5 reads 1.02x.
 
 Granite Rapids VM, separate processes against main, 60 random shapes per cell, geometric
 mean. In the loops the order of the shapes was shuffled for every process:
