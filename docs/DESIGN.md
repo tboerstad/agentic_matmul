@@ -1622,6 +1622,22 @@ Handing those calls out in 16 pieces read the same as in 4. f32 with 14 columns
 gains only on some sizes of A, and under FAST the AMX tiles are up to 1.9x faster
 from 9 columns.
 
+### Few rows and a deep K: K split over the cores
+
+With the rows split, each core turns all of B, which with 16 rows by 6 columns on 4
+cores is most of its work: f64 16x6x2468 ran at 114 GFLOPS, a third of what the
+cores can do. `dot_ksplit_gemm` gives each core a piece of K for all rows. It turns
+only that piece, sums into its own copy of C, and the caller adds the copies up.
+The number of pieces follows from the core count and the pieces are added in order,
+also when one core does them all, so a result never depends on which helpers are awake.
+
+It takes over from about 3200 FMAs in f32 and 5800 in f64, with K at least 60 times
+the rows (`_ksplit_fits`). On a 4-core Granite Rapids VM, 60 random shapes per type
+against main in separate processes: 1.60x (f32) and 1.43x (f64) in a loop, and with a
+pause of 2 ms before each call 1.20x and 1.04x (40 shapes). With C's rows nearly full
+vectors (f32 from 9 columns, f64 from 7) the older split of K is ahead on a deep K,
+up to 1.4x with 2 to 11 rows, and keeps those.
+
 ## f16 and bf16 with few columns: the same, widened on load
 
 An AMX tile or a vector along C's rows is 1/3 full with 5 columns, and the f16

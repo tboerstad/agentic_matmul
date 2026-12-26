@@ -26,7 +26,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.dotrows import dot_rows_gemm, dot_rows_ok, dot_rows_work
+from matmul.dotrows import dot_ksplit_gemm, dot_ksplit_ok, dot_rows_gemm, dot_rows_ok, dot_rows_work
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_bands_try, bf16_few_try
@@ -551,13 +551,24 @@ def _tiles_beat_dots[
     return False
 
 
+@always_inline
+def _dots_may_split(work: Int, cores: Int) -> Bool:
+    """Whether dot products of this size use all cores now: from 2^17 FMAs
+    always, from 2^14 also in a loop of calls that let the helpers fall asleep,
+    and below that while the pool is up."""
+    if work >= (1 << 17):
+        return True
+    if work >= (1 << 14):
+        return pool_is_warm()
+    return pool_ready(cores) or loop_under_way()
+
+
 @no_inline
 def _dot_rows[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """`dot_rows_gemm` on one core or on all: from 5800 FMAs (about 1 us) on 4
-    cores while the pool is up, from 2^14 also in a loop of calls that let the
-    helpers fall asleep, and from 2^17 always."""
+    """`dot_rows_gemm` on one core or, from 5800 FMAs (about 1 us) on 4 cores,
+    on all."""
     var cores = physical_cores()
     var work = dot_rows_work[dtype](a.rows, c.cols, a.cols)
     if cores == 1 or work * 4 < 5800 * cores:
@@ -565,13 +576,24 @@ def _dot_rows[
     elif work >= (1 << 17):
         dot_rows_gemm(c, a, b, cores)
     else:
-        var up = (
-            pool_is_warm() if work >= (1 << 14)
-            else pool_ready(cores) or loop_under_way()
-        )
+        var up = _dots_may_split(work, cores)
         var alone = sole_begin()
         dot_rows_gemm(c, a, b, cores if up and alone and pool_free() else 1)
         sole_end()
+
+
+@no_inline
+def _dot_ksplit[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """`dot_ksplit_gemm` with a piece of K per core, also where one core does
+    them all, so that the result is the same."""
+    var cores = physical_cores()
+    var work = dot_rows_work[dtype](a.rows, c.cols, a.cols)
+    var up = _dots_may_split(work, cores)
+    var alone = sole_begin()
+    dot_ksplit_gemm(c, a, b, cores, up and ((alone and pool_free()) or work >= (1 << 17)))
+    sole_end()
 
 
 @always_inline
@@ -1715,7 +1737,9 @@ def matmul_dispatch[
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
         N in 1..13, K from 8-400 dot_rows_gemm  f32/f64 on AVX-512: dot products in
-                                               whole vectors (`dot_rows_ok`)
+                                               whole vectors (`dot_rows_ok`); with
+                                               few rows for their K, K is split
+                                               over the cores (`dot_ksplit_ok`)
         M in 1..4, few vectors   few_sums_gemm  f32/f64 on AVX-512, under 2^15 or on one
                                                core: several sums per element
         M == 1, on one core      one_row_gemm   f32/f64 on AVX-512, also under 3 * 2^13:
@@ -1794,6 +1818,9 @@ def matmul_dispatch[
         # Up to 13 columns: dot products along A's rows, in whole vectors
         # (matmul/dotrows.mojo). Under FAST f32 the AMX tiles win from 9 columns
         # (3459x12x209 1.8x); up to 8 they read 2.3x slower on 70 random shapes.
+        if dot_ksplit_ok[dtype](m, n, k) and not _tiles_beat_dots[dtype, precision](m, n, k):
+            _dot_ksplit[dtype](c, a, b)
+            return
         if dot_rows_ok[dtype](m, n, k) and not _tiles_beat_dots[dtype, precision](m, n, k):
             _dot_rows[dtype](c, a, b)
             return

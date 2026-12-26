@@ -189,6 +189,47 @@ def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
 
 
 @always_inline
+def dot_ksplit_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`_ksplit_fits`, after the comparison that most products fail."""
+    return k >= 800 and n <= dot_max_n[dtype]() and _ksplit_fits[dtype](m, n, k)
+
+
+@no_inline
+def _ksplit_fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """Whether `dot_ksplit_gemm` over all cores beats the other routes: few rows
+    for their K, so that a split of the rows would have each core turn all of B
+    for little work. Grids over 1 to 100 rows and K of 100 to 80000 on a 4-core
+    Granite Rapids VM: 1.3-3x."""
+    var cores = physical_cores()
+    if m < 1 or n < 1 or m * n > KSPLIT_MAX_C or k < 60 * m or cores == 1:
+        return False
+    # More cores than pieces, and rows enough to keep them all busy.
+    if cores > KSPLIT_MAX_PIECES and m >= 2 * cores:
+        return False
+    comptime F32 = dtype == DType.float32
+    # One column isn't turned, so there a split of the rows does as well.
+    if n == 1 and (m > 16 or k < (8192 if F32 else 16384)):
+        return False
+    # With C's rows most of a vector the older split of K, whose tiles take up
+    # to 8 rows, is ahead past these K (f32 5x13x24000 0.75x, f64 5x8x12000
+    # 0.70x), and with more rows once A and B are far past the L2.
+    var few = 2 <= m < 12
+    comptime if F32:
+        if n >= 10 and k >= (2800 if few else 30000):
+            return False
+        if n == 9 and few and k >= 10000:
+            return False
+    else:
+        if n == 8 and k >= (2400 if few else 13000):
+            return False
+        if n == 7 and k >= (6000 if few else 30000):
+            return False
+    # The work that pays for a fork on 4 cores, and as much per piece on more.
+    var least = 3200 if F32 else 5800
+    return dot_rows_work[dtype](m, n, k) * 4 >= least * max(4, min(cores, KSPLIT_MAX_PIECES))
+
+
+@always_inline
 def dot_rows_work[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """The size of a product in FMAs, with 4 more per element of C for its
     sum."""
@@ -393,60 +434,138 @@ def _turn[
         s += W
 
 
+@always_inline
+def _dot_part[
+    dtype: DType
+](
+    c: WalkPtr[dtype], a: WalkPtr[dtype], b: WalkPtr[dtype],
+    m: Int, n: Int, k: Int, depth: Int, kc: Int,
+):
+    """C = A * B on `m` rows and `depth` steps of K, in K blocks of `kc`. A's
+    rows lie `k` apart. B is turned block by block, on this thread's stack: a
+    block is at most 65 KB, and memory that another core wrote last took
+    longer."""
+    comptime W = simd_width_of[dtype]()
+    comptime MAX_N = dot_max_n[dtype]()
+    # A K block can be a step longer than `_B_BYTES_BIG` allows.
+    comptime ROOM = _B_BYTES_BIG // size_of[Scalar[dtype]]() + DOT_MAX_N * 2 * W
+    var dst = WalkPtr[dtype](
+        unsafe_from_address=Int(
+            stack_allocation[ROOM, Scalar[dtype], alignment=64]()
+        )
+    )
+    for p in range(0, depth, kc):
+        var now = min(kc, depth - p)
+        var src = b + p * n
+        # One column is in place already.
+        if n == 1:
+            dst = src
+        elif n == 2:
+            _turn[dtype, 2](src, n, now, dst)
+        elif n <= 4:
+            _turn[dtype, 4](src, n, now, dst)
+        elif n <= 8:
+            _turn[dtype, 8](src, n, now, dst)
+        else:
+            comptime if W >= 16:
+                _turn[dtype, 16](src, n, now, dst)
+        comptime for nc in range(1, MAX_N + 1):
+            if n == nc:
+                _dot_band[dtype, nc](c, n, a + p, k, dst, now, m, p > 0)
+
+
+def _block_steps[dtype: DType](m: Int, n: Int, k: Int, depth: Int) -> Int:
+    """The K block for `depth` steps of an M x N x K product: even blocks, in
+    whole double steps."""
+    comptime STEP = 2 * simd_width_of[dtype]()
+    comptime ELEM = size_of[Scalar[dtype]]()
+    var most = _B_BYTES_BIG if m * k * ELEM > _BIG_A else _B_BYTES
+    var blocks = ceildiv(depth, most // (ELEM * n * STEP) * STEP)
+    return ceildiv(ceildiv(depth, blocks), STEP) * STEP
+
+
 def dot_rows_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], workers: Int):
     """C = A * B for N up to `dot_max_n`, the rows split evenly over `workers`.
-    Each turns B for itself, on its own stack: a K block of it is at most 65 KB,
-    and memory that another core wrote last took longer. The result doesn't
-    depend on `workers`."""
-    comptime W = simd_width_of[dtype]()
-    comptime MAX_N = dot_max_n[dtype]()
-    comptime ELEM = size_of[Scalar[dtype]]()
+    Each turns B for itself. The result doesn't depend on `workers`."""
     var m = a.rows
     var n = c.cols
     var k = a.cols
     var cp = _ptr(c)
     var ap = _ptr(a)
     var bp = _ptr(b)
-    # Even K blocks, in whole steps.
-    var most = _B_BYTES_BIG if m * k * ELEM > _BIG_A else _B_BYTES
-    var blocks = ceildiv(k, most // (ELEM * n * 2 * W) * (2 * W))
-    var kc = ceildiv(ceildiv(k, blocks), 2 * W) * (2 * W)
+    var kc = _block_steps[dtype](m, n, k, k)
     var nw = max(1, min(workers, m))
 
     def work(w: Int) {imm cp, imm ap, imm bp, imm m, imm n, imm k, imm kc, imm nw}:
         var i = m * w // nw
         var rows = m * (w + 1) // nw - i
-        # A K block can be a step longer than `most` allows.
-        comptime ROOM = _B_BYTES_BIG // ELEM + DOT_MAX_N * 2 * W
-        var dst = WalkPtr[dtype](
-            unsafe_from_address=Int(
-                stack_allocation[ROOM, Scalar[dtype], alignment=64]()
-            )
-        )
-        for p in range(0, k, kc):
-            var depth = min(kc, k - p)
-            var src = bp + p * n
-            # One column is in place already.
-            if n == 1:
-                dst = src
-            elif n == 2:
-                _turn[dtype, 2](src, n, depth, dst)
-            elif n <= 4:
-                _turn[dtype, 4](src, n, depth, dst)
-            elif n <= 8:
-                _turn[dtype, 8](src, n, depth, dst)
-            else:
-                comptime if W >= 16:
-                    _turn[dtype, 16](src, n, depth, dst)
-            comptime for nc in range(1, MAX_N + 1):
-                if n == nc:
-                    _dot_band[dtype, nc](
-                        cp + i * n, n, ap + i * k + p, k, dst, depth, rows, p > 0
-                    )
+        _dot_part[dtype](cp + i * n, ap + i * k, bp, rows, n, k, k, kc)
 
     if nw == 1:
         work(0)
     else:
         fork_join(work, nw)
+
+
+# The most elements of C for `dot_ksplit_gemm`, and the most pieces of K.
+comptime KSPLIT_MAX_C = 1024
+comptime KSPLIT_MAX_PIECES = 16
+
+
+def dot_ksplit_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], pieces: Int, threads: Bool):
+    """C = A * B for N up to `dot_max_n` and a C of up to `KSPLIT_MAX_C`
+    elements and K >= 1, split into `pieces`: each has its own sum of C, and the caller
+    adds these up in order. So each core turns only its piece of B. The result
+    depends on `pieces` and is the same with and without `threads`."""
+    comptime STEP = 2 * simd_width_of[dtype]()
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var cp = _ptr(c)
+    var ap = _ptr(a)
+    var bp = _ptr(b)
+    var steps = ceildiv(k, STEP)
+    var parts = max(1, min(pieces, min(steps, KSPLIT_MAX_PIECES)))
+    var kc = _block_steps[dtype](m, n, k, ceildiv(steps, parts) * STEP)
+    # A cache line between two sums at least.
+    var room = (m * n + 31) // 16 * 16
+    var sums = WalkPtr[dtype](
+        unsafe_from_address=Int(
+            stack_allocation[
+                (KSPLIT_MAX_PIECES - 1) * (KSPLIT_MAX_C + 32), Scalar[dtype], alignment=64
+            ]()
+        )
+    )
+
+    def work(w: Int) {
+        imm cp, imm ap, imm bp, imm m, imm n, imm k, imm kc, imm steps, imm parts,
+        imm sums, imm room,
+    }:
+        var p = steps * w // parts * STEP
+        var depth = min(k, steps * (w + 1) // parts * STEP) - p
+        _dot_part[dtype](
+            cp if w == 0 else sums + (w - 1) * room, ap + p, bp + p * n, m, n, k, depth, kc
+        )
+
+    if threads and parts > 1:
+        fork_join(work, parts)
+    else:
+        for w in range(parts):
+            work(w)
+    comptime W = simd_width_of[dtype]()
+    var size = m * n
+    for w in range(parts - 1):
+        var from_ = sums + w * room
+        var i = 0
+        while i + W <= size:
+            (cp + i).unsafe_store(
+                (cp + i).unsafe_load[width=W]() + (from_ + i).unsafe_load[width=W]()
+            )
+            i += W
+        while i < size:
+            cp[unsafe_offset=i] += from_[unsafe_offset=i]
+            i += 1

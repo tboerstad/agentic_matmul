@@ -3,8 +3,9 @@ product, the same bits from any number of workers. Run from the repo root:
 mojo -I . tests/test_dotrows.mojo"""
 
 from matmul import Matrix, matmul_dispatch
-from matmul.dotrows import dot_max_n, dot_rows_gemm, dot_rows_ok
+from matmul.dotrows import KSPLIT_MAX_C, dot_ksplit_gemm, dot_ksplit_ok, dot_max_n, dot_rows_gemm, dot_rows_ok
 from std.sys import simd_width_of
+from std.time import sleep
 
 
 def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
@@ -45,6 +46,32 @@ def check[dtype: DType](m: Int, n: Int, k: Int) raises -> Int:
     return 1 if ours else 0
 
 
+def check_ksplit[dtype: DType](m: Int, n: Int, k: Int, pieces: Int) raises -> Int:
+    """K in pieces, with and without helpers, against the kernel without."""
+    var a = Matrix[dtype](m, k)
+    var b = Matrix[dtype](k, n)
+    fill(a, m + 1)
+    fill(b, n + k)
+    var want = Matrix[dtype](m, n)
+    var alone = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+    var helped = Matrix[dtype](m, n, fill=Scalar[dtype](-1e30))
+    var routed = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
+    dot_rows_gemm(want, a, b, 1)
+    dot_ksplit_gemm(alone, a, b, pieces, False)
+    dot_ksplit_gemm(helped, a, b, pieces, True)
+    matmul_dispatch(routed, a, b)
+    var tol = Float64(k + 4) * (1e-15 if dtype == DType.float64 else 5e-7)
+    for i in range(m * n):
+        var x = Float64(want.data[i])
+        if abs(Float64(alone.data[i]) - x) > tol or abs(Float64(routed.data[i]) - x) > tol:
+            print("  M=", m, "N=", n, "K=", k, "pieces", pieces, "at", i, alone.data[i], x)
+            raise Error("wrong value")
+        if alone.data[i] != helped.data[i]:
+            print("  M=", m, "N=", n, "K=", k, "pieces", pieces, "at", i)
+            raise Error("helpers change the result")
+    return 1 if dot_ksplit_ok[dtype](m, n, k) else 0
+
+
 def special[dtype: DType]() raises:
     """Inf and NaN stay in their own row and column, also in the masked end."""
     var inf = Scalar[dtype](1) / Scalar[dtype](0)
@@ -68,6 +95,23 @@ def special[dtype: DType]() raises:
                     raise Error("Inf or NaN went astray")
 
 
+def same_bits[dtype: DType](m: Int, n: Int, k: Int) raises:
+    var a = Matrix[dtype](m, k)
+    var b = Matrix[dtype](k, n)
+    fill(a, m + 1)
+    fill(b, n + k)
+    var first = Matrix[dtype](m, n)
+    var c = Matrix[dtype](m, n)
+    sleep(0.002)
+    matmul_dispatch(first, a, b)
+    for _ in range(400):
+        matmul_dispatch(c, a, b)
+    for i in range(m * n):
+        if c.data[i] != first.data[i]:
+            print("  M=", m, "N=", n, "K=", k, "at", i)
+            raise Error("a loop of calls changes the result")
+
+
 def run[dtype: DType]() raises:
     var taken = 0
     # Every K up to three double steps, and every tile height with a rest.
@@ -84,6 +128,21 @@ def run[dtype: DType]() raises:
         # A past 2.5 MB: longer K blocks.
         taken += check[dtype](71, n, 13001)
     special[dtype]()
+    var split = 0
+    for n in range(1, dot_max_n[dtype]() + 1):
+        for pieces in range(1, 18):
+            split += check_ksplit[dtype](7, n, 40 + 37 * pieces, pieces)
+        # Fewer steps than pieces.
+        for k in [1, 17, 33]:
+            split += check_ksplit[dtype](3, n, k, 4)
+        split += check_ksplit[dtype](KSPLIT_MAX_C // n, n, 600, 16)
+        for m in [1, 2, 5, 13, 24]:
+            split += check_ksplit[dtype](m, n, 2001, 4)
+            split += check_ksplit[dtype](m, n, 20011, 4)
+        # The dispatch gives the same bits with the helpers up and asleep.
+        same_bits[dtype](5, n, 2311)
+        same_bits[dtype](13, n, 9001)
+    print("  ", dtype, "OK,", split, "shapes with K split on the dispatch route")
     if taken == 0:
         raise Error("the dispatch never took the kernel")
     print("  ", dtype, "OK,", taken, "shapes on the dispatch route")
