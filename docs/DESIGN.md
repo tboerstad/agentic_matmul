@@ -1642,11 +1642,9 @@ up to 1.4x with 2 to 11 rows, and keeps those.
 ## Small f32 and f64 products of 2 to 7 rows: columns split
 
 Of the 4-core products of 1 to 3 us, those with few rows and under 120 vectors of
-columns had no split at all: f64 3x882x19, 5x208x72 and 2x112x224 took as long as on
-one core. With K from 40 the columns are now split while the helpers are up
-(`_few_rows_split_try`), from about 7400 vector FMAs with 2 rows to 12000 with 5. A
-split into 2 bands gains nothing there, since the caller's head start of about 0.3 us
-is most of its band.
+columns often had no split: f64 2x184x353 and 6x112x250 took as long as on one core. With K from 40 the columns are now split while the helpers are up
+(`_few_rows_split_try`), from about 7400 vector FMAs with 2 rows to 12000 with 5. Two
+or three bands were slower than four.
 
 4-core Emerald Rapids VM, separate processes against main, 60 random shapes per type: in
 a loop 1.27x in f64 and 1.2x in f32, right after a large product 1.11x and 1.03x. From
