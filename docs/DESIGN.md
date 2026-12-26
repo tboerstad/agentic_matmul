@@ -1923,7 +1923,9 @@ torch: 2048x777x2 0.24x, 8x127x3000 0.47x, 8x640x512 0.71x):
   now refuses, and with
   M >= 16 dispatch runs the M-parallel no-pack kernel (6 x 4 vectors,
   widening on load). 2048x777x2 20 -> 158 GFLOPS, 300x3000x4 3.6x,
-  640x255x8 2.35x, 4096x512x4 1.27x.
+  640x255x8 2.35x, 4096x512x4 1.27x. Since then K 5 to 7 went back to the
+  tiles from 2^22 multiply-adds (2^20 on one core), where the sweep now reads
+  1.1-1.6x (`_bf16_shallow_ok`).
 - 8 rows with N <= 640 and B within 2 MB: the column-split kernel.
   8x127x3000 2.8x, 8x640x512 2.8x, 8x255x2048 3.2x. Wider N kept AMX
   (8x1024x1024 0.62x, 8x4096x256 0.94x in the kernel sweep).
