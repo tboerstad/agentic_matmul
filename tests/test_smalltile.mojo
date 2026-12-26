@@ -99,7 +99,7 @@ def warm_bands[dtype: DType](m: Int, n: Int, k: Int) raises:
     else:
         small_rows_gemm(want, a, b)
     sleep(0.003)
-    for call in range(200 if m == 1 else 8):
+    for call in range(200 if m <= 7 else 8):
         var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
         matmul_dispatch(c, a, b)
         for i in range(m * n):
@@ -127,11 +127,12 @@ def main() raises:
         check[DType.float32](1, nk[0], nk[1], dispatch_only=True)
         check[DType.float64](1, nk[0], nk[1], dispatch_only=True)
     # Small products: a short K, N in one vector, half a tile of columns, a wide
-    # C, and 12-15 rows.
+    # C, 12-15 rows, and 2-7 rows whose columns are split (`_few_rows_split_try`).
     var small: List[Tuple[Int, Int, Int]] = [
         (71, 133, 4), (217, 105, 2), (25, 822, 3), (1500, 5, 5), (900, 8, 7),
         (2000, 3, 2), (400, 16, 5), (3, 1999, 30), (5, 2500, 11), (4, 2047, 3),
-        (13, 150, 60), (15, 641, 6), (64, 40, 30), (90, 11, 7)
+        (13, 150, 60), (15, 641, 6), (64, 40, 30), (90, 11, 7),
+        (2, 401, 178), (3, 209, 256), (5, 170, 140), (7, 130, 113)
     ]
     for s in small:
         warm_bands[DType.float32](s[0], s[1], s[2])

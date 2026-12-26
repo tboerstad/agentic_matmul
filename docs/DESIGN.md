@@ -1632,11 +1632,24 @@ The number of pieces follows from the core count and the pieces are added in ord
 also when one core does them all, so a result never depends on which helpers are awake.
 
 It takes over from about 3200 FMAs in f32 and 5800 in f64, with K at least 60 times
-the rows (`_ksplit_fits`). On a 4-core Granite Rapids VM, 60 random shapes per type
-against main in separate processes: 1.60x (f32) and 1.43x (f64) in a loop, and with a
-pause of 2 ms before each call 1.20x and 1.04x (40 shapes). With C's rows nearly full
+the rows (`_ksplit_fits`). On 4 cores, 60 random shapes per type against main in
+separate processes: in a loop 1.57x (f32) and 1.58x (f64) on Granite Rapids, 1.60x and
+1.43x on Emerald Rapids. With a pause of 2 ms before each call 1.20x and 1.04x on
+Granite Rapids (40 shapes). With C's rows nearly full
 vectors (f32 from 9 columns, f64 from 7) the older split of K is ahead on a deep K,
 up to 1.4x with 2 to 11 rows, and keeps those.
+
+## Small f32 and f64 products of 2 to 7 rows: columns split
+
+Of the 4-core products of 1 to 3 us, those with few rows and under 120 vectors of
+columns often had no split: f64 2x184x353 and 6x112x250 took as long as on one core. With K from 40 the columns are now split while the helpers are up
+(`_few_rows_split_try`), from about 7400 vector FMAs with 2 rows to 12000 with 5. Two
+or three bands were slower than four.
+
+4-core Emerald Rapids VM, separate processes against main, 60 random shapes per type: in
+a loop 1.27x in f64 and 1.2x in f32, right after a large product 1.11x and 1.03x. From
+8 rows and with a shorter K the older routes are level in a loop and up to 2x ahead
+after a large product. The results have the same bits as on one core.
 
 ## f16 and bf16 with few columns: the same, widened on load
 
