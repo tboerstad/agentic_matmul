@@ -996,10 +996,13 @@ def _amx_few_columns_split_m(mblocks: Int, num_j_tiles: Int, k: Int, workers: In
     3.8x), 64 columns 0.95-2.0x (180x64x650 1.43x, 350x64x650 1.68x), 96 columns
     from 9 row blocks 1.0-1.35x. Out: 96 columns over fewer blocks (180x96x1000
     0.80x), and two j-tiles where the two by two split (`_amx_split_2d_test`)
-    takes over (180x64x4200 0.68x, 350x64x2200 0.85x). Three or more j-tiles
-    are measured on 4 workers only."""
+    takes over (180x64x4200 0.68x, 350x64x2200 0.85x). Three j-tiles
+    are measured on 4 workers only. Parts with AMX-FP16 are unmeasured, so there
+    only N = 32 splits the rows, in place of a single worker."""
     if num_j_tiles == 1:
         return True
+    comptime if _HAS_AMX_FP16_TARGET:
+        return False
     if num_j_tiles == 2:
         return workers >= 3 and not _amx_split_2d_test(False, workers, mblocks, 2, k)
     return num_j_tiles == 3 and workers == 4 and mblocks >= 9

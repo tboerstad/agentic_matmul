@@ -1702,6 +1702,12 @@ geometric mean of the best times (half of the shapes in the last two rows):
 | right after an f32 product | 1.44x | 1.42x |
 | 4 ms apart | 1.07x | 1.04x |
 
+f32 under `Precision.FAST` runs on the same tiles and gains 2.5x from the row
+split (16 shapes, in loops). From 2^20 to 2^22 multiply-adds `bf16_four_try`
+picks by estimated time, and its estimate for N = 32 past K 416 now counts four
+workers (158x32x822 right after an f32 product 1.5x). Parts with AMX-FP16 are
+unmeasured. They split the rows at N = 32 only and keep the older K limits.
+
 ## Up to 4 rows by a few columns: several sums per element
 
 An FMA takes 4 cycles and a core starts two per cycle, so it needs 8 independent
