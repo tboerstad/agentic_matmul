@@ -69,5 +69,9 @@ def main() raises:
     check(7, 128, 6508, False, big, out)
     check(2, 1100, 2001, False, big, out)
     check(5, 109, 20011, True, big, out)
-    print("   products:", ran + 3)
+    # 9 to 12 rows with a B past the L2, on tiles (matmul/hilofew.mojo).
+    check(11, 128, 8301, False, big, out)
+    check(12, 215, 5003, True, big, out)
+    check(10, 1088, 1001, False, big, out)
+    print("   products:", ran + 6)
     print("ALL OK")
