@@ -50,6 +50,7 @@ from matmul.packed import (
     packed_gemm,
     packed_ksplit_gemm,
 )
+from matmul.onerow import one_row_gemm
 from matmul.fewsums import few_sums_gemm, few_sums_ok
 from matmul.rowdot import ROWDOT_MAX_N, rowdot_gemm
 from matmul.colblock import row_order_gemm, row_order_ok
@@ -1626,6 +1627,8 @@ def matmul_dispatch[
                                                whole vectors (`dot_rows_ok`)
         M in 1..4, few vectors   few_sums_gemm  f32/f64 on AVX-512, under 2^15 or on one
                                                core: several sums per element
+        M == 1, on one core      one_row_gemm   f32/f64 on AVX-512, also under 3 * 2^13:
+                                               12 rows of B per pass over C
         K in 1..14, small to mid short_k_sweep  f32/f64 on AVX-512: B in registers
                                                (`_short_k_try` from 16 rows)
         tiny  M*N*K < 2^19       serial_gemm   serial, no threads/packing
@@ -1716,12 +1719,15 @@ def matmul_dispatch[
         ):
             few_sums_gemm(c, a, b)
             return
-        # Straight to a serial kernel. One row from 3 * 2^13 multiply-adds is
-        # left to gemv.mojo. Wider f32 shapes that run on AMX tiles under FAST
+        # Straight to a serial kernel. With several cores, one row from 3 * 2^13
+        # multiply-adds may be split (matmul/gemv.mojo). Wider f32 shapes that run on AMX tiles under FAST
         # start at 2^15.
         var mnk = m * n * k
-        if mnk < (1 << 15 if m >= 2 else 3 << 13):
-            if m >= 2 and _tiny_split[dtype](c, a, b, mnk):
+        if m == 1 and (mnk < (3 << 13) or physical_cores() == 1):
+            one_row_gemm(c, a, b)
+            return
+        if m >= 2 and mnk < (1 << 15):
+            if _tiny_split[dtype](c, a, b, mnk):
                 return
             if small_sweep_ok[dtype](m, n, k):
                 small_gemm(c, a, b)
@@ -3212,7 +3218,10 @@ def _cascade[
                 (dtype == DType.float32 or dtype == DType.float64)
                 and CompilationTarget.has_avx512f()
             ):
-                if m >= 2 and _tiny_split[dtype](c, a, b, m * n * k):
+                if m == 1:
+                    one_row_gemm[SPLIT=True](c, a, b)
+                    return
+                if _tiny_split[dtype](c, a, b, m * n * k):
                     return
                 if small_sweep_ok[dtype](m, n, k):
                     small_gemm(c, a, b)

@@ -1684,6 +1684,34 @@ shapes per cell (60 for the second row):
 | 4 cores, right after an f32 300^3 | mean 1.22x | mean 1.22x |
 | 1 core, in a loop | mean 1.42x | mean 1.38x |
 
+## One row: along B, 12 rows at a time
+
+One row of f32 or f64 used to run on the 6x2 tile on one core. With one row in A that tile
+has 2 sums under way where a core needs 8, and it walks down B, so every step lands on
+another line far away. MKL and torch were up to 2x ahead (f32 1x245x1346 25 against 52
+GFLOPS). matmul/onerow.mojo goes along 12 rows of B at once and holds one vector of C for
+those 12 FMAs. Prototypes with 4, 8 and 16 rows, and tiles of 8, 16 and 24 vectors, were
+level or slower on most of 19 shapes. The splits over columns and over K in
+matmul/gemv.mojo use the same passes.
+
+A band of a few vectors is too narrow for passes, since each one waits for the C of the
+one before. Rows of up to 28 vectors (7 for each of 4 cores) therefore take 4 sums per
+element from about 2^15 multiply-adds on several cores. That adds in another order, so the
+width of the whole row decides, on one core as well: C has the same bits whether the
+helpers were awake or not. On one core alone these tiles are 10-20% behind the passes.
+
+Granite Rapids VM, separate processes against main, 50-60 random shapes per cell, geometric
+mean:
+
+| | f32 | f64 |
+|---|---|---|
+| 1 core, 2^8 to 2^14.5 | 1.21x | 1.19x |
+| 1 core, 2^14.5 to 2^21 | 1.22x | 1.23x |
+| 4 cores in a loop, 2^14.5 to 2^21 | 1.33x | 1.25x |
+
+A B that comes from the L3 or memory reads level. K of 1 to 3 gains up to 1.7x, but a few
+shapes where B and C together just fill the L1 lose (f64 1x3600x1 0.81x, 1x2000x3 0.82x).
+
 ## K up to 14: B in registers
 
 With so short a K the time goes into what surrounds the FMAs. The even tiles of

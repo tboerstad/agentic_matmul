@@ -148,6 +148,7 @@ matmul/           the library (a Mojo package)
   dotrows.mojo      f32/f64 with 1-8 columns, dot products in whole vectors
   widedots.mojo     f16/bf16 with 2 to 20 columns, dot products in whole vectors; splits the rows or K over the cores
   fewsums.mojo      f32/f64 with 1-4 rows and few columns, several sums per element
+  onerow.mojo       f32/f64 with one row, 12 rows of B per pass over C
   shortk.mojo       f32/f64 with K up to 14, B held in registers
   walktile.mojo     register tiles that walk pointers through A and B
   nopack.mojo       serial_gemm (tiny) and nopack_gemm (M-parallel, no packing)
@@ -496,6 +497,7 @@ mojo -I . tests/test_smalltile.mojo      # small-product sweeps vs naive, f32 an
 mojo -I . tests/test_dotrows.mojo       # dot products for 1-8 columns vs naive, f32 and f64
 mojo -I . tests/test_widedots.mojo      # the same for f16 and bf16, 1-32 columns
 mojo -I . tests/test_fewsums.mojo       # 1-4 rows by a few columns vs naive, f32 and f64
+mojo -I . tests/test_onerow.mojo        # one row by many columns vs naive, f32 and f64
 mojo -I . tests/test_shortk.mojo        # K up to 14 vs naive, f32 and f64
 mojo -I . tests/test_amx_small.mojo      # small bf16 products on the AMX tiles, called in a loop
 mojo -I . tests/test_dispatch.mojo       # dispatch correctness vs naive (all branches + edge cases)
