@@ -311,6 +311,29 @@ def _one_core_band_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 
 @always_inline
+def _tiny_widened[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """An f16 or bf16 product under 2^15 multiply-adds that accumulates in f32,
+    on one core. The 12x1 tile alone runs nearly all of them, since each kernel
+    more costs its first call an instruction miss: from 5 rows and about 1000
+    multiply-adds 1.70x in a loop and 1.32x right after an f32 300^3 call (31
+    random f16 shapes, 0.91x at worst). For fewer the converted copy of A costs
+    more than it saves."""
+    var m = a.rows
+    var n = c.cols
+    var work = m * n * a.cols
+    if m >= 2 and m < 16 and n >= 64 and work >= 8000:
+        serial_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
+    elif (m >= 5 and work >= (1000 if n <= 16 else 1500)) or (m >= 3 and n <= 16 and work >= 4096):
+        if m >= 16:
+            serial_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
+        else:
+            serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
+    else:
+        serial_gemm[dtype, 6, 2](c, a, b)
+
+
 def _tiny_split[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], mnk: Int) -> Bool:
@@ -1617,6 +1640,21 @@ def matmul_dispatch[
             else:
                 serial_gemm[dtype, 6, 2](c, a, b)
             return
+    comptime if (
+        dtype == DType.bfloat16 or (dtype == DType.float16 and precision != Precision.FAST)
+    ) and CompilationTarget.has_avx512f():
+        # Up to where the first other route starts: the row dots with 2 to 4
+        # columns, `bf16_pick` and `f16_pick`. 25 random shapes under 4096
+        # multiply-adds on Emerald Rapids, against `_cascade`: f16 1.43x and
+        # bf16 1.33x in loops, 1.55x and 1.54x right after an f32 300^3 call;
+        # 20 f16 ones from there to 2^13 1.10x and 1.22x.
+        var n = c.cols
+        if a.rows * n * a.cols < (4096 if n <= 4 else (6000 if dtype == DType.bfloat16 else 1 << 13)):
+            if n == 1 and a.rows > 1 and a.cols >= 32:
+                rowdot_gemm(c, a, b)
+            else:
+                _tiny_widened[dtype](c, a, b)
+            return
     _cascade[dtype, precision](c, a, b)
 
 
@@ -1624,7 +1662,7 @@ def matmul_dispatch[
 def _cascade[
     dtype: DType, precision: Precision
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """The routes of `matmul_dispatch` past the small f32 and f64 products. A
+    """The routes of `matmul_dispatch` past the smallest products. A
     function of its own because the compiler moves most of its size tests to
     the top, where they cost every small product 10 ns or more."""
     # Only f16 has a FAST variant of the cascade's kernels (native f16
@@ -3024,29 +3062,18 @@ def _cascade[
         # tile, like the threaded no-pack routes (an f16 A broadcast costs two
         # ALU ops per row and K step), and so does bf16. f16: 64x64x64 1.67x,
         # 80x80x50 1.61x, 50x50x50 1.4x, 100x40x40 1.34x, 133x71x30 1.33x;
-        # under 32 rows B
-        # stays f16 (16x100x100 1.35x, 10x500x50 1.3x, 8x64x200 1.23x,
-        # 12x12x300 1.38x). Under 32K multiply-adds the copy weighs more on
-        # the 6x4 tile, most of all right after a bigger call left the caches
-        # cold (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x, 2x50x50 0.88x),
-        # and at 16 columns or fewer (2x2x5000 0.80x, 2x16x5000 0.96x).
-        # Up to that size the 12x1 tile alone runs nearly all of them, since
-        # each kernel more costs its first call an instruction miss: from 5 rows
-        # and about 1000 multiply-adds 1.70x in a loop and 1.32x right after
-        # an f32 300^3 call (31 random shapes, 0.91x at worst). bf16 gains
-        # as much, to 2^19 multiply-adds (34 shapes 1.2-1.8x).
+        # under 32 rows B stays f16 (16x100x100 1.35x, 10x500x50 1.3x,
+        # 8x64x200 1.23x, 12x12x300 1.38x). Under 32K multiply-adds the copy
+        # weighs more on the 6x4 tile, most of all right after a bigger call
+        # left the caches cold (8x8x8 0.56x, 16x16x16 0.93x, 21x20x20 0.97x,
+        # 2x50x50 0.88x), and at 16 columns or fewer (2x2x5000 0.80x,
+        # 2x16x5000 0.96x).
+        # `_tiny_widened` has those. bf16 gains as much, to 2^19 multiply-adds
+        # (34 shapes 1.2-1.8x).
         comptime if (dtype == DType.float16 or dtype == DType.bfloat16) and not FAST and not _IS_16_REG:
             var work = m * n * k
             if work < 32768:
-                if m >= 2 and m < 16 and n >= 64 and work >= 8000:
-                    serial_gemm[dtype, 6, 4, WIDEN=True, WIDEN_B=False](c, a, b)
-                elif (m >= 5 and work >= (1000 if n <= 16 else 1500)) or (m >= 3 and n <= 16 and work >= 4096):
-                    if m >= 16:
-                        serial_gemm[dtype, 12, 1, WIDEN=True](c, a, b)
-                    else:
-                        serial_gemm[dtype, 12, 1, WIDEN=True, WIDEN_B=False](c, a, b)
-                else:
-                    serial_gemm[dtype, 6, 2, FAST=FAST](c, a, b)
+                _tiny_widened[dtype](c, a, b)
             elif n <= 16:
                 # One vector of N: the 12x1 tile on widened A, 2-4x the in-place
                 # tile, few rows included (Emerald Rapids, warm: 100x16x64
