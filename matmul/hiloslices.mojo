@@ -171,7 +171,8 @@ def _slices_ok(m: Int, n: Int, k: Int) -> Bool:
 
     Out: a K short against the rows or columns, where the sums cost more than the
     shared split saves (413x256x476 0.8x, 155x1817x1074 0.6x), 32 columns or
-    fewer under K 2500 but for 65 to 128 rows (248x32x1990 0.9x), two row blocks
+    fewer under K 2500 but for 65 to 128 rows by 22
+    columns or more (248x32x1990 0.9x), two row blocks
     and a wide N under K 2000 (52x522x1215 0.87x), and more than 512 rows, where the
     row split is level (1108x320x3875 0.98x)."""
     if m < 49 or m > 512 or n < 17 or n > 608:
@@ -180,9 +181,11 @@ def _slices_ok(m: Int, n: Int, k: Int) -> Bool:
         return False
     if m <= 64 and n > 256 and k < 2000:
         return False
-    if n <= 32 and m > 64 and m <= 128:
-        # Too few rows for the kernel of hiloring.mojo: 1.33x (geometric mean of 17
-        # random shapes; 105x32x1939 1.59x, 83x18x1787 1.23x).
+    if n >= 22 and n <= 32 and m > 64 and m <= 128:
+        # Too few rows for the kernel of hiloring.mojo: 1.3x in loops, separate
+        # processes (20 random shapes; 112x32x1589 1.54x, 104x24x1085 0.89x). With 17
+        # to 21 columns the dot products are level, and ahead right after an f32
+        # product (68x19x4028 0.73x).
         return k >= max(8 * m, 900)
     return k >= (2500 if n <= 32 else (1200 if n <= 48 else 800))
 

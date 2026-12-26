@@ -1805,7 +1805,7 @@ product and 1.33x 4 ms apart (25); four cores 1.24x (44), 1.20x and 1.02x (22). 
 4091x17x269 2.0x on one core and 2233x15x952 2.8x on four.
 
 On four cores the kernel that splits K (matmul/hiloslices.mojo) takes 65 to 128 rows
-from K 900 and 8 times the rows, and the ring 129 to 229 rows up to K 2500: 1.27x of
+by 22 to 32 columns from K 900 and 8 times the rows, and the ring 129 to 229 rows up to K 2500: 1.27x of
 the row split of hilo.mojo (24 random shapes in a loop, separate processes).
 
 ## Up to 4 rows by a few columns: several sums per element

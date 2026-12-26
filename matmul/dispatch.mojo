@@ -1956,6 +1956,14 @@ def _cascade[
                 return
             # An inf or a NaN.
             tiles_off = True
+        # Too few rows for it on four cores: K split instead (matmul/hiloslices.mojo),
+        # ahead of the dot products and of the estimates for small products.
+        elif n >= 22 and n <= 32 and m >= 65 and m <= 128 and amx_bf16_usable() and f16_slices_try(
+            rebind[Matrix[DType.float16]](c),
+            rebind[Matrix[DType.float16]](a),
+            rebind[Matrix[DType.float16]](b),
+        ):
+            return
 
     # f16 and bf16 with few columns: dot products along A's rows in whole
     # vectors (matmul/widedots.mojo). Unmeasured on parts with AMX-FP16.

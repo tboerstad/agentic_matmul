@@ -131,7 +131,7 @@ def main() raises:
     # Shapes the dispatch gives to this kernel, at the ends of its limits.
     check(49, 17, 2500)
     check(130, 33, 1201)
-    check(66, 17, 900)
+    check(66, 22, 900)
     check(128, 32, 1024)
     check(260, 49, 800)
     check(65, 533, 803)
