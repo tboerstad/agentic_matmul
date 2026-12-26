@@ -35,6 +35,7 @@ from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick,
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
 from matmul.f16rows import f16_rows_try
 from matmul.hilofew import f16_few_try
+from matmul.hiloslices import f16_slices_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.bfrows import BF16_NCOLS_KMAX, bf16_ksplit_gemm, bf16_ncols_gemm
@@ -2357,6 +2358,13 @@ def _cascade[
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET:
         # Few rows over a B that would not stay in the L2 (matmul/hilofew.mojo).
         if not tiles_off and m >= 8 and m <= 48 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_few_try(
+            rebind[Matrix[DType.float16]](c),
+            rebind[Matrix[DType.float16]](a),
+            rebind[Matrix[DType.float16]](b),
+        ):
+            return
+        # K split over the cores (matmul/hiloslices.mojo).
+        if not tiles_off and m >= 49 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_slices_try(
             rebind[Matrix[DType.float16]](c),
             rebind[Matrix[DType.float16]](a),
             rebind[Matrix[DType.float16]](b),
