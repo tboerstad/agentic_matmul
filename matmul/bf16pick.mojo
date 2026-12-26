@@ -109,6 +109,13 @@ def _sweep_four(m: Int, n: Int, k: Int) -> Int:
     var steps = ceildiv(k, 32)
     if n <= 16:
         return 196125 + 562 * at * steps + 110 * m + 356 * k
+    # From 97 rows N = 32 splits its rows (`_amx_few_columns_split_m`): a fit to
+    # 107 more shapes, lowered by 0.9 since the host ran that much slower than
+    # for the others. Up to K 416 the older weights picked level or better (12
+    # shapes); past it this reads 1.2-1.5x of them right after an f32 300^3
+    # call (6 shapes).
+    if n == 32 and m > 96 and m < 512 and k > 416:
+        return 255000 + 1060 * at * steps
     if n == 32:
         if m < 512:
             return 174759 + 2882 * at * steps + 284 * m

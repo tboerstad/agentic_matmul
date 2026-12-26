@@ -75,4 +75,18 @@ def main() raises:
     intact[DType.float16](18, 85, 7562, 0.001)
     intact[DType.float16](2, 64, 8000, 0.001)
     intact[DType.float16](9, 40, 4000, 0.001)
+    # bf16 with 64 to 511 rows and a narrow N over a deep K.
+    intact[DType.bfloat16](130, 17, 4001, 0.02)
+    intact[DType.bfloat16](287, 31, 4100, 0.02)
+    intact[DType.bfloat16](511, 32, 4000, 0.02)
+    intact[DType.bfloat16](200, 66, 3400, 0.02)
+    intact[DType.bfloat16](161, 223, 3500, 0.02)
+    # 32, 64 and 96 columns, whose rows are split over the cores.
+    for k in [201, 640, 1301]:
+        intact[DType.bfloat16](129, 32, k, 0.02)
+        intact[DType.bfloat16](480, 32, k, 0.02)
+        intact[DType.bfloat16](167, 64, k, 0.02)
+        intact[DType.bfloat16](400, 64, k, 0.02)
+        intact[DType.bfloat16](280, 96, k, 0.02)
+        intact[DType.bfloat16](225, 96, k, 0.02)
     print("all passed")

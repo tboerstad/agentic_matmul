@@ -255,8 +255,9 @@ def matmul_prepacked[
                 rows_w, Int(pb.buf), pb.tile_elems * 2,
             )
             return
-    # The few-row K split, on the same terms as in `matmul_dispatch`.
-    var ks_few = amx_few_rows_ks(m, n, k)
+    # The few-row K split, from a deeper K than in `matmul_dispatch` past 128
+    # rows (see `amx_few_rows_ks`).
+    var ks_few = amx_few_rows_ks(m, n, k, packed=True)
     if ks_few > 0 and (
         (m * n * k >= (1 << 23) and (m < 64 or k >= 6000)) or pool_warm_peek()
     ):
