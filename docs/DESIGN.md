@@ -1630,13 +1630,13 @@ with K split, 29 before this kernel). Fetching the next tile's rows of A ahead g
 
 For bf16 the tiles stay ahead except with 2 or 3 columns, a few rows, or a deep K
 that no tile route threads. Emerald Rapids, separate processes in turns against
-main, random shapes that take this route, geometric mean of the best times:
+main, 24 to 32 random shapes that take this route, geometric mean of the best times:
 
 | | f16, 4 cores | f16, 1 core | bf16, 4 cores | bf16, 1 core |
 |---|---|---|---|---|
-| in a loop | 1.73x | 2.00x | 1.80x | 1.73x |
-| right after an f32 product | 1.66x | 2.01x | 2.02x | 1.79x |
-| 4 ms apart | 1.48x | 2.17x | 1.44x | 1.42x |
+| in a loop | 1.75x | 2.00x | 1.32x | 1.73x |
+| right after an f32 product | 1.66x | 2.01x | 1.95x | 1.79x |
+| 4 ms apart | 1.73x | 2.17x | 1.27x | 1.42x |
 
 Core counts other than 1 and 4, and f16 on parts with AMX-FP16, are unmeasured
 and keep the older routes.

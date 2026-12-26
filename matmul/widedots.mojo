@@ -375,10 +375,10 @@ def _four_ok_bf16(m: Int, n: Int, k: Int) -> Bool:
     """The same on four threads, 420 shapes and then 30 in processes of their
     own. The tile routes thread few of these products. From 17 to 31 rows they
     split K themselves and win, and past 200 rows only 2 columns gain (989x4x216
-    0.80x, 1715x3x121 0.92x), from a K of 24 (2864x2x21
-    0.80x) up to an A of 2 MB (1286x2x3458 level)."""
+    0.80x, 1715x3x121 0.92x), from a K of 48 (837x2x24
+    0.87x) up to an A of 2 MB (1286x2x3458 level)."""
     if n == 2:
-        return m <= 200 or (k >= 24 and m * k <= (1 << 20))
+        return m <= 200 or (k >= 48 and m * k <= (1 << 20))
     if m <= 16:
         return k >= 1000 and n <= (12 if m == 1 else 6 if m <= 8 else 3)
     if n <= 4 and m <= 200 and (n == 3 or m > 48):
