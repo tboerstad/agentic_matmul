@@ -1717,6 +1717,21 @@ picks by estimated time, and its estimate for N = 32 past K 416 now counts four
 workers (158x32x822 right after an f32 product 1.5x). Parts with AMX-FP16 are
 unmeasured. They split the rows at N = 32 only and keep the older K limits.
 
+## f16 with 49 to 512 rows and a deep K on four cores: K split
+
+The f16 kernel for bf16 tiles (matmul/hilo.mojo) turns every value of A and B into
+two bf16 parts first, which costs as much per tile as three to four tile products.
+With the rows split over four cores each core did that for all of B. At 2 to 8 row
+blocks that was half of the work or more, and four cores ran less than twice as
+fast as one. matmul/hiloslices.mojo gives each core a quarter of K, so every value
+is turned once, and the cores then add up their f32 sums and round.
+
+The sums are four times C in f32, so K has to be 3 times the rows and 1.5 times
+the columns, and 800 or more. Emerald Rapids, 4 cores, separate processes in turns
+against main, 22 random shapes, geometric mean of the best times: 1.36x in a loop,
+1.45x right after an f32 product, 1.03x 4 ms apart. Over a packed B, where only A
+is left to turn, it leads from K 2000 (1.08-1.9x).
+
 ## Up to 4 rows by a few columns: several sums per element
 
 An FMA takes 4 cycles and a core starts two per cycle, so it needs 8 independent

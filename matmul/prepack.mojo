@@ -59,6 +59,7 @@ from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_r
 from matmul.dispatch import matmul_dispatch
 from matmul.f16pick import f16_pick, f16_pick_range
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok, hilo_panel_bytes, hilo_split_b
+from matmul.hiloslices import f16_slices_try
 from matmul.fork_join import fork_join, pool_warm_peek
 from matmul.matrix import Matrix
 from std.ffi import external_call
@@ -217,6 +218,11 @@ def matmul_prepacked[
         if pb.sweep and _f16_sweep_ok(m, n, k):
             var g = _amx_geometry(pb.kc_len)
             amx_bf16_gemm_geo(c, a, pb.stub, g[0], g[1], g[2], 0, pre=Int(pb.buf))
+            return
+        # K split over the cores (matmul/hiloslices.mojo).
+        if pb.hilo and pb.finite and f16_slices_try(
+            rebind[Matrix[_F16]](c), rebind[Matrix[_F16]](a), rebind[Matrix[_F16]](pb.stub), Int(pb.buf),
+        ):
             return
         # `f16_hilo_gemm` without its split of B. It declines an A with an
         # inf or a NaN.
