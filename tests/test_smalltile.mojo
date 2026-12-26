@@ -66,6 +66,10 @@ def run[dtype: DType]() raises:
         for n in [9, 14, 16, 31, 47, 64]:
             check[dtype](16, n, k)
             check[dtype](71, n, k)
+    # The range of `deep_sweep_ok`, and just past it.
+    for k in [512, 513, 999, 1003, 2011, 4001, 8003]:
+        for n in [4, 5, 8, 9, 13, 16, 24, 30, 64, 130]:
+            check[dtype](7 + (n + k) % 18, n, k, dispatch_only=True)
     var s = UInt64(7)
     for _ in range(300):
         s = s * 6364136223846793005 + 1442695040888963407

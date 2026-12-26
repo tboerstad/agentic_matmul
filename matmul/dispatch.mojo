@@ -70,7 +70,7 @@ from matmul.rowstream import (
     row_stream_small_ok,
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
-from matmul.smalltile import _ptr, chunk_sweep_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.smalltile import _ptr, chunk_sweep_gemm, deep_sweep_ok, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -260,10 +260,15 @@ def _chunk_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     1-3% of the shapes under 0.93x: up to 1.2-1.3x with 2 vectors of columns. A
     last vector of half its lanes or less loses to the half-vector tiles on 1 to 3
     vectors (f32 0.89x, 0.93x), and an A near the L2 or past it to the kernels that
-    read A once (0.8-0.9x)."""
+    read A once (0.8-0.9x).
+
+    `deep_sweep_ok` adds 7 to 15 rows with a K past 512."""
     comptime W = simd_width_of[dtype]()
     comptime ELEM = size_of[Scalar[dtype]]()
     var vecs = ceildiv(n, W)
+    if deep_sweep_ok[dtype](m, n, k):
+        # The row stream holds what it had (f64 10x45x950 0.90x).
+        return not row_stream_l2_ok[dtype](m, n, k)
     if m < 16 or k < 200 or n < 9 or vecs > 7:
         return False
     var l2 = l2_cache_size()

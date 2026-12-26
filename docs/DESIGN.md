@@ -1761,6 +1761,13 @@ dtype in the range of `_chunk_sweep_ok`: 1.08x in f32 and 1.07x in f64 in a loop
 1.04x right after a large product. The group that started this reads 1.16x (f64 420x31x284
 1.19x).
 
+A map of one core over rows, columns and K showed a second hole: 7 to 15 rows dropped to
+about 60% of their speed at a K just past 512, where `small_sweep_ok` stopped, on 4 cores as
+well when the product was too small to split. `deep_sweep_ok` carries the small tiles on from
+there, to a K that falls with the columns. Over 60 new shapes per dtype it reads 1.17x in
+f64 and 1.14x in f32 on one core, and 1.07x and 1.04x on 4 cores, where most of them are
+split anyway.
+
 ## One row: along B, 12 rows at a time
 
 One row of f32 or f64 used to run on the 6x2 tile on one core. With one row in A that tile
