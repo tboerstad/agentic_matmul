@@ -12,7 +12,7 @@ from std.sys.info import CompilationTarget
 
 from matmul.bfrows import bf16_ksplit_gemm
 from matmul.cpu_cache import physical_cores
-from matmul.fork_join import pool_is_warm, pool_warm_peek
+from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.kblock import prefetch_ncols_gemm
 from matmul.matrix import Matrix
 
@@ -59,6 +59,13 @@ def _columns_four_ok(m: Int, n: Int, k: Int) -> Bool:
     return m <= 8 and n >= 96 and k >= 80 and k * n <= (1 << 20)
 
 
+def _run_four(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16], split_k: Bool):
+    if split_k:
+        bf16_ksplit_gemm(c, a, b)
+    else:
+        prefetch_ncols_gemm[_F16](c, a, b)
+
+
 @no_inline
 def f16_rows_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
     """C = A * B on one of these kernels, if one is the fastest for the shape;
@@ -75,34 +82,39 @@ def f16_rows_try(mut c: Matrix[_F16], a: Matrix[_F16], b: Matrix[_F16]) -> Bool:
         # Rows times K times the vectors in a row of B: one core runs about 4
         # of them per ns.
         var steps = m * k * ceildiv(n, 16)
-        var split_k = False
-        if cores == 4 and steps >= 10_500:
-            split_k = _ksplit_four_ok(m, n, k)
-            if not split_k and not _columns_four_ok(m, n, k):
-                return False
-            if steps < 200_000:
-                if m * n * k >= (1 << 19) or not _ksplit_one_ok(m, n, k):
-                    # The routes further down take these on a cold pool, and
-                    # they ask it themselves.
-                    if not pool_warm_peek():
-                        return False
-                elif not pool_is_warm():
-                    # The question counts as activity, so a second call close
-                    # behind this one threads.
-                    cores = 1
-        elif cores == 4:
-            cores = 1
-        if cores == 1:
-            if not _ksplit_one_ok(m, n, k):
-                return False
-            bf16_ksplit_gemm(c, a, b, 1)
-            return True
+        var one_ok = _ksplit_one_ok(m, n, k)
+        if cores == 1 or (cores == 4 and steps < 10_500):
+            if one_ok:
+                bf16_ksplit_gemm(c, a, b, 1)
+            return one_ok
         if cores != 4:
             return False
-        if split_k:
-            bf16_ksplit_gemm(c, a, b)
+        var split_k = _ksplit_four_ok(m, n, k)
+        if not split_k and not _columns_four_ok(m, n, k):
+            return False
+        if steps >= 200_000:
+            _run_four(c, a, b, split_k)
+            return True
+        # On a cold pool the routes further down take the ones that one core
+        # does not run here, and they ask `pool_is_warm` themselves. From about
+        # 20 us on one core they wake the helpers, which pays (8x537x721 and
+        # 5x768x470 4 ms apart read 0.6-0.9x on one core).
+        one_ok = one_ok and steps < 80_000
+        var up: Bool
+        if not one_ok:
+            up = pool_warm_peek()
+        elif steps >= 40_000:
+            up = pool_is_warm()
         else:
-            prefetch_ncols_gemm[_F16](c, a, b)
-        return True
+            up = pool_ready(cores) or loop_under_way()
+        # Several threads calling at once each keep to their own core.
+        var alone = sole_begin()
+        var threads = up and alone and pool_free()
+        if threads:
+            _run_four(c, a, b, split_k)
+        elif one_ok:
+            bf16_ksplit_gemm(c, a, b, 1)
+        sole_end()
+        return threads or one_ok
     else:
         return False
