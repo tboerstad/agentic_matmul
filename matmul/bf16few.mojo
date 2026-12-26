@@ -44,7 +44,9 @@ from matmul.amx import (
     amx_threads_done,
 )
 from matmul.cpu_cache import physical_cores
-from matmul.fork_join import fork_join, pool_is_warm, pool_ready, pool_warm_peek
+from matmul.fork_join import (
+    fork_join, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end,
+)
 from matmul.matrix import Matrix
 from matmul.tile import Tile
 from matmul.workspace import Scratch
@@ -658,8 +660,16 @@ def bf16_bands_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
             threads = 4
     elif cores != 1:
         return False
-    if threads == 1 and not one_ok:
-        return False
-    bf16_bands_gemm(c, a, b, threads)
-    amx_note_awake()
-    return True
+    # Several threads calling at once each keep to their own core, and leave the
+    # large products to the next routes, as does a pool that is off.
+    var asked = threads > 1
+    if asked and not (sole_begin() and pool_free()):
+        threads = 1
+        one_ok = one_ok and k * (m + n) <= (1 << 19)
+    var runs = threads > 1 or one_ok
+    if runs:
+        bf16_bands_gemm(c, a, b, threads)
+        amx_note_awake()
+    if asked:
+        sole_end()
+    return runs
