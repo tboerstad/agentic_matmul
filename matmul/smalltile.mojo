@@ -17,6 +17,7 @@ is done help the others.
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
+from matmul.shortk import short_k_ok, short_k_sweep
 from matmul.walktile import WalkPtr, walk_block
 from std.atomic import Atomic
 from std.math import ceildiv
@@ -96,7 +97,12 @@ def _best_sweep[
     prefetch and 9x3 together ran up to 1.11x over 6x4 where B is past the L1
     (f64 31x218x153 1.11x, 13x269x42 1.08x) and level elsewhere. 14x2 lost up
     to 18% on a wider N, and a cost model that chose among the three took
-    60-90 ns of each call."""
+    60-90 ns of each call.
+
+    A K up to 14 keeps B in registers (`short_k_ok`)."""
+    if short_k_ok[dtype](m, n, k):
+        short_k_sweep(c, ldc, a, lda, b, ldb, m, n, k)
+        return
     var vecs = ceildiv(n, simd_width_of[dtype]())
     if m > 9 and vecs <= 2:
         _even_sweep[dtype, 14, 2](c, ldc, a, lda, b, ldb, m, n, k)
@@ -109,7 +115,9 @@ def _best_sweep[
 
 
 @always_inline
-def small_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+def small_sweep_ok[
+    dtype: DType, SPLIT: Bool = False
+](m: Int, n: Int, k: Int) -> Bool:
     """Whether the even sweep beats the serial 6 x 2-vector kernel on one core
     (Emerald Rapids, 240 random shapes of 2^8 to 2^21 multiply-adds per
     dtype). A short K is mostly C stores, and the longer walk down each
@@ -117,12 +125,16 @@ def small_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     606x186x8 0.92x, 500x500x12 0.94x). Up to 6 rows are one row block either
     way: at K = 8 the wide tile lost (3x959x8 0.7-0.9x), and once B leaves
     the L1 the narrower one reads it from the L2 as fast or faster (4x1370x96
-    0.85x, 5x800x132 0.93x)."""
+    0.85x, 5x800x132 0.93x). With B in registers (shortk.mojo) those limits on a
+    short K fall away on one core. SPLIT keeps them, for callers that choose
+    between this and other threaded kernels."""
     comptime ELEM = size_of[Scalar[dtype]]()
     if m < 2 or k > 512:
         return False
     if k < 16:
         var c_bytes = m * n * ELEM
+        if not SPLIT and short_k_ok[dtype](m, n, k):
+            return c_bytes <= (1 << 20) and (k > 2 or c_bytes <= (100 << 10))
         if k < 6 or c_bytes > (512 << 10) or (k < 12 and c_bytes > (32 << 10)):
             return False
     if m >= 9:
