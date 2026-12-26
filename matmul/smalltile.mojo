@@ -29,19 +29,21 @@ from std.sys import num_physical_cores, simd_width_of, size_of
 # `_HEAD_FLOPS` in nopack.mojo): its band is longer by this much work.
 comptime _HEAD_FLOPS = 100000
 comptime _MAX_BANDS = 64
+# K steps of `chunk_sweep_gemm`: 2 vectors of B by 200 take 25 KB.
+comptime CHUNK = 200
 
 
 @no_inline
 def _even_sweep[
-    dtype: DType, RMAX: Int, VMAX: Int, PF: Bool = False
+    dtype: DType, RMAX: Int, VMAX: Int, PF: Bool = False, ACC: Bool = False
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
     b: WalkPtr[dtype], ldb: Int,
     m: Int, n: Int, k: Int,
 ):
-    """C = A * B in even column tiles of at most VMAX vectors, each walked down
-    even row blocks of at most RMAX rows. Under PF the last row block of a tile
+    """C = A * B (C += A * B under ACC) in even column tiles of at most VMAX
+    vectors, each walked down even row blocks of at most RMAX rows. Under PF the last row block of a tile
     prefetches the next tile's columns of B, a strided read that the hardware
     doesn't follow once B is past the L1. It does so while two tiles' worth of B
     fits in 48 KB. On a deeper K the prefetched lines push out the ones in use
@@ -65,12 +67,12 @@ def _even_sweep[
                 for x in range(blocks):
                     var r = rows + (1 if x < more_rows else 0)
                     if PF and x == blocks - 1 and k * tv <= 384:
-                        walk_block[dtype, RMAX, v, PREFETCH=PF](
+                        walk_block[dtype, RMAX, v, ACC, PREFETCH=PF](
                             c + (i * ldc + j), ldc, a + i * lda, lda, b + j,
                             ldb, k, r, tail, tv * W,
                         )
                     else:
-                        walk_block[dtype, RMAX, v](
+                        walk_block[dtype, RMAX, v, ACC](
                             c + (i * ldc + j), ldc, a + i * lda, lda, b + j,
                             ldb, k, r, tail,
                         )
@@ -80,7 +82,7 @@ def _even_sweep[
 
 @no_inline
 def _best_sweep[
-    dtype: DType
+    dtype: DType, ACC: Bool = False
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
@@ -100,18 +102,19 @@ def _best_sweep[
     60-90 ns of each call.
 
     A K up to 14 keeps B in registers (`short_k_ok`)."""
-    if short_k_ok[dtype](m, n, k):
-        short_k_sweep(c, ldc, a, lda, b, ldb, m, n, k)
-        return
+    comptime if not ACC:
+        if short_k_ok[dtype](m, n, k):
+            short_k_sweep(c, ldc, a, lda, b, ldb, m, n, k)
+            return
     var vecs = ceildiv(n, simd_width_of[dtype]())
     if m > 9 and vecs <= 2:
-        _even_sweep[dtype, 14, 2](c, ldc, a, lda, b, ldb, m, n, k)
+        _even_sweep[dtype, 14, 2, ACC=ACC](c, ldc, a, lda, b, ldb, m, n, k)
     elif (
         m <= 6 or (k < 24 and vecs > 2) or (m > 9 and (m <= 12 or vecs == 4))
     ):
-        _even_sweep[dtype, 6, 4, PF=True](c, ldc, a, lda, b, ldb, m, n, k)
+        _even_sweep[dtype, 6, 4, PF=True, ACC=ACC](c, ldc, a, lda, b, ldb, m, n, k)
     else:
-        _even_sweep[dtype, 9, 3, PF=True](c, ldc, a, lda, b, ldb, m, n, k)
+        _even_sweep[dtype, 9, 3, PF=True, ACC=ACC](c, ldc, a, lda, b, ldb, m, n, k)
 
 
 @always_inline
@@ -168,6 +171,26 @@ def small_gemm[
     _best_sweep[dtype](
         _ptr(c), c.cols, _ptr(a), a.cols, _ptr(b), b.cols, a.rows, c.cols, a.cols
     )
+
+
+def chunk_sweep_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B on the calling thread, with K in even pieces of at most
+    `CHUNK` steps. A tile of B then stays in the L1 next to the rows of A it
+    meets, however many row blocks read it."""
+    var n = c.cols
+    var k = a.cols
+    var pieces = max(1, ceildiv(k, CHUNK))
+    for q in range(pieces):
+        var p = q * k // pieces
+        var steps = (q + 1) * k // pieces - p
+        if q == 0:
+            _best_sweep[dtype](_ptr(c), n, _ptr(a), k, _ptr(b), n, a.rows, n, steps)
+        else:
+            _best_sweep[dtype, True](
+                _ptr(c), n, _ptr(a) + p, k, _ptr(b) + p * n, n, a.rows, n, steps
+            )
 
 
 @always_inline
