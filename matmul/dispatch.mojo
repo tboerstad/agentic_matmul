@@ -438,6 +438,34 @@ def _tiny_split_try[
 
 
 @no_inline
+def _short_k_large_ok[dtype: DType](n: Int, k: Int, c_bytes: Int) -> Bool:
+    """Whether bands of rows with B in registers beat the routes below from 2^19
+    units of work on (see `_short_k_try`). Those split a narrow N too coarsely,
+    and an f32 K of 5 to 7 fell between two of their rules: 3000x300x7 ran at 80
+    GFLOPS on 4 cores where MKL has 400.
+
+    Granite Rapids VM, 4 cores, separate processes, random shapes in a loop. Few
+    columns: f32 1.14x over 90 shapes (1.5-1.8x up to 2 vectors), f64 1.1-1.8x up to
+    8 vectors and level from there. f32 with K 5 to 7: 1.1-1.9x under 4.5 MB of
+    C, up to 384 columns and with a B past what the no-pack rule takes. In between
+    that rule is ahead (1182x2242x7 2.35x of the old route against 2.04x here), and
+    some shapes of 700 to 1400 columns lost (2414x736x7 0.83x). A C past 57 MB
+    is unmeasured."""
+    if k < 2 or c_bytes > (60 << 20):
+        return False
+    comptime W = simd_width_of[dtype]()
+    var vecs = ceildiv(n, W)
+    # The half-vector tiles have these (f64 28035x17x12 0.56x, f32 31524x35x12
+    # 0.86x).
+    if vecs == 3 and k >= 10 and 2 * n <= 5 * W:
+        return False
+    comptime if dtype == DType.float64:
+        return vecs <= 8
+    if 5 <= k <= 7 and (c_bytes <= (9 << 19) or n * k > 65536):
+        return True
+    return vecs <= (24 if k < 8 else 16)
+
+
 def _short_k_try[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
@@ -448,16 +476,22 @@ def _short_k_try[
     Work is counted as in `_tiny_split_try`. Granite Rapids, 4 cores, 1400
     random shapes with one core, split rows and split columns timed in turns:
     the bands gain from 9500 units, about 1.4 us on one core: 1.2-1.6x at 12000,
-    2x at 2^15 and 3x at 2^16. Larger products stay with the routes that write C in
-    row order."""
+    2x at 2^15 and 3x at 2^16. From 2^19 units `_short_k_large_ok` has the shapes
+    that still gain."""
     var m = c.rows
     var k = a.cols
     var cores = physical_cores()
     var work = m * ceildiv(c.cols, simd_width_of[dtype]()) * (k + 6)
+    var c_bytes = m * c.cols * size_of[Scalar[dtype]]()
     if work >= (1 << 19):
-        return False
+        if cores == 1 or m < 4 * cores or not _short_k_large_ok[dtype](c.cols, k, c_bytes):
+            return False
+        short_k_bands[dtype](
+            _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, cores
+        )
+        return True
     if cores == 1:
-        if m * c.cols * size_of[Scalar[dtype]]() > (1 << 20):
+        if c_bytes > (1 << 20):
             return False
         small_gemm(c, a, b)
         return True
@@ -3534,14 +3568,17 @@ def _cascade[
     elif (
         dtype == DType.float32
         and not _IS_16_REG
-        and 8 <= k <= 128
+        and 5 <= k <= 128
         and m >= 64
         and k * n <= 65536
     ):
         # f32 with a shallow K: B is a few KB and writing C dominates, so
         # the M-parallel no-pack kernel (6 x 4 vectors) beats packing B
         # for the column-parallel kernels: 640x255x8 57 -> 200 GFLOPS,
-        # 2048x255x16 2.3x, 500x1500x8 1.45x, 640x640x32 1.39x. K = 4
+        # 2048x255x16 2.3x, 500x1500x8 1.45x, 640x640x32 1.39x. K of
+        # 5 to 7 gains the most, past the shapes of `_short_k_large_ok`: the routes
+        # below ran 14437x302x5 at a third of this speed and 1387x3428x7 at
+        # 0.6x (Granite Rapids). K = 4
         # lost (4096x512x4 0.88x), and so did a B past 256 KB, which each
         # 6-row block re-reads (4096x4096x128 0.37x, 2048x2048x64 0.95x);
         # f64 measured level, so it keeps its routes.
