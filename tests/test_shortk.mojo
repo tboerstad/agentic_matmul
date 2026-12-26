@@ -126,6 +126,14 @@ def run[dtype: DType]() raises:
             check_empty[dtype](m, n)
     check[dtype](1500, 211, 3)
     check[dtype](1201, 299, 13)
+    # Bands of large products, and the limits of `_short_k_large_ok`.
+    for k in [2, 5, 7, 8, 10, 14]:
+        for n in [9, 16, 20, 35, 64, 129, 401]:
+            check[dtype](7001, n, k)
+            count += 1
+        check[dtype](45, 12001, k)
+        check[dtype](1187, 1100, k)
+        count += 2
     print("  ", dtype, count + 2, "shapes OK")
 
 
