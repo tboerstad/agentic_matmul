@@ -369,8 +369,8 @@ def _tiny_split_try[
     var m = c.rows
     var k = a.cols
     var vecs = ceildiv(c.cols, simd_width_of[dtype]())
-    if 1 <= k <= SHORT_MAX_K and m >= 16:
-        return _short_k_try[dtype](c, a, b)
+    if 1 <= k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
+        return True
     # The floors are for 4 cores: with more, each needs its share of work.
     var work = m * vecs * (k + 6) * 4 // max(physical_cores(), 4)
     if work < 8000:
@@ -413,7 +413,7 @@ def _short_k_try[
 
     Work is counted as in `_tiny_split_try`. Granite Rapids, 4 cores, 1400
     random shapes with one core, split rows and split columns timed in turns:
-    the bands gain from 11500 units, about 1.5 us on one core: 1.2-1.6x there,
+    the bands gain from 9500 units, about 1.4 us on one core: 1.2-1.6x at 12000,
     2x at 2^15 and 3x at 2^16. Larger products stay with the routes that write C in
     row order."""
     var m = c.rows
@@ -427,30 +427,34 @@ def _short_k_try[
             return False
         small_gemm(c, a, b)
         return True
-    if work < 11500:
-        small_gemm(c, a, b)
-        return True
-    # A quarter of that per worker.
-    var workers = min(cores, work // 2875)
-    # From about 15 us on one core a sleeping pool is always worth waking, from
-    # 3 us with another call just before, under that only in a loop.
-    if (
-        work >= (1 << 18)
-        or pool_ready(workers)
-        or (pool_is_warm() if work >= 20000 else loop_under_way())
-    ):
-        var alone = sole_begin()
-        var split = alone and pool_free()
-        if split:
-            short_k_bands[dtype](
-                _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, workers
-            )
-        sole_end()
-        if split:
-            return True
-    # Without the pool, products past the serial cutoff of the cascade go on to
-    # its threaded routes, which have a launcher of their own.
-    if m * c.cols * k >= (1 << 19):
+    # K 12-14 split better with the tiles of the older routes (f32 48x301x14
+    # 0.9x here).
+    if k > 11:
+        return False
+    # Past the serial cutoff of the cascade, products that don't split here go
+    # on to its threaded routes.
+    var large = m * c.cols * k >= (1 << 19)
+    # The floor is for 4 cores: with more, each needs its share of work.
+    if work * 4 >= 9500 * max(cores, 4):
+        # From about 25 us on one core a sleeping pool is always worth waking,
+        # from 3 us with another call just before, under that only in a loop. A
+        # large product doesn't ask, as the question makes the pool look warm to
+        # the cascade.
+        if (
+            work >= (1 << 18)
+            or pool_ready(cores)
+            or (not large and (pool_is_warm() if work >= 20000 else loop_under_way()))
+        ):
+            var alone = sole_begin()
+            var split = alone and pool_free()
+            if split:
+                short_k_bands[dtype](
+                    _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, cores
+                )
+            sole_end()
+            if split:
+                return True
+    if large:
         return False
     small_gemm(c, a, b)
     return True

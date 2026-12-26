@@ -1665,28 +1665,36 @@ registers, and goes down 32 rows of A at a time. Longer walks touch a new page o
 wide C with every row, and f64 300x840x2 after a pause ran at half the speed. The tile is 8 vectors wide up to K 3, 4 at
 K 7 and 2 at K 14. Sums run along K in order as before.
 
-On 4 cores it runs from 16 rows, split into one band of rows per core. The caller
-starts about 0.6 us before the helpers, so its band is longer by the work it does
-in that time. With a shorter head start it finished early and took a helper's band,
-whose rows of C then moved between the cores in every call: f64 124x74x4 took 3.1 us
-that way, 1.2 us with the right head start and 1.8 us on one core. The split pays
-from about 1.5 us of work on one core. A sleeping pool is woken on the second call
-in a row from about 3 us of work, and below that only in a longer loop.
+On 4 cores it runs from 16 rows and up to K 11, split into one band of rows per core;
+K 12-14 split better with the older tiles. The caller starts about 0.6 us before the
+helpers, so its band is longer by the work it does in that time. This share has a sharp
+optimum. If it is too short, the caller is done early and takes a helper's band, whose
+rows of C then move between the cores in every call: f64 124x74x4 took 3.1 us that way,
+1.1 us with the right share and 1.8 us on one core. If it is too long, the time grows in
+step (f64 347x57x2 1.5 us at 1500-1800 units, 2.2 us at 4000). A unit, one vector of C
+times K + 6, takes longer once a core's part of C leaves the L1, so the share falls from
+4000 units at a C of 75 KB to 1800 at 160 KB.
+
+The split pays from about 1.4 us of work on one core. A sleeping pool is woken on the
+second call in a row from about 3 us of work, and below that only in a longer loop.
 
 Kept on the older routes: the few rows that `short_k_ok` leaves out, C over 1 MB on
-one core, and on 4 cores products of 2^19 units and more (vectors of C times K + 6).
+one core, and on 4 cores products of 2^19 units and more.
 
-Granite Rapids VM, separate processes against main in random order, 60 random
-shapes of 2^4 to 2^21 multiply-adds per range of sizes, mean:
+Granite Rapids VM, separate processes against main, 60 random shapes per cell, geometric
+mean. In the loops the order of the shapes was shuffled for every process:
 
 | | f32 | f64 |
 |---|---|---|
-| 4 cores in a loop, 2^4 to 2^12 | 1.36x | 1.34x |
-| 4 cores in a loop, 2^12 to 2^16 | 1.20x | 1.10x |
-| 4 cores in a loop, 2^16 to 2^21 | 1.14x | 1.17x |
-| 4 cores, right after an f32 300^3 | 1.18x | 1.15x |
-| 4 cores, 2 ms apart (30 shapes) | 1.13x | 1.17x |
+| 4 cores in a loop, 2^4 to 2^12 | 1.31x | 1.30x |
+| 4 cores in a loop, 2^12 to 2^16 | 1.22x | 1.19x |
+| 4 cores in a loop, 2^16 to 2^21 | 1.15x | 1.18x |
+| 4 cores, right after an f32 300^3 | 1.14x | 1.13x |
+| 4 cores, 2 ms apart (30 shapes) | 1.12x | 1.07x |
 | 1 core in a loop, 2^4 to 2^20 | 1.27x | 1.23x |
+
+A few wide f64 products with 5-16 rows are slower on 4 cores: 11x971x3 0.89x, 16x374x6,
+14x700x9 and 5x1219x13 0.93x.
 
 Right after a large call, products of 2-6 rows under about 150 ns read up to 45 ns slower
 in some builds and level in others. They run the same instructions as before there; what

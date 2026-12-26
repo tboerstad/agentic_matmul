@@ -147,8 +147,11 @@ def short_k_bands[
     cores in every call: f64 124x74x4 took 3.1 us that way, 1.2 us this way and
     1.8 us on one core (Granite Rapids, 4 cores)."""
     var row = ceildiv(n, simd_width_of[dtype]()) * (k + 6)
-    # Each unit takes longer once C is past the L1.
-    var head = 6000 if m * n * size_of[Scalar[dtype]]() <= (48 << 10) else 4000
+    # A unit takes longer once a core's part of C leaves the L1, so fewer of them
+    # fit in that time: 4000 with a C of 75 KB and 1800 with 160 KB. A head start
+    # that is too short costs far more than one that is too long.
+    var kb = m * n * size_of[Scalar[dtype]]() >> 10
+    var head = 5000 if kb <= 48 else max(1800, min(4000, 4000 - (kb - 96) * 34))
     var nw = max(1, min(workers, m // 4))
     var extra = min(head // row, m // 2) if nw > 1 else 0
 
