@@ -270,6 +270,6 @@ def wide_stream_ok[dtype: DType](m: Int, n: Int, k: Int, cores: Int) -> Bool:
         if m <= 3:
             return kb >= (5900 if m == 2 else 6500) and n >= (128 if m == 2 else 500)
         if m == 4:
-            # 4x6066x575 0.9x, 4x810x3900 1.5x.
-            return n >= 800 and kb >= (8000 if n > 4 * k else 6000)
+            # 4x3000x1100 0.73x, 4x810x3900 1.5x.
+            return n >= 800 and kb >= (12000 if n > k else 6000)
         return kb >= 40000 and m <= 6 and n >= 800
