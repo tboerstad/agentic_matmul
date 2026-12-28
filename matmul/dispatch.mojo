@@ -531,17 +531,29 @@ def _short_k_try[
     var cores = physical_cores()
     var work = m * ceildiv(c.cols, simd_width_of[dtype]()) * (k + 6)
     var c_bytes = m * c.cols * size_of[Scalar[dtype]]()
+    if cores == 1:
+        # Past 64 MB of C it came out mixed (Granite Rapids, f32 3929x4746x3
+        # 0.83x, f64 1039x8112x5 0.93x).
+        if c_bytes > (64 << 20):
+            return False
+        if c_bytes > (1 << 20) and k >= 10:
+            # Two vectors of columns and up to half of a third: the routes with
+            # half-vector tiles win (f64 28000x17x12 0.89x, f32 28000x33x12
+            # 0.81x).
+            comptime W = simd_width_of[dtype]()
+            if 2 * W < c.cols and 2 * c.cols <= 5 * W:
+                return False
+            # A wide N that goes to matmul/rowstream.mojo (24x8000x14 0.90x).
+            if dtype == DType.float64 and k >= 12 and m <= 32 and row_stream_ok[dtype](m, c.cols, k):
+                return False
+        small_gemm(c, a, b)
+        return True
     if work >= (1 << 19):
-        if cores == 1 or m < 4 * cores or not _short_k_large_ok[dtype](c.cols, k, c_bytes):
+        if m < 4 * cores or not _short_k_large_ok[dtype](c.cols, k, c_bytes):
             return False
         short_k_bands[dtype](
             _ptr(c), c.cols, _ptr(a), k, _ptr(b), c.cols, m, c.cols, k, cores
         )
-        return True
-    if cores == 1:
-        if c_bytes > (1 << 20):
-            return False
-        small_gemm(c, a, b)
         return True
     # K 12-14 split better with the tiles of the older routes (f32 48x301x14
     # 0.9x here).
