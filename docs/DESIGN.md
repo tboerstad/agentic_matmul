@@ -2890,6 +2890,22 @@ shapes inside the gate, calls in a loop:
 With the caches evicted before each call, one core gained 1.8x in f64 and 1.5x
 in f32.
 
+The copy of B is laid out tile by tile, so that a tile reads one run of memory
+and not one per row of B: 1.02x in f64 and level in f32 on 60 shapes of the
+ranges above.
+
+One core gains long before C leaves the caches. MKL was 1.1-1.3x ahead there for
+K of 14-60 once C passed about 1 MB. From 450 rows, 150 columns and 0.7 MB in f64
+(650 rows, 240-2000 columns, 1 MB and K up to 66 in f32), and in f64 also from 80 rows
+by 2800 columns, the row order is the route now (`_row_order_serial_ok`). Granite
+Rapids, separate processes against main, random shapes in and around these limits:
+
+| | f64 | f32 |
+|---|---|---|
+| in a loop, tall C | mean 1.05x, best 1.24x, lowest 0.95x | mean 1.04x, best 1.16x, lowest 0.95x |
+| right after a large product, tall C | mean 1.07x, best 1.22x | mean 1.06x, best 1.27x |
+| in a loop, wide C | mean 1.05x, best 1.48x, lowest 0.97x | keeps its route |
+
 What did not work: sweeping B where it lies, without the copy (its rows are a
 page apart and it loses on several shapes), a B block of 2 MB (it falls
 out of the L2, 1024x1024x256 0.58x), and f32 on 4 cores (0.90-1.03x),
