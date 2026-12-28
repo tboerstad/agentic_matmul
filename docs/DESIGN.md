@@ -1638,6 +1638,22 @@ Handing those calls out in 16 pieces read the same as in 4. f32 with 14 columns
 gains only on some sizes of A, and under FAST the AMX tiles are up to 1.9x faster
 from 9 columns.
 
+### Tall products: a shorter K
+
+Turning B costs the same for any number of rows, so with 32 rows or more (64 in
+f64) dot products win from a shorter K (`_tall_ok`): with 3 columns of f32 from 16
+or 18 where the limit was 32, with 5 from 25 where it was 48. A K of whole vectors
+gains first, since a masked end of a row costs as much as a whole vector. Granite
+Rapids, 60 to 70 new random shapes inside these limits against main:
+
+| | f64 | f32 |
+|---|---|---|
+| 1 core, in a loop | 1.35x | 1.29x |
+| 1 core, right after a large product | 1.21x | 1.25x |
+| 4 cores, in a loop | 1.26x | 1.30x |
+| 4 cores, right after a large product | 1.16x | 1.19x |
+| 4 cores, a pause of 2 ms before each call | 1.16x | 1.14x |
+
 ### Few rows and a deep K: K split over the cores
 
 With the rows split, each core turns all of B, which with 16 rows by 6 columns on 4

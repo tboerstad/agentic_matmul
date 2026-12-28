@@ -118,6 +118,10 @@ def run[dtype: DType]() raises:
     for n in range(1, dot_max_n[dtype]() + 1):
         for k in range(1, 100):
             taken += check[dtype](13 + k % 7, n, k)
+            # A shorter K gains with more rows (`_tall_ok`).
+            if k >= 14 and k % 3 == n % 3:
+                taken += check[dtype](29 + 5 * (k % 11), n, k)
+                taken += check[dtype](200 + k, n, k)
         for m in range(1, 27):
             taken += check[dtype](m, n, 85)
         # Several K blocks (one block is 6144 steps of f32 at N = 1).
@@ -134,6 +138,7 @@ def run[dtype: DType]() raises:
             taken += check[dtype](work // k, 1, k)
     same_bits[dtype](61, 1, 1024)
     same_bits[dtype](400, 1, 300)
+    same_bits[dtype](3000, 3, 24)
     special[dtype]()
     var split = 0
     for n in range(1, dot_max_n[dtype]() + 1):
