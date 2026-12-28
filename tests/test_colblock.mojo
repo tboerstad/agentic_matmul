@@ -64,6 +64,10 @@ def run[dtype: DType]() raises:
     # cores and in f32 on one.
     check[dtype, True](121, 9603, 75, step=97)
     check[dtype, True](2503, 2101, 41, step=97)
+    # A tall C past the L2 and, in f64, a wide one: routed here on one core.
+    check[dtype, True](903, 701, 30, step=7)
+    check[dtype, True](461, 215, 201, step=3)
+    check[dtype, True](83, 2909, 25, step=11)
     # A C past 90 MB, routed here on up to 4 cores.
     check[dtype, True](5003, 5003, 17, step=997)
 
