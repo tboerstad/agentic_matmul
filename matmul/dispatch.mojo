@@ -72,6 +72,7 @@ from matmul.rowstream import (
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
 from matmul.smalltile import _ptr, chunk_sweep_gemm, deep_sweep_ok, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.widestream import wide_stream_gemm, wide_stream_ok
 from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
 from std.math import ceildiv
@@ -1929,6 +1930,16 @@ def _cascade[
     var m = a.rows
     var n = c.cols
     var k = a.cols
+
+    # f16 and bf16 with a few rows over a B past the L2, read in the order it is
+    # stored (matmul/widestream.mojo). Unmeasured on parts with AMX-FP16.
+    comptime if (
+        (dtype == DType.float16 or dtype == DType.bfloat16)
+        and not FAST and not _IS_16_REG and not _HAS_AMX_FP16_TARGET and simd_width_of[DType.float32]() == 16
+    ):
+        if m >= 2 and m <= 20 and n * k >= 280_000 and wide_stream_ok[dtype](m, n, k, physical_cores()):
+            wide_stream_gemm(c, a, b, physical_cores())
+            return
 
     # bf16 with 33 to 470 rows, few columns and a deep K, in bands of rows on AMX
     # tiles (matmul/bf16few.mojo). Ahead of the dot products from 4 columns.

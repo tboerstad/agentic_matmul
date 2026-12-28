@@ -2845,6 +2845,30 @@ cores' L2s hold together, each core keeps its slice in its own L2 and the
 column panels win (4x97x16751 0.75x). A split of N instead of K lost
 nearly everywhere: each core then reads short pieces of every row.
 
+### The same for f16 and bf16
+
+matmul/widestream.mojo walks B the same way for the two dtypes that compute in
+f32: 24 rows of B side by side, widened as the tile loads them, C in f32 in the L2
+until K is done. The kernels before it read B in column strips of up to four vectors
+by 256 rows, which one Emerald Rapids core brought in at about 10 GB/s even from
+the L2 (2x2556x280: 13 us on four cores, 90 to 150 us on one, now about 50).
+
+Taken from 2 to 12 rows of f16 (20 on four cores over 40 MB of B) and 2 to 6 rows of
+bf16, once B is past the L2 of the cores at work; `wide_stream_ok` has the limits and
+the numbers. Within them 1.3 to 1.45x on average, up to 3.7x.
+
+Two things that mattered:
+
+- Software prefetch near the end of a row has to jump to the first columns of the next
+  group of rows. Without that, C under about 1500 columns read 0.7 to 0.9x instead of
+  1.1 to 1.5x.
+- On four cores a split of K beats a split of the columns (1.5x against 1.0x),
+  although the cores have to add up their parts of C afterwards.
+
+Tried and left out: `vdpbf16ps` on pairs of rows of B for bf16. It halves the vectors
+to multiply, but each instruction takes longer than an FMA here, and it read 0.65 to
+1.0x of the FMA version on 16 shapes.
+
 ## Shallow K over a big C: write C in row order
 
 The other f32 and f64 routes finish a column tile over all rows before they

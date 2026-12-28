@@ -84,7 +84,8 @@ The code targets Mojo 1.4.0 (it was ported from 1.0.0b3 in December 2026).
   `mojo -I . tests/test_bf16rows.mojo` and `mojo -I . tests/test_bf16few.mojo`
   for the bf16 row-split and few-row kernels, and
   `mojo -I . tests/test_rowdot.mojo` and `mojo -I . tests/test_widedots.mojo`
-  for few columns
+  for few columns, and `mojo -I . tests/test_widestream.mojo` for a few rows of
+  f16 or bf16 over a large B
 
 ## Judging a perf change (read before you claim a win or a loss)
 
