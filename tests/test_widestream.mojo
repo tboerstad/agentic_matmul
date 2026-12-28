@@ -1,6 +1,5 @@
 # The kernel for a few rows of f16 or bf16 over a large B (matmul/widestream.mojo),
-# called directly on 1 to 4 threads, and through the dispatch at the ends of its
-# limits. Needs AVX-512; elsewhere it prints SKIP.
+# called directly on 1 to 4 threads, and through the dispatch. Needs AVX-512; elsewhere it prints SKIP.
 #
 # The bound per element is relative to sum |a||b|: f32 rounding over K terms, and
 # one rounding of the result to the dtype.
@@ -21,10 +20,10 @@ def fill[dtype: DType](mut m: Matrix[dtype], seed: Int):
 
 
 def close[dtype: DType](c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], what: String) raises:
-    """Every element for small products, about 40 columns spread over C and its last
-    ones for large ones."""
+    """Every element, or for a large B about 40 columns spread over C and its last
+    ones."""
     comptime EPS = 2.0 ** -11 if dtype == DType.float16 else 2.0 ** -8
-    var skip = 1 if c.cols < 200 else c.cols // 40
+    var skip = 1 if c.cols * a.cols < 500_000 else c.cols // 40
     for i in range(c.rows):
         var j = 0
         while j < c.cols:
@@ -72,7 +71,8 @@ def check_special[dtype: DType]() raises:
 
 
 def limits[dtype: DType](shapes: List[Tuple[Int, Int, Int, Int]]) raises:
-    """Shapes the dispatch gives to this kernel: cores, rows, columns, K."""
+    """Shapes the dispatch gives to this kernel on so many cores: cores, rows,
+    columns, K."""
     for s in shapes:
         if not wide_stream_ok[dtype](s[1], s[2], s[3], s[0]):
             raise Error("not a shape for this kernel", s[1], s[2], s[3])
@@ -109,5 +109,12 @@ def main() raises:
         (1, 2, 1000, 740), (1, 3, 129, 11910), (1, 4, 701, 2120), (1, 5, 1501, 1000), (1, 6, 1501, 1920),
         (4, 2, 128, 23601), (4, 3, 501, 6650), (4, 4, 801, 3850), (4, 6, 2049, 10001),
     ])
+    # Shapes that lost against other kernels stay out.
+    for s in [(1, 12, 192, 11706), (1, 3, 145, 504), (4, 5, 100000, 32), (4, 9, 15000, 250), (4, 1, 4000, 4000), (3, 4, 4000, 4000)]:
+        if wide_stream_ok[DType.float16](s[1], s[2], s[3], s[0]):
+            raise Error("this kernel is not for", s[1], s[2], s[3])
+    for s in [(1, 9, 5551, 252), (4, 5, 3904, 4320), (4, 3, 8000, 420)]:
+        if wide_stream_ok[DType.bfloat16](s[1], s[2], s[3], s[0]):
+            raise Error("this kernel is not for", s[1], s[2], s[3])
     print("  the ends of the limits | OK")
     print("ALL OK")

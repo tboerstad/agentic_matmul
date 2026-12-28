@@ -1,4 +1,4 @@
-"""Few rows of A over a B past the L2, for f16 and bf16 (AVX-512).
+"""Few rows of A over a large B, for f16 and bf16 (AVX-512).
 
 The walk of matmul/rowstream.mojo for the two dtypes that compute in f32. With
 few rows each element of B feeds only that many multiply-adds, so the call runs
@@ -18,6 +18,7 @@ from matmul.fork_join import fork_join
 from matmul.matrix import Matrix
 from matmul.workspace import Scratch
 from std.math import ceildiv
+from std.memory import stack_allocation
 from std.sys.intrinsics import (
     PrefetchOptions,
     masked_load,
@@ -113,8 +114,7 @@ def _slice[
 ):
     """C = A * B in f32 for one core."""
     var blocks = ceildiv(m, _MR)
-    var buf = Array[Float32, _MR * (_KC + _KC // 2)](uninitialized=True)
-    var ap = _Out(unsafe_from_address=Int(buf.unsafe_ptr()))
+    var ap = _Out(unsafe_from_address=Int(stack_allocation[_MR * (_KC + _KC // 2), Float32, alignment=64]()))
     var p0 = 0
     while p0 < k:
         # A short rest joins the last group.
@@ -156,7 +156,7 @@ def wide_stream_gemm[
 ](
     mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], workers: Int
 ):
-    """C = A * B with K split over up to `workers` threads."""
+    """C = A * B with K split over up to `workers` threads. K is at least 1."""
     var m = a.rows
     var n = c.cols
     var k = a.cols
@@ -231,11 +231,13 @@ def wide_stream_ok[dtype: DType](m: Int, n: Int, k: Int, cores: Int) -> Bool:
     3.7x) and 1.42x on four, bf16 1.30x and 1.31x. About the same right after an
     f32 product and with calls 4 ms apart (78 shapes).
 
-    Out: a B in the L2 (one core) or in the L2 of all four, which the other
-    kernels read as fast (3x145x504 0.9x), and narrow C, whose rows are over
+    Out: a smaller B, most of which stays in the L2 (of all four cores), where the
+    other kernels read it as fast (3x145x504 0.9x), and narrow C, whose rows are over
     before the prefetchers follow them (12x192x11706 0.76x). bf16 with more rows
     is ahead on tiles (9x5551x252 0.86x), on four cores already 5 rows over a B
-    under 40 MB (5x3904x4320 0.9x)."""
+    under 40 MB (5x3904x4320 0.9x). On four cores a wide C over a short K, whose
+    parts cost more to add up than the split of K saves (f16 5x100000x32 0.41x,
+    8x33000x112 0.73x, 9x15000x250 0.90x, bf16 3x8000x420 0.79x)."""
     # B in KB.
     var kb = n * k >> 9
     if m < 2 or m > 20 or n < 128 or kb < 560:
@@ -247,7 +249,7 @@ def wide_stream_ok[dtype: DType](m: Int, n: Int, k: Int, cores: Int) -> Bool:
             if m <= 4:
                 return kb >= 1100
             return m <= 12 and kb >= 1430 and n >= (240 if m < 10 else 700)
-        if cores != 4:
+        if cores != 4 or n > (64 if m <= 3 else (32 if m <= 5 else 20)) * k:
             return False
         if m <= 5:
             return kb >= 5000
@@ -263,8 +265,11 @@ def wide_stream_ok[dtype: DType](m: Int, n: Int, k: Int, cores: Int) -> Bool:
             if m == 4:
                 return kb >= 2900 and n >= 700
             return kb >= (2900 if m == 5 else 5600) and m <= 6 and n >= 1500
-        if cores != 4:
+        if cores != 4 or n > (32 if m == 2 else (16 if m == 3 else 12)) * k:
             return False
         if m <= 3:
             return kb >= (5900 if m == 2 else 6500) and n >= (128 if m == 2 else 500)
-        return kb >= (6000 if m == 4 else 40000) and m <= 6 and n >= 800
+        if m == 4:
+            # 4x6066x575 0.9x, 4x810x3900 1.5x.
+            return n >= 800 and kb >= (8000 if n > 4 * k else 6000)
+        return kb >= 40000 and m <= 6 and n >= 800

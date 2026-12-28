@@ -1931,7 +1931,7 @@ def _cascade[
     var n = c.cols
     var k = a.cols
 
-    # f16 and bf16 with a few rows over a B past the L2, read in the order it is
+    # f16 and bf16 with a few rows over a large B, read in the order it is
     # stored (matmul/widestream.mojo). Unmeasured on parts with AMX-FP16.
     comptime if (
         (dtype == DType.float16 or dtype == DType.bfloat16)

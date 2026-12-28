@@ -2854,7 +2854,8 @@ by 256 rows, which one Emerald Rapids core brought in at about 10 GB/s even from
 the L2 (2x2556x280: 13 us on four cores, 90 to 150 us on one, now about 50).
 
 Taken from 2 to 12 rows of f16 (20 on four cores over 40 MB of B) and 2 to 6 rows of
-bf16, once B is past the L2 of the cores at work; `wide_stream_ok` has the limits and
+bf16, once B is around the size of the L2 of the cores at work (from 0.6 to 3 MB on one,
+5 to 10 MB on four; bf16 with 5 or 6 rows 40 MB); `wide_stream_ok` has the limits and
 the numbers. Within them 1.3 to 1.45x on average, up to 3.7x.
 
 Two things that mattered:
@@ -2863,7 +2864,8 @@ Two things that mattered:
   group of rows. Without that, C under about 1500 columns read 0.7 to 0.9x instead of
   1.1 to 1.5x.
 - On four cores a split of K beats a split of the columns (1.5x against 1.0x),
-  although the cores have to add up their parts of C afterwards.
+  although the cores have to add up their parts of C afterwards. With a very wide C and a
+  short K that turns around (f16 5x100000x32 0.41x of main), so those are out.
 
 Tried and left out: `vdpbf16ps` on pairs of rows of B for bf16. It halves the vectors
 to multiply, but each instruction takes longer than an FMA here, and it read 0.65 to
