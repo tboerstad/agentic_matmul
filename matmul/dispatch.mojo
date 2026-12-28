@@ -29,7 +29,7 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.dotrows import dot_ksplit_gemm, dot_ksplit_ok, dot_rows_gemm, dot_rows_ok, dot_rows_work, dot_split_pays
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
-from matmul.bf16few import bf16_bands_try, bf16_few_try
+from matmul.bf16few import bf16_bands_try, bf16_few_try, bf16_row_bands_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
@@ -1763,6 +1763,8 @@ def matmul_dispatch[
                                                estimated time (matmul/bf16pick.mojo)
         bf16 + AMX, M in 2..48   bf16_few_gemm  few rows, 32 to 64 columns of B at a time
                                                (`bf16_few_try`)
+        bf16 + AMX, small B      bf16_row_bands_try  from 49 rows on four cores while the pool is
+                                               warm: a band of rows each
         bf16 + AMX, N in 4..48   bf16_bands_try  33 to 470 rows over a deep K, in bands
                                                of up to 48 rows, K split over the cores
         bf16 + AMX, M >= 8       amx_bf16_gemm  tdpbf16ps tile kernel, K from 16, or from
@@ -1951,6 +1953,17 @@ def _cascade[
         if m >= 2 and m <= 20 and n * k >= 280_000 and wide_stream_ok[dtype](m, n, k, physical_cores()):
             wide_stream_gemm(c, a, b, physical_cores())
             return
+
+    # bf16 from 49 rows over a small B on four cores: a quarter of the rows each, in
+    # bands on AMX tiles (matmul/bf16few.mojo).
+    comptime if dtype == DType.bfloat16 and CompilationTarget.has_intel_amx():
+        if m >= 49 and m <= 420 and n >= 4 and k >= 16 and n * k <= (1 << 19) and amx_bf16_usable():
+            if bf16_row_bands_try(
+                rebind[Matrix[DType.bfloat16]](c),
+                rebind[Matrix[DType.bfloat16]](a),
+                rebind[Matrix[DType.bfloat16]](b),
+            ):
+                return
 
     # bf16 with 33 to 470 rows, few columns and a deep K, in bands of rows on AMX
     # tiles (matmul/bf16few.mojo). Ahead of the dot products from 4 columns.

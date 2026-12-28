@@ -8,7 +8,8 @@
 # Run from the repo root: mojo -I . tests/test_bf16few.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
 from matmul.amx import amx_bf16_usable
-from matmul.bf16few import bf16_bands_gemm, bf16_few_gemm
+from matmul.bf16few import bf16_bands_gemm, bf16_few_gemm, bf16_row_bands_gemm, bf16_row_bands_ok
+from matmul.cpu_cache import physical_cores
 from std.math import isfinite, isnan
 from std.utils.numerics import inf, nan
 
@@ -80,6 +81,9 @@ def check_bands(m: Int, n: Int, k: Int) raises:
         var c = Matrix[BF](m, n, fill=nan[BF]())
         bf16_bands_gemm(c, a, b, w)
         same(c, want, String("bands K=", k, " threads=", w))
+        var c2 = Matrix[BF](m, n, fill=nan[BF]())
+        bf16_row_bands_gemm(c2, a, b, w)
+        same(c2, want, String("row bands K=", k, " threads=", w))
     var c3 = Matrix[BF](m, n, fill=nan[BF]())
     for _ in range(20):
         matmul_dispatch(c3, a, b)
@@ -141,6 +145,15 @@ def main() raises:
     check_bands(77, 47, 1777)
     check_bands(101, 7, 9681)
     check_bands(211, 9, 4333)
+    # The rows split over four cores, one of them with K taken in pieces.
+    for s in [(68, 58, 2135), (49, 250, 200), (88, 91, 399), (192, 1100, 17), (294, 4, 846), (97, 201, 1301)]:
+        if physical_cores() == 4 and not bf16_row_bands_ok(s[0], s[1], s[2]):
+            raise Error("not a shape for the row split", s[0], s[1], s[2])
+        check_bands(s[0], s[1], s[2])
+    check_bands(50, 201, 3601)
+    for s in [(192, 256, 512), (68, 1190, 109), (52, 12, 15000), (234, 256, 289), (48, 100, 400), (60, 60, 100)]:
+        if bf16_row_bands_ok(s[0], s[1], s[2]):
+            raise Error("the row split is not for", s[0], s[1], s[2])
     for v in [inf[BF](), -inf[BF](), nan[BF]()]:
         check_special(v)
     print("  inf and NaN | OK")

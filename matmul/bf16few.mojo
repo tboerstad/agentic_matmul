@@ -18,7 +18,8 @@ a tile product on 4 rows take a quarter of the time of one on 16. A very deep K
 is taken in pieces (`_piece`).
 
 More rows, with few columns and a deep K, go in bands of up to 48 rows
-(`bf16_bands_gemm`).
+(`bf16_bands_gemm`). Up to 192 rows over a small B are split over four cores, one
+band each (`bf16_row_bands_gemm`).
 
 On several cores the workers split the columns, or K where the columns are few
 and K is deep: each worker then sums its part of K, and the caller adds the
@@ -433,6 +434,48 @@ def bf16_bands_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers:
     ws.release()
 
 
+def bf16_row_bands_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], workers: Int):
+    """C = A * B with the rows split over up to `workers` threads, each taking
+    its part in even bands of up to 48 rows. Every band packs B anew, a K step at a
+    time in the L1. The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+    comptime if not CompilationTarget.has_intel_amx():
+        return
+    var cv = c.noalias_view()
+    var av = a.noalias_view()
+    var bv = b.noalias_view()
+    var m = a.rows
+    var n = b.cols
+    var steps = ceildiv(a.cols, 32)
+    var w = max(1, min(workers, m))
+    var each = ceildiv(m, _BAND * w)
+    var bands = w * each
+    var piece = _piece(n, steps)
+    # Sums that outlive a strip, for the next piece of K, and a spare line.
+    var per = ceildiv(n, 32) * _STRIP + 16
+    var ws = Scratch(per * w * 4 + 64 if steps > piece else 0)
+    var base = _Accs(unsafe_from_address=(Int(ws.ptr) + 63) & ~63)
+    var far = a.cols * n >= (1 << 19)
+    var none = _BPtr(unsafe_from_address=64)
+
+    def rows_part(x: Int) {imm}:
+        for q in range(x * each, (x + 1) * each):
+            var i = m * q // bands
+            var rows = m * (q + 1) // bands - i
+            var at = _rows_of(av, i, rows)
+            var ct = _rows_of(cv, i, rows)
+            var parts = base + x * per
+            comptime for R in range(1, 4):
+                if _blocks(rows) == R:
+                    if far:
+                        _few_worker[R, True, False](bv, at, ct, 0, steps, 0, n, parts, True, none, 0, piece)
+                    else:
+                        _few_worker[R, False, False](bv, at, ct, 0, steps, 0, n, parts, True, none, 0, piece)
+
+    fork_join(rows_part, w)
+    amx_threads_done(w)
+    ws.release()
+
+
 @always_inline
 def _add_parts[
     R: Int, c_org: MutOrigin
@@ -631,6 +674,64 @@ def _bands_four_ok(m: Int, n: Int, k: Int) -> Bool:
     if n == 32 and k < 8000:
         return False
     return k >= 20 * m and (n <= 16 or (m <= 100 and k >= 1400))
+
+
+def bf16_row_bands_ok(m: Int, n: Int, k: Int) -> Bool:
+    """The shapes for `bf16_row_bands_gemm` on four cores: B small enough to be
+    packed anew for every band. Emerald Rapids, 680 random shapes against the
+    dispatch in turns in one process: 1.36x (geometric mean) on the 312 that pass.
+
+    Out: a larger B (68x1190x109 0.71x), whole tiles of N from 128 columns past K 32
+    (192x256x512 0.57x, 96x640x200 0.67x), more than 192 rows, two bands for each
+    thread, unless B is narrow (234x256x289 0.64x), and under 2^19
+    multiply-adds, where the threads cost what they save."""
+    if m < 49 or k < 16 or physical_cores() != 4:
+        return False
+    var elems = n * k
+    var work = m * elems
+    # Past that depth a K split leads: 52x12x15000 0.77x, 260x30x8300 0.84x.
+    var most = 12000
+    if m > 192:
+        most = 6000 if n <= 16 else (3000 if n < 32 else 1500)
+    elif m < 100:
+        most = 5000
+    if k > most:
+        return False
+    if n <= 32:
+        return n >= 4 and m <= (320 if n == 32 else 420) and k >= 40 and elems <= (1 << 19) and work >= (300_000 if n <= 16 else 500_000)
+    if m > 192 or work < 600_000:
+        return False
+    if n % 32 == 0 and n >= 128 and k > 32:
+        # The main sweep has whole tiles and splits the columns evenly.
+        if m <= 64:
+            return elems <= (1 << 16) and n <= 640
+        return n >= 160 and n <= 192 and k <= 200
+    if n >= 256:
+        return elems <= (62_000 if n >= 900 else 105_000)
+    if n <= 64 or elems <= (1 << 17):
+        return elems <= (1 << 18) or (m >= 100 and elems <= (1 << 19))
+    return n <= 208 and k >= 300 and elems <= (400_000 if n <= 128 else 270_000)
+
+
+def bf16_row_bands_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:
+    """C = A * B with the rows split over four cores, if that is the fastest for the
+    shape and the helpers are up; False, with nothing done, otherwise. Under 2^20
+    `bf16_loop_gemm` decides, except about a narrow N, which would go to other
+    routes first. The caller guarantees AMX-BF16 (`amx_bf16_usable`)."""
+    var n = b.cols
+    var work = a.rows * n * a.cols
+    if work < (1 << 20) and n > 32:
+        return False
+    if not bf16_row_bands_ok(a.rows, n, a.cols) or not pool_warm_peek():
+        return False
+    if work < (1 << 20) and not amx_loop(4):
+        return False
+    var runs = sole_begin() and pool_ready(4)
+    if runs:
+        bf16_row_bands_gemm(c, a, b, 4)
+        amx_note_awake()
+    sole_end()
+    return runs
 
 
 def bf16_bands_try(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF]) -> Bool:

@@ -1716,6 +1716,26 @@ take this route, geometric mean of the best times:
 At N = 32 on four cores the row split writes whole lines of C and stays ahead
 (96x32x2048 0.79x).
 
+## bf16 from 49 rows over a small B on four cores: a band of rows each
+
+Between the few-row kernels and the large sweeps four cores helped little: 68x58x2135
+took 24 us on four cores and 27 us on one. A K split of it left each thread 24 KB of
+sums, and passing those between the cores cost about 8 us, 5 ns for each line read
+from another core and 10 ns for each line taken back to write. Splitting the columns
+left cores idle, and the row split of bf16rows.mojo copies A and all of B into the L2
+first.
+
+`bf16_row_bands_gemm` (matmul/bf16few.mojo) gives each core a quarter of the rows, one
+band for the few-row kernel. The tiles take as many rows as the band has, A is read
+where it lies, and B is packed 32 rows at a time in the L1. Each core packs all of
+B, so it has to be small: up to about 2^17 elements, more for a narrow one. Emerald
+Rapids, separate processes in turns against main, new random shapes, geometric mean of
+the best times: 1.32x in a loop (90), 1.25x right after an f32 product (32), level 4 ms
+apart (26), an f32 128^3 product right after one of these level (12).
+
+Whole tiles of N from 128 columns stay with the main sweep, and a very deep K with the
+K splits. Core counts other than 4 are unmeasured and keep the older routes.
+
 B's K blocks are 24 KB, and 64 KB when A is past 2.5 MB. With the short block a
 large A lost up to half its speed right after another call, since every block
 starts all of A's row streams again. A software prefetch of A and 4 rows per tile
