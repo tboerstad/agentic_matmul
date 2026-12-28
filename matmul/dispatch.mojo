@@ -26,7 +26,7 @@ from matmul.amx import (
 )
 from matmul.cpu_cache import l2_cache_size, physical_cores
 from matmul.kpack import ksplit_packed_gemm
-from matmul.dotrows import dot_ksplit_gemm, dot_ksplit_ok, dot_rows_gemm, dot_rows_ok, dot_rows_work
+from matmul.dotrows import dot_ksplit_gemm, dot_ksplit_ok, dot_rows_gemm, dot_rows_ok, dot_rows_work, dot_split_pays
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
 from matmul.bf16few import bf16_bands_try, bf16_few_try
@@ -608,11 +608,10 @@ def _dots_may_split(work: Int, cores: Int) -> Bool:
 def _dot_rows[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
-    """`dot_rows_gemm` on one core or, from 5800 FMAs (about 1 us) on 4 cores,
-    on all."""
+    """`dot_rows_gemm` on one core or, where `dot_split_pays`, on all."""
     var cores = physical_cores()
     var work = dot_rows_work[dtype](a.rows, c.cols, a.cols)
-    if cores == 1 or work * 4 < 5800 * cores:
+    if cores == 1 or not dot_split_pays[dtype](a.rows, c.cols, a.cols):
         dot_rows_gemm(c, a, b, 1)
     elif work >= (1 << 17):
         dot_rows_gemm(c, a, b, cores)

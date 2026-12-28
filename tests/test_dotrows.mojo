@@ -127,6 +127,13 @@ def run[dtype: DType]() raises:
         taken += check[dtype](300, n, 1100)
         # A past 2.5 MB: longer K blocks.
         taken += check[dtype](71, n, 13001)
+    # One column in the sizes whose rows several cores share, with K a whole
+    # number of steps too, and the same bits with the helpers up and asleep.
+    for k in [40, 120, 128, 1001, 1600, 3200]:
+        for work in [51000, 70000, 125000, 250000]:
+            taken += check[dtype](work // k, 1, k)
+    same_bits[dtype](61, 1, 1024)
+    same_bits[dtype](400, 1, 300)
     special[dtype]()
     var split = 0
     for n in range(1, dot_max_n[dtype]() + 1):
