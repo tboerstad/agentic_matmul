@@ -32,6 +32,7 @@ from matmul.amx import (
     amx_shape_ok,
     amx_threads_done,
 )
+from matmul.bf16few import bf16_row_bands_gemm, bf16_row_bands_ok
 from matmul.cpu_cache import physical_cores
 from matmul.fork_join import amx_recent, fork_join, pool_active_within, pool_ready
 from matmul.hilo import _claim
@@ -723,8 +724,12 @@ def bf16_loop_gemm(mut c: Matrix[_BF], a: Matrix[_BF], b: Matrix[_BF], pre: Int 
         return False
     var columns = _loop_columns_ok(m, n, k, workers)
     var rows = _loop_rows_ok(m, n, k, workers)
-    if not (rows or columns) or not amx_loop(workers):
+    var bands = pre == 0 and bf16_row_bands_ok(m, n, k)
+    if not (rows or columns or bands) or not amx_loop(workers):
         return False
+    if bands:
+        bf16_row_bands_gemm(c, a, b, workers)
+        return True
     if rows and not (columns and n % 32 == 0 and (n == 128 or n >= 224 or k % 32 == 0)):
         bf16_rows_gemm(c, a, b, workers, pre, pre_panel)
         return True
