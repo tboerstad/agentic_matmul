@@ -151,7 +151,7 @@ def main() raises:
             raise Error("not a shape for the row split", s[0], s[1], s[2])
         check_bands(s[0], s[1], s[2])
     check_bands(50, 201, 3601)
-    for s in [(192, 256, 512), (68, 1190, 109), (52, 12, 15000), (234, 256, 289), (48, 100, 400), (60, 60, 100)]:
+    for s in [(192, 256, 512), (64, 192, 256), (96, 64, 128), (68, 1190, 109), (52, 12, 15000), (234, 256, 289), (48, 100, 400), (60, 60, 100)]:
         if bf16_row_bands_ok(s[0], s[1], s[2]):
             raise Error("the row split is not for", s[0], s[1], s[2])
     for v in [inf[BF](), -inf[BF](), nan[BF]()]:

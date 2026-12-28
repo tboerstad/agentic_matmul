@@ -1713,7 +1713,7 @@ take this route, geometric mean of the best times:
 | right after an f32 product | 1.83x | 1.47x |
 | 4 ms apart | 1.60x | 1.51x |
 
-At N = 32 on four cores the row split writes whole lines of C and stays ahead
+At N = 32 on four cores a row split writes whole lines of C and stays ahead
 (96x32x2048 0.79x).
 
 ## bf16 from 49 rows over a small B on four cores: a band of rows each
@@ -1730,11 +1730,12 @@ band for the few-row kernel. The tiles take as many rows as the band has, A is r
 where it lies, and B is packed 32 rows at a time in the L1. Each core packs all of
 B, so it has to be small: up to about 2^17 elements, more for a narrow one. Emerald
 Rapids, separate processes in turns against main, new random shapes, geometric mean of
-the best times: 1.32x in a loop (90), 1.25x right after an f32 product (32), level 4 ms
+the best times: 1.24-1.33x in a loop (three sets, 134 in all; 1.24x with mostly round
+sizes), 1.2-1.4x right after an f32 product (59), level 4 ms
 apart (26), an f32 128^3 product right after one of these level (12).
 
-Whole tiles of N from 128 columns stay with the main sweep, and a very deep K with the
-K splits. Core counts other than 4 are unmeasured and keep the older routes.
+Products with N and K both a multiple of 32 mostly stay with the main sweep, which has
+whole tiles there (64x192x256 0.7x), and a very deep K with the K splits. Core counts other than 4 are unmeasured and keep the older routes.
 
 B's K blocks are 24 KB, and 64 KB when A is past 2.5 MB. With the short block a
 large A lost up to half its speed right after another call, since every block
