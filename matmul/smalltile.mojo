@@ -221,6 +221,80 @@ def chunk_sweep_gemm[
             )
 
 
+def _ahead_sweep[
+    dtype: DType, RMAX: Int, VMAX: Int, ACC: Bool
+](
+    c: WalkPtr[dtype], a: WalkPtr[dtype], b: WalkPtr[dtype],
+    m: Int, n: Int, lda: Int, k: Int,
+):
+    """C = A * B (C += A * B under ACC) in the tiles of `_even_sweep`, each
+    prefetching its own columns of B some rows further down: 8 for the first
+    row block, which brings them in, and 4 for the later ones."""
+    comptime W = simd_width_of[dtype]()
+    var blocks = ceildiv(m, RMAX)
+    var rows = m // blocks
+    var more_rows = m - rows * blocks
+    var vecs = ceildiv(n, W)
+    var tiles = ceildiv(vecs, VMAX)
+    var width = vecs // tiles
+    var more_vecs = vecs - width * tiles
+    var j = 0
+    for y in range(tiles):
+        var tv = width + (1 if y < more_vecs else 0)
+        var cols = min(tv * W, n - j)
+        var tail = cols - (tv - 1) * W
+        comptime for v in range(1, VMAX + 1):
+            if tv == v:
+                var i = 0
+                for x in range(blocks):
+                    var r = rows + (1 if x < more_rows else 0)
+                    walk_block[dtype, RMAX, v, ACC, PREFETCH=True](
+                        c + (i * n + j), n, a + i * lda, lda, b + j, n,
+                        k, r, tail, (8 if x == 0 else 4) * n,
+                    )
+                    i += r
+        j += cols
+
+
+def few_rows_gemm[
+    dtype: DType
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B with few rows on the calling thread, for a B that comes from
+    the L2. The fewer the rows, the more vectors a tile spans, which keeps the
+    sums that take turns at 16 or more. The hardware prefetchers don't follow a
+    tile down B's rows, so the tiles ask for them ahead of time. K goes in
+    pieces of at most 512."""
+    comptime KC = 512
+    var cp = _ptr(c)
+    var ap = _ptr(a)
+    var bp = _ptr(b)
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+
+    def piece[RMAX: Int, VMAX: Int]() {imm cp, imm ap, imm bp, imm m, imm n, imm k}:
+        # One piece even for K = 0, which writes the zeros.
+        for p in range(0, max(1, k), KC):
+            var steps = min(KC, k - p)
+            if p == 0:
+                _ahead_sweep[dtype, RMAX, VMAX, False](cp, ap, bp, m, n, k, steps)
+            else:
+                _ahead_sweep[dtype, RMAX, VMAX, True](
+                    cp, ap + p, bp + p * n, m, n, k, steps
+                )
+
+    if m <= 2:
+        piece[2, 8]()
+    elif m == 3:
+        piece[3, 7]()
+    elif m <= 5:
+        piece[5, 5]()
+    elif m == 6 or 10 <= m <= 12:
+        piece[6, 4]()
+    else:
+        piece[9, 3]()
+
+
 @always_inline
 def _band_start(w: Int, total: Int, nw: Int, extra: Int) -> Int:
     """Where worker w's band of `total` units starts when worker 0 takes
