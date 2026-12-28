@@ -10,7 +10,7 @@
 # Run from the repo root: mojo -I . tests/test_hiloslices.mojo
 from matmul import Matrix, matmul_dispatch, matmul_prepacked, pack_b
 from matmul.amx import amx_bf16_usable
-from matmul.hiloslices import f16_slices_gemm
+from matmul.hiloslices import _slices_ok, f16_slices_gemm
 from std.math import abs, isfinite
 from std.memory import bitcast
 from std.utils.numerics import inf, nan
@@ -105,14 +105,17 @@ def check_special(v: Float16) raises:
             if f16_slices_gemm(c, a, b, 3):
                 raise Error("took an operand with an inf or a NaN")
     # A shape the dispatch gives to this kernel: the special value arrives.
-    var a = Matrix[F16](60, 2302, fill=Float16(1))
-    var b = Matrix[F16](2302, 40, fill=Float16(0.5))
-    var c = Matrix[F16](60, 40)
-    a[59, 2301] = v
-    for _ in range(5):
-        matmul_dispatch(c, a, b)
-    if isfinite(c[59, 0]) or c[0, 0] != Float16(1151):
-        raise Error("the dispatch lost or spread an inf or a NaN")
+    # With 70x30 it is asked early in the dispatch.
+    for s in [(60, 40), (70, 30)]:
+        var m = s[0]
+        var a = Matrix[F16](m, 2302, fill=Float16(1))
+        var b = Matrix[F16](2302, s[1], fill=Float16(0.5))
+        var c = Matrix[F16](m, s[1])
+        a[m - 1, 2301] = v
+        for _ in range(5):
+            matmul_dispatch(c, a, b)
+        if isfinite(c[m - 1, 0]) or c[0, 0] != Float16(1151):
+            raise Error("the dispatch lost or spread an inf or a NaN")
 
 
 def main() raises:
@@ -129,13 +132,11 @@ def main() raises:
         for d in range(3):
             check(ms[i], ns[(i + 4 * d) % len(ns)], ks[(3 * i + d) % len(ks)])
     # Shapes the dispatch gives to this kernel, at the ends of its limits.
-    check(49, 17, 2500)
-    check(130, 33, 1201)
-    check(260, 49, 800)
-    check(65, 533, 803)
-    check(512, 40, 1540)
-    check(70, 60, 2030)
-    check(95, 608, 1000)
+    for s in [(49, 17, 2500), (130, 33, 1201), (66, 23, 2000), (66, 25, 900), (128, 32, 1024),
+              (260, 49, 800), (65, 533, 803), (512, 40, 1540), (70, 60, 2030), (95, 608, 1000)]:
+        if not _slices_ok(s[0], s[1], s[2]):
+            raise Error("not a shape for this kernel", s[0], s[1], s[2])
+        check(s[0], s[1], s[2])
     for v in [inf[F16](), -inf[F16](), nan[F16]()]:
         check_special(v)
     print("  inf and NaN decline | OK")
