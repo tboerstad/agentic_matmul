@@ -128,13 +128,14 @@ def main() raises:
     for i in range(len(ms)):
         for d in range(3):
             check(ms[i], ns[(i + 4 * d) % len(ns)], ks[(3 * i + d) % len(ks)])
-    # Shapes the dispatch gives to this kernel, on one core or four, at the ends of
-    # its limits.
-    for s in [(49, 14, 1000), (65, 11, 900), (200, 10, 300), (22, 20, 1300), (48, 32, 601), (129, 17, 1032), (131, 17, 2500), (229, 31, 2500),
-              (230, 11, 2600), (1500, 32, 45), (3000, 25, 28), (6000, 12, 30)]:
-        if not (f16_ring_ok(s[0], s[1], s[2], 1) or f16_ring_ok(s[0], s[1], s[2], 4)):
-            raise Error("not a shape for this kernel", s[0], s[1], s[2])
-        check(s[0], s[1], s[2])
+    # Shapes the dispatch gives to this kernel, at the ends of its limits:
+    # cores, rows, columns, K.
+    for s in [(1, 49, 14, 1000), (1, 65, 11, 900), (1, 200, 10, 300), (1, 22, 20, 1300), (1, 48, 32, 601),
+              (4, 129, 17, 1032), (4, 131, 17, 2500), (4, 229, 31, 2500), (4, 230, 11, 2600), (4, 1500, 32, 45),
+              (4, 3000, 25, 28), (4, 6000, 12, 30)]:
+        if not f16_ring_ok(s[1], s[2], s[3], s[0]):
+            raise Error("not a shape for this kernel", s[1], s[2], s[3])
+        check(s[1], s[2], s[3])
     for v in [inf[F16](), -inf[F16](), nan[F16]()]:
         check_special(v)
     print("  inf and NaN decline | OK")

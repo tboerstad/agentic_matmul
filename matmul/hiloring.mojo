@@ -237,7 +237,7 @@ def f16_ring_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     Four: 1.2x (80 shapes; 6450x13x1931 1.85x, 135x32x487 1.7x). Out: fewer rows
     than give each thread a block or two (96x21x481 0.72x), and a K deep against
     the rows, where a split of K leads (162x20x4739 0.79x, 300x32x20000
-    0.83x; 171x32x2053 1.69x)."""
+    0.83x). Under 230 rows that starts past K 2500 (171x32x2053 1.69x)."""
     if n > 32 or k < 14:
         return False
     if workers == 1:
