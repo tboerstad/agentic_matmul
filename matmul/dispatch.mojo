@@ -1943,6 +1943,9 @@ def _cascade[
 
     # Set when a tile kernel was the pick and had to decline: the others are not asked.
     var tiles_off = False
+    # Set when the K split of matmul/hiloslices.mojo was asked here and declined, so
+    # that an inf or a NaN doesn't make it run twice.
+    var slices_asked = False
     # f16 with 10 to 32 columns, A split one K step ahead of the tile products
     # (matmul/hiloring.mojo). Ahead of the dot products from 10 or 11 columns.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
@@ -1956,6 +1959,16 @@ def _cascade[
                 return
             # An inf or a NaN.
             tiles_off = True
+        # Too few rows for it on four cores: K split instead (matmul/hiloslices.mojo),
+        # ahead of the estimates for small products, which don't know this kernel.
+        elif n >= 23 and n <= 32 and m >= 65 and m <= 128 and amx_bf16_usable():
+            if f16_slices_try(
+                rebind[Matrix[DType.float16]](c),
+                rebind[Matrix[DType.float16]](a),
+                rebind[Matrix[DType.float16]](b),
+            ):
+                return
+            slices_asked = True
 
     # f16 and bf16 with few columns: dot products along A's rows in whole
     # vectors (matmul/widedots.mojo). Unmeasured on parts with AMX-FP16.
@@ -2469,7 +2482,7 @@ def _cascade[
         ):
             return
         # K split over the cores (matmul/hiloslices.mojo).
-        if not tiles_off and m >= 49 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_slices_try(
+        if not tiles_off and not slices_asked and m >= 49 and CompilationTarget.has_intel_amx() and amx_bf16_usable() and f16_slices_try(
             rebind[Matrix[DType.float16]](c),
             rebind[Matrix[DType.float16]](a),
             rebind[Matrix[DType.float16]](b),
