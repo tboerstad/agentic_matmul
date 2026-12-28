@@ -44,9 +44,65 @@ def dot_max_n[dtype: DType]() -> Int:
 def dot_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """`_fits`, after one comparison with a K below which it never passes.
     Every small product asks this, and a call of `_fits` took 6 ns of 36."""
-    if n < 1 or n > dot_max_n[dtype]() or k < 7 * n + 4:
+    if n < 1 or n > dot_max_n[dtype]():
+        return False
+    if k < 7 * n + 4 and (m < 32 or k < 16):
         return False
     return _fits[dtype](m, n, k)
+
+
+def _tall_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """`_fits` for a K under 100 and enough rows to pay for turning B, where K
+    can be shorter. A K of whole vectors gains earliest: with a masked end, a
+    row of A costs as much as with the whole vector. Granite Rapids VM, K 14 to
+    100 by 16 to 1000 rows, against the kernels that hold C's rows in vectors:
+    1.2-1.9x just below the older limits (f32 1000x3x31 1.92x, f64 200x1x23
+    2.4x). From 7 columns the rows needed grow with the cores past 4, as in
+    `_many_columns_ok`."""
+    if k < 16 or k >= 100:
+        return False
+    var cores = max(physical_cores(), 4)
+    comptime W = simd_width_of[dtype]()
+    var whole = k % W == 0
+    comptime if dtype == DType.float32:
+        if n == 1:
+            # rowdot.mojo's loop for the end of a row, 2 to 7 elements here. A
+            # larger A is level (5000x1x70 1.00x).
+            return m >= 100 and k > 32 and 2 <= k % 32 < 8 and m * k < (1 << 17)
+        if m < 64:
+            if m < 32 or n > 6:
+                return False
+            return k >= (18 if n == 2 else 23 if n == 3 else 25 if n == 4 else 32 if n == 5 else 44)
+        if n <= 4:
+            return whole or k >= (18 if m >= 200 or n != 3 else 19)
+        if n == 5:
+            return k >= (25 if m >= 200 else 30)
+        if n == 6:
+            return k >= (28 if m >= 200 else 44) or k == 32
+        if m < 16 * cores and n > 6:
+            return False
+        if n == 7:
+            return k >= 48
+        if n == 8:
+            return whole and k >= 48 or k >= 54
+        return n == 9 and (k >= 64 or (k == 48 and m >= 200))
+    else:
+        if n == 1:
+            return m >= 16 and k < 24
+        # Under 64 rows the gain is 1.1x in loops, and single calls lose more.
+        if m < 64:
+            return False
+        if n == 2:
+            return True
+        if n == 3:
+            return whole or k >= 19
+        if n == 4:
+            return k >= 26 or k == 24 or (k == 16 and m >= 200)
+        if n == 5:
+            return k >= 36 or (whole and m >= 200 and k >= 24)
+        if n == 6:
+            return m >= 200 and (k >= 44 or k == 40)
+        return n == 7 and whole and k >= 64 and m >= 50 * cores
 
 
 @no_inline
@@ -59,6 +115,8 @@ def _fits[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     With few rows and a deep K the older routes split K over the cores and win
     (f64 3x3x100000 0.3x, f32 3x4x100000 0.6x, f64 9x6x21297 0.4x)."""
     comptime F32 = dtype == DType.float32
+    if _tall_ok[dtype](m, n, k):
+        return True
     if m < 5:
         # Against the several sums per element of fewsums.mojo.
         return _few_rows_ok[dtype](m, n, k)

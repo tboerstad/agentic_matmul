@@ -1818,7 +1818,7 @@ def matmul_dispatch[
                                                time (matmul/f16pick.mojo)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
-        N in 1..13, K from 8-400 dot_rows_gemm  f32/f64 on AVX-512: dot products in
+        N in 1..13, K from 11-400 dot_rows_gemm f32/f64 on AVX-512: dot products in
                                                whole vectors (`dot_rows_ok`); with
                                                few rows for their K, K is split
                                                over the cores (`dot_ksplit_ok`)
