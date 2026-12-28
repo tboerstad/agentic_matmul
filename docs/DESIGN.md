@@ -1613,6 +1613,22 @@ shapes per type with M times K from 2^7 to 2^20:
 
 One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
 
+One column between 50000 multiply-adds (60000 in f32) and 2^18 shares its rows
+out over all cores (`_one_column_split_ok`). A core reads all of A there for one
+FMA per vector, mostly from the L2, so counting FMAs alone split too late, and
+rowdot.mojo gives each worker at least 131072 multiply-adds. Random shapes on 4
+cores against main read:
+
+| | f64 | f32 |
+|---|---|---|
+| Granite Rapids, in a loop | 1.31x | 1.31x |
+| Granite Rapids, right after a large product | 1.24x | 1.15x |
+| Emerald Rapids, in a loop | 1.36x | 1.17x |
+| Emerald Rapids, right after a large product | 1.09x | 1.03x |
+
+Loops gain from 40000 on, but right after a large product those sizes lose up to
+0.7x. With 8-15 rows f32 stays with rowdot.mojo, and so does f64 from 2^17.
+
 Those were up to 8 columns in f32 and 6 in f64. With 9 to 13 columns of f32 and 5
 to 8 of f64 the other kernels fill half of their lanes or more, and still lose from
 100 rows and K of 80 to 400 on (`_many_columns_ok`). 60 new random shapes there,
@@ -2899,6 +2915,22 @@ shapes inside the gate, calls in a loop:
 
 With the caches evicted before each call, one core gained 1.8x in f64 and 1.5x
 in f32.
+
+The copy of B is laid out tile by tile, so that a tile reads one run of memory
+and not one per row of B: 1.02x in f64 and level in f32 on 60 shapes of the
+ranges above.
+
+One core gains long before C leaves the caches. MKL was 1.1-1.3x ahead there for
+K of 14-60 once C passed about 1 MB. From 450 rows, 150 columns and 0.7 MB in f64
+(650 rows, 240-2000 columns, 1 MB and K up to 66 in f32), and in f64 also from 80 rows
+by 2800 columns, the row order is the route now (`_row_order_serial_ok`). Granite
+Rapids, separate processes against main, random shapes in and around these limits:
+
+| | f64 | f32 |
+|---|---|---|
+| in a loop, tall C | mean 1.05x, best 1.24x, lowest 0.95x | mean 1.04x, best 1.16x, lowest 0.95x |
+| right after a large product, tall C | mean 1.07x, best 1.22x | mean 1.06x, best 1.27x |
+| in a loop, wide C | mean 1.05x, best 1.48x, lowest 0.97x | keeps its route |
 
 What did not work: sweeping B where it lies, without the copy (its rows are a
 page apart and it loses on several shapes), a B block of 2 MB (it falls

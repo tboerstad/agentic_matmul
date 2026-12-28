@@ -5,8 +5,8 @@ three or four vectors per row, on a new page every time. That is fine while C
 sits in the caches. Coming from memory, the hardware prefetchers see no stream
 in it, and each page costs a TLB miss for a few lines.
 
-Here N is cut into blocks of columns. The block's part of B is copied together
-so that it fits in the L2, and every row block of 9 sweeps across the whole
+Here N is cut into blocks of columns. The block's part of B is copied tile by
+tile so that it fits in the L2, and every row block of 9 sweeps across the whole
 column block before the next one starts. The core then writes nine long runs,
 which the prefetchers follow. The copy is read once per 9 rows
 of A and pays for itself from a few dozen rows.
@@ -30,9 +30,30 @@ comptime _NV = 3
 comptime _TASK_ROWS = 48
 
 
+def _row_order_serial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """What one core takes besides the older ranges: a tall C from about half the
+    L2 (0.7 MB, 1 MB in f32), and in f64 also a wide one from 80 rows. The
+    column routes come back to every row of C once per tile. Granite Rapids,
+    separate processes in a loop, 190 random shapes per type around these limits:
+    1.02-1.19x in f64 and 1.05-1.19x in f32 with 150-1000 columns, lowest reading
+    0.95x. Fewer rows, and f32 with K past 66 (48 from 1600 columns) or more than
+    2000 columns, came out level or behind (897x3434x30 0.96x). Emerald Rapids is
+    unmeasured."""
+    var c_bytes = m * n * size_of[Scalar[dtype]]()
+    comptime if dtype == DType.float64:
+        return (m >= 450 and n >= 150 and 12 <= k <= 240 and c_bytes >= (700 << 10)) or (
+            m >= 80 and n >= 2800 and 12 <= k <= 130
+        )
+    else:
+        return (
+            m >= 650 and 240 <= n <= 2000 and 14 <= k <= (66 if n <= 1600 else 48)
+            and c_bytes >= (1 << 20)
+        )
+
+
 def row_order_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """The f32 and f64 shapes `row_order_gemm` takes: a C of at least 4 MB, 40 or
-    more rows and K of 10-256.
+    more rows and K of 10-256, and on one core `_row_order_serial_ok`.
 
     A C that no cache holds from call to call, on a Granite Rapids VM, separate
     processes in a loop, random shapes: 4 cores with a C of 90-260 MB, f64 with
@@ -50,7 +71,8 @@ def row_order_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
     One core, geomean over fresh shapes inside the gate: f64 1.82x / 1.25x,
     f32 1.47x / 1.07x, lowest reading 0.98x. Narrower N gives the prefetchers
-    short runs and came out level or behind (f64 1662x600x30 0.94x / 0.97x,
+    short runs and came out level or behind (f64 1662x600x30 0.94x / 0.97x, 1.07x
+    on Granite Rapids with B copied tile by tile,
     f32 897x3434x30 0.97x / 0.95x), except for a tall f64 C.
 
     Up to 4 cores, f64 with K up to 80 gains in two bands (separate processes,
@@ -64,6 +86,8 @@ def row_order_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     0.90x). f32 kept the other routes, 0.90-1.03x on a wide N and 0.88-0.93x
     on a tall C (3888x3462x23). More than 4 cores are unmeasured and keep the
     other routes too."""
+    if physical_cores() == 1 and _row_order_serial_ok[dtype](m, n, k):
+        return True
     if m < 40 or k < 10 or k > 256 or m * n * size_of[Scalar[dtype]]() < (4 << 20):
         return False
     var c_mb = (m * n * size_of[Scalar[dtype]]()) >> 20
@@ -116,20 +140,30 @@ def _block_cols[dtype: DType](k: Int) -> Int:
 
 
 @always_inline
-def _copy_block[
+def _copy_tiles[
     dtype: DType
-](dst: WalkPtr[dtype], ldd: Int, src: WalkPtr[dtype], lds: Int, rows: Int, cols: Int):
+](dst: WalkPtr[dtype], src: WalkPtr[dtype], lds: Int, rows: Int, cols: Int):
+    """Copies a block of B tile by tile, the rows of one tile right after each
+    other, so that a tile reads one run of memory and not one per row."""
     comptime W = simd_width_of[dtype]()
-    for p in range(rows):
-        var d = dst + p * ldd
-        var s = src + p * lds
-        var x = 0
-        while x + W <= cols:
-            (d + x).unsafe_store((s + x).unsafe_load[width=W]())
-            x += W
-        while x < cols:
-            d[unsafe_offset=x] = s[unsafe_offset=x]
-            x += 1
+    comptime TILE = _NV * W
+    var d = dst
+    var j = 0
+    while j + TILE <= cols:
+        var s = src + j
+        for _ in range(rows):
+            comptime for v in range(_NV):
+                (d + v * W).unsafe_store((s + v * W).unsafe_load[width=W]())
+            d = d + TILE
+            s = s + lds
+        j += TILE
+    if j < cols:
+        var s = src + j
+        for _ in range(rows):
+            for x in range(cols - j):
+                d[unsafe_offset=x] = s[unsafe_offset=x]
+            d = d + TILE
+            s = s + lds
 
 
 @no_inline
@@ -138,7 +172,7 @@ def _sweep_rows[
 ](
     c: WalkPtr[dtype], ldc: Int,
     a: WalkPtr[dtype], lda: Int,
-    b: WalkPtr[dtype], ldb: Int,
+    b: WalkPtr[dtype],
     m: Int, cols: Int, k: Int,
 ):
     """C = A * B on one block of columns, row block by row block."""
@@ -155,7 +189,7 @@ def _sweep_rows[
         var j = 0
         while j + TILE <= cols:
             walk_block[dtype, _MR, _NV](
-                ct + j, ldc, at, lda, b + j, ldb, k, rows, W
+                ct + j, ldc, at, lda, b + j * k, TILE, k, rows, W
             )
             j += TILE
         if j < cols:
@@ -163,7 +197,7 @@ def _sweep_rows[
             comptime for v in range(1, _NV + 1):
                 if vecs == v:
                     walk_block[dtype, _MR, v](
-                        ct + j, ldc, at, lda, b + j, ldb, k, rows,
+                        ct + j, ldc, at, lda, b + j * k, TILE, k, rows,
                         cols - j - (v - 1) * W,
                     )
         i += rows
@@ -214,12 +248,12 @@ def row_order_gemm[
             var j0 = block * nb
             var cols = min(nb, n - j0)
             if block != held:
-                _copy_block[dtype](copy, nb, bp + j0, n, k, cols)
+                _copy_tiles[dtype](copy, bp + j0, n, k, cols)
                 held = block
             var i0 = band * m // bands
             var i1 = (band + 1) * m // bands
             _sweep_rows[dtype](
-                cp + (i0 * n + j0), n, ap + i0 * k, k, copy, nb, i1 - i0, cols, k
+                cp + (i0 * n + j0), n, ap + i0 * k, k, copy, i1 - i0, cols, k
             )
 
     if nw == 1:
