@@ -1613,6 +1613,22 @@ shapes per type with M times K from 2^7 to 2^20:
 
 One column gains 1.05-1.2x of this and 2 to 5 the most, up to 2.6x.
 
+One column between 50000 multiply-adds (60000 in f32) and 2^18 shares its rows
+out over all cores (`_one_column_split_ok`). A core reads all of A there for one
+FMA per vector, mostly from the L2, so counting FMAs alone split too late, and
+rowdot.mojo gives each worker at least 131072 multiply-adds. Random shapes on 4
+cores against main read:
+
+| | f64 | f32 |
+|---|---|---|
+| Granite Rapids, in a loop | 1.31x | 1.31x |
+| Granite Rapids, right after a large product | 1.24x | 1.15x |
+| Emerald Rapids, in a loop | 1.36x | 1.17x |
+| Emerald Rapids, right after a large product | 1.09x | 1.03x |
+
+Loops gain from 40000 on, but right after a large product those sizes lose up to
+0.7x. With 8-15 rows f32 stays with rowdot.mojo, and so does f64 from 2^17.
+
 Those were up to 8 columns in f32 and 6 in f64. With 9 to 13 columns of f32 and 5
 to 8 of f64 the other kernels fill half of their lanes or more, and still lose from
 100 rows and K of 80 to 400 on (`_many_columns_ok`). 60 new random shapes there,

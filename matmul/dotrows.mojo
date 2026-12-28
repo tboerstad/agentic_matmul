@@ -173,10 +173,10 @@ def _few_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
 def _one_column_split_ok[dtype: DType](m: Int, k: Int) -> Bool:
     """Whether one column gains from its rows split over all cores where
-    rowdot.mojo runs on one, or on fewer: up to 2^18 multiply-adds. Emerald
-    Rapids, 4 cores, 90 shapes per type: 1.2x on average and up to
-    2x at 120000. With few rows the longer blocks of rowdot.mojo are level or
-    ahead from about 80000 (f32 8x1x15000 0.8x)."""
+    rowdot.mojo runs on one, or on fewer: up to 2^18 multiply-adds. On 4 cores
+    loops over random shapes read 1.31x in f64 and f32 on Granite Rapids, 1.36x
+    and 1.17x on Emerald Rapids. With few rows the longer blocks of rowdot.mojo
+    are level or ahead from about 80000 (f32 8x1x15000 0.8x)."""
     var size = m * k
     if size >= (1 << 18) or physical_cores() == 1 or not dot_split_pays[dtype](m, 1, k):
         return False
@@ -186,11 +186,13 @@ def _one_column_split_ok[dtype: DType](m: Int, k: Int) -> Bool:
 def dot_split_pays[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Whether `dot_rows_gemm` gains from all cores while the pool is up: from
     5800 FMAs (about 1 us) on 4 cores. One column reads all of A for one FMA per
-    vector, mostly from the L2, and gains from 50000 multiply-adds, or 40000 but for calls right
-    after a large product (f32 555x1x80 0.75x)."""
+    vector, mostly from the L2, so there the size of A counts too: from 50000
+    multiply-adds in f64 and 60000 in f32. Loops gain from 40000 on, but calls
+    right after a large product lose there (f32 555x1x80 0.75x)."""
+    comptime ONE_COLUMN = 50000 if dtype == DType.float64 else 60000
     var cores = max(4, physical_cores())
     return dot_rows_work[dtype](m, n, k) * 4 >= 5800 * cores or (
-        n == 1 and m * k * 4 >= 50000 * cores
+        n == 1 and m * k * 4 >= ONE_COLUMN * cores
     )
 
 
@@ -206,7 +208,8 @@ def _one_column_ok[dtype: DType](m: Int, k: Int) -> Bool:
     var end = k % STEP
     if m * k < (1 << 17):
         return end >= 8 and m >= 8 and m * k >= 192 and (k >= 12 or (k == 11 and m >= 100))
-    # Few rows that all fit rowdot.mojo's blocks: f32 24x1x10000 3 us against 6.6.
+    # rowdot.mojo's blocks read long rows faster: f32 24x1x10000 3 us against 6.6
+    # when both run on one core.
     if dtype == DType.float32 and m >= 16 and k >= 2048:
         return False
     return m * k * size_of[Scalar[dtype]]() <= 3 << 20 or (
