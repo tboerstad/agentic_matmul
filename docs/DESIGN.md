@@ -1929,6 +1929,25 @@ mean:
 A B that comes from the L3 or memory reads level. K of 1 to 3 gains up to 1.7x, but a few
 shapes where B and C together just fill the L1 lose (f64 1x3600x1 0.81x, 1x2000x3 0.82x).
 
+## Few rows on one core: B from the L2 with prefetches
+
+With 2 to 12 rows each element of B feeds only a few FMAs. A column tile then goes down
+B's rows at a stride the hardware prefetchers don't follow, and the core waits for the
+L2 at every step. `few_rows_gemm` (matmul/smalltile.mojo) asks for each row of B 8 steps
+ahead (4 in later row blocks). Its tiles are wider the fewer rows there are, from 2 rows
+by 8 vectors to 9 by 3, so 16 to 27 sums take turns. On one core it takes f32 and f64
+with a B between about 100 KB and 1.25 times the L2 (`_few_rows_ok`). Granite Rapids,
+separate processes against main, 60 random shapes inside the limits per number:
+
+| | f64 | f32 |
+|---|---|---|
+| in a loop, 2-6 rows | 1.24x | 1.21x |
+| in a loop, 7-12 rows | 1.07x | 1.14x |
+| right after a large product, 2-6 rows | 1.17x | 1.17x |
+| after a pause, 2-6 rows | 1.31x | 1.24x |
+
+Right after a large product a few shapes with 2 or 3 rows lose (f64 2x1876x57 0.83x).
+
 ## K up to 14: B in registers
 
 With so short a K the time goes into what surrounds the FMAs. The even tiles of

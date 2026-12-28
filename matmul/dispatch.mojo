@@ -71,7 +71,7 @@ from matmul.rowstream import (
     row_stream_small_ok,
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
-from matmul.smalltile import _ptr, chunk_sweep_gemm, deep_sweep_ok, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.smalltile import _ptr, chunk_sweep_gemm, deep_sweep_ok, few_rows_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
 from matmul.widestream import wide_stream_gemm, wide_stream_ok
 from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
@@ -513,6 +513,35 @@ def _short_k_large_ok[dtype: DType](n: Int, k: Int, c_bytes: Int) -> Bool:
     if 5 <= k <= 7 and (c_bytes <= (9 << 19) or n * k > 65536):
         return True
     return vecs <= (24 if k < 8 else 16)
+
+
+def _few_rows_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """f32 and f64 with 2 to 12 rows on one core over a B that fits the L2 but
+    not the L1: `few_rows_gemm`, which prefetches B (matmul/smalltile.mojo). Each
+    element of B feeds only a few FMAs, so the time goes into bringing B in.
+
+    Granite Rapids, separate processes in a loop, random shapes: 1.2x on
+    average with 2-6 rows. A smaller B, K under 48 and most B past the L2 came
+    out level or behind. From 7 rows only a B of a quarter to 3/4 of the L2 gains
+    (f64 1.07x, f32 1.14x), and f64 with 9 or 10 rows is level."""
+    comptime W = simd_width_of[dtype]()
+    if m > 12 or k < 48 or n <= (W if dtype == DType.float64 or m >= 4 else 2 * W):
+        return False
+    var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    var l2_kb = (l2_cache_size() if l2_cache_size() > 0 else (2 << 20)) >> 10
+    if m <= 6:
+        # A deep K with a B near the size of the L2 has faster kernels (f32
+        # 6x650x850 0.81x, f64 6x450x568 0.87x).
+        comptime if dtype == DType.float64:
+            if m == 6 and k > 100 and b_kb > l2_kb * 4 // 5:
+                return False
+        else:
+            if m >= 4 and k > 400 and b_kb > l2_kb * 4 // 5:
+                return False
+        return (70 if m <= 4 else 150) <= b_kb <= l2_kb + l2_kb // 4
+    if dtype == DType.float64 and 9 <= m <= 10:
+        return False
+    return l2_kb // 4 <= b_kb <= l2_kb * 3 // 4
 
 
 def _short_k_try[
@@ -2087,6 +2116,10 @@ def _cascade[
             on_amx = mnk_s >= (1 << 15) and amx_f32_shape_ok(m, n, k) and amx_bf16_usable()
         # A short K from 2^15 multiply-adds, where the front function stops.
         if not on_amx and 1 <= k <= SHORT_MAX_K and m >= 16 and _short_k_try[dtype](c, a, b):
+            return
+        # Few rows over a B in the L2, on one core.
+        if not on_amx and 2 <= m <= 12 and physical_cores() == 1 and _few_rows_ok[dtype](m, n, k):
+            few_rows_gemm[dtype](c, a, b)
             return
         # Few columns and K from 200 on one core: K in pieces
         # (matmul/smalltile.mojo).

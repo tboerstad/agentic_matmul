@@ -6,7 +6,7 @@
 from matmul.cpu_cache import physical_cores
 from matmul import Matrix, matmul_dispatch
 from matmul.gemv import gemv_cols_gemm
-from matmul.smalltile import chunk_sweep_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm
+from matmul.smalltile import chunk_sweep_gemm, few_rows_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm
 from std.math import abs
 from std.time import sleep
 
@@ -31,7 +31,7 @@ def check[dtype: DType](m: Int, n: Int, k: Int, dispatch_only: Bool = False) rai
             for j in range(n):
                 want.data[i * n + j] += x * Float64(b[p, j])
     var tol = (1e-6 if dtype == DType.float32 else 1e-14) * Float64(k + 16)
-    for way in range(3 if dispatch_only else 0, 6):
+    for way in range(3 if dispatch_only else 0, 7):
         var c = Matrix[dtype](m, n, fill=Scalar[dtype](1e30))
         if way == 0:
             small_gemm(c, a, b)
@@ -43,6 +43,8 @@ def check[dtype: DType](m: Int, n: Int, k: Int, dispatch_only: Bool = False) rai
             row_bands_gemm(c, a, b)
         elif way == 5:
             chunk_sweep_gemm(c, a, b)
+        elif way == 6:
+            few_rows_gemm(c, a, b)
         else:
             matmul_dispatch(c, a, b)
         for i in range(m * n):
