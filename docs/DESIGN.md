@@ -1762,6 +1762,17 @@ picks by estimated time, and its estimate for N = 32 past K 416 now counts four
 workers (158x32x822 right after an f32 product 1.5x). Parts with AMX-FP16 are
 unmeasured. They split the rows at N = 32 only and keep the older K limits.
 
+## f16 on bf16 tiles with partly empty last tiles, four cores
+
+The f16 kernel for bf16 tiles used to refuse most products whose last row or column
+of tiles is partly empty, such as 65x1220x140, and slower AVX-512 kernels got them.
+From 2^22 multiply-adds on four cores it is mostly still ahead with tiles about half
+full (`_part_tiles_ok` in matmul/hilo.mojo has the exceptions, mostly K just past a
+tile step). Emerald Rapids, separate processes in turns
+against main, new shapes, geometric mean of the best times: 1.37x in a loop (44) and
+right after an f32 product (18), level 4 ms apart (14) and over a packed B (22). One
+core had 1.07x to gain with losses among it, so it keeps its limits.
+
 ## f16 with 49 to 512 rows and a deep K on four cores: K split
 
 The f16 kernel for bf16 tiles (matmul/hilo.mojo) turns every value of A and B into

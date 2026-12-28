@@ -676,16 +676,17 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     multiple of 32 smaller products (`_aligned_ok`). 24 rows are enough for a
     wide N (`_few_wide_ok`). Any N from 256 with
     K from 128 needs only half tiles 3/4 full (65x390x952 and 71x337x481
-    1.4x, 65x259x4732 level).
+    1.4x, 65x259x4732 level). On four cores `_part_tiles_ok` adds emptier tiles
+    from 2^22.
 
     Out of the general rule: under 3 * 2^20, under 2^14 elements of C
-    unless `_small_c_ok` takes them, under 42 rows or 48 columns
+    unless `_small_c_ok` or `_part_tiles_ok` takes them, under 42 rows or 48 columns
     (102x37x1336 0.75x) or K."""
     if physical_cores() == 1 and _one_core_ok(m, n, k):
         return True
     if _tall_ok(m, n, k) or _narrow_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
         return True
-    if _small_c_ok(m, n, k):
+    if _small_c_ok(m, n, k) or _part_tiles_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -699,6 +700,35 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     # Partial tiles cost as much as whole ones.
     var padded = 32 * ceildiv(m, 32) * 32 * ceildiv(n, 32) * 32 * ceildiv(k, 32)
     return 100 * m * n * k >= 68 * padded
+
+
+def _part_tiles_ok(m: Int, n: Int, k: Int) -> Bool:
+    """From 2^22 multiply-adds on four cores the last tiles may be partly empty:
+    the AVX-512 routes that got these shapes are further behind than that costs.
+    Emerald Rapids, 590 random shapes the other rules refuse, in turns with those
+    routes in one process: 1.39x on the 217 that pass (51x342x308 2.1x, 168x3196x68
+    2.0x, 136x2672x39 1.9x). Separate processes, new shapes: 1.37x in loops (44) and
+    right after an f32 product (18), level with calls 4 ms apart (14).
+
+    Out: K under 19 (217x1404x12 0.66x), under 33 with few rows and less work
+    (126x1291x27 0.81x), and under 60 rows a deep K or few columns, where a split of
+    K leads (30x75x2009 0.44x). Also the short second K step of a K of 33 to 47 with
+    more than 32 rows under 3 * 2^21 multiply-adds (131x1081x34 0.77x, 48x2750x33
+    0.78x), unless N is a multiple of 32 (128x1024x36 2.0x), and a wide C with K
+    under 23 (400x1024x19 0.73x, 200x2300x19 0.84x)."""
+    var work = m * n * k
+    if physical_cores() != 4 or work < (1 << 22) or m < 24 or k < 19:
+        return False
+    var fill = _half_tile_fill(m, n, k)
+    if k < 23 and n >= 1000 and (work < (3 << 22) or (n % 1024 == 0 and m < 1000)):
+        return False
+    if k < 33:
+        return n >= 48 and fill >= 50 and work >= ((11 << 19) if m >= 300 else (1 << 23))
+    if m > 32 and k < 48 and n % 32 != 0 and work < (3 << 21):
+        return False
+    if m < 60:
+        return n >= 256 and k <= 500 and fill >= 50
+    return n >= (33 if m >= 1000 else 48) and k <= 800 and fill >= 42
 
 
 def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
@@ -717,7 +747,8 @@ def _tall_ok(m: Int, n: Int, k: Int) -> Bool:
     Out: 99x196x394 0.82x and 132x141x203 0.83x (too few rows), under 40
     columns below 2^23 (`_narrow_ok` takes most of those), a K of 27 and less
     with fewer rows (319x1024x22 0.75x, 266x606x26 0.91x), and there also
-    half-empty tiles (246x1073x33 0.89x, 227x476x35 0.69x)."""
+    half-empty tiles (246x1073x33 0.89x, 227x476x35 0.69x). `_part_tiles_ok`
+    takes some of these back, timed against later routes."""
     var work = m * n * k
     var fill = _half_tile_fill(m, n, k)
     if m >= 600 and n >= 40 and work >= (1 << 21) and (
