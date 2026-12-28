@@ -685,7 +685,7 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
         return True
     if _tall_ok(m, n, k) or _narrow_ok(m, n, k) or _aligned_ok(m, n, k) or _few_wide_ok(m, n, k):
         return True
-    if _small_c_ok(m, n, k):
+    if _small_c_ok(m, n, k) or _part_tiles_ok(m, n, k):
         return True
     if n < 48 or k < 48 or m * n < (1 << 14) or m * n * k < (3 << 20):
         return False
@@ -699,6 +699,31 @@ def f16_hilo_gemm_ok(m: Int, n: Int, k: Int) -> Bool:
     # Partial tiles cost as much as whole ones.
     var padded = 32 * ceildiv(m, 32) * 32 * ceildiv(n, 32) * 32 * ceildiv(k, 32)
     return 100 * m * n * k >= 68 * padded
+
+
+def _part_tiles_ok(m: Int, n: Int, k: Int) -> Bool:
+    """From 2^22 multiply-adds on four cores the last tiles may be partly empty:
+    the AVX-512 routes that got these shapes are further behind than that costs.
+    Emerald Rapids, 590 random shapes the other rules refuse, in turns with those
+    routes in one process: 1.39x on the 217 that pass (51x342x308 2.1x, 168x3196x68
+    2.0x, 136x2672x39 1.9x). Separate processes, new shapes: 1.37x in loops (44) and
+    right after an f32 product (18), level with calls 4 ms apart (14).
+
+    Out: K under 19 (217x1404x12 0.66x), under 33 with few rows and less work
+    (126x1291x27 0.81x), and under 60 rows a deep K or few columns, where a split of
+    K leads (30x75x2009 0.44x)."""
+    var work = m * n * k
+    if physical_cores() != 4 or work < (1 << 22) or m < 24 or k < 19:
+        return False
+    var fill = _half_tile_fill(m, n, k)
+    if k < 33:
+        return n >= 48 and fill >= 50 and work >= ((11 << 19) if m >= 300 else (1 << 23))
+    if m < 60:
+        return n >= 256 and k <= 500 and fill >= 50
+    if m < 100 and k < 48 and work < (3 << 21):
+        # 71x1604x39 0.89x, 91x1539x36 0.96x.
+        return False
+    return n >= (33 if m >= 1000 else 48) and k <= 800 and fill >= 42
 
 
 def _tall_ok(m: Int, n: Int, k: Int) -> Bool:

@@ -10,7 +10,8 @@
 # Run from the repo root: mojo -I . tests/test_hilo.mojo
 from matmul import Matrix, matmul_dispatch
 from matmul.amx import amx_bf16_usable
-from matmul.hilo import f16_hilo_gemm, hilo_gemm_grid
+from matmul.cpu_cache import physical_cores
+from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, hilo_gemm_grid
 from std.math import abs, isfinite
 from std.memory import bitcast
 from std.utils.numerics import inf, nan
@@ -106,6 +107,14 @@ def main() raises:
     check(1000, 19, 450, 0, 0, 0, 0, 0)
     check(3106, 65, 300, 0, 0, 0, 0, 0)
     check(2400, 131, 28, 0, 0, 0, 0, 0)
+    # Partly empty last tiles, from 2^22 multiply-adds on four cores.
+    for s in [(51, 342, 308), (24, 1300, 140), (168, 1100, 65), (110, 1500, 36), (300, 700, 28), (1000, 33, 160)]:
+        if physical_cores() == 4 and not f16_hilo_gemm_ok(s[0], s[1], s[2]):
+            raise Error("not a shape for this kernel", s[0], s[1], s[2])
+        check(s[0], s[1], s[2], 0, 0, 0, 0, 0)
+    for s in [(217, 1404, 12), (126, 1291, 27), (30, 75, 2009), (71, 1604, 39)]:
+        if physical_cores() == 4 and f16_hilo_gemm_ok(s[0], s[1], s[2]):
+            raise Error("this kernel is not for", s[0], s[1], s[2])
     # B packed for the whole of K, A in blocks of it: with one accumulator
     # panel, and with a part tile, an odd K and rows left over.
     check(530, 31, 2070, 0, 0, 0, 0, 0)
