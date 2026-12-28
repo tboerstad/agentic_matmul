@@ -1921,8 +1921,14 @@ times K + 6, takes longer once a core's part of C leaves the L1, so the share fa
 The split pays from about 1.4 us of work on one core. A sleeping pool is woken on the
 second call in a row from about 3 us of work, and below that only in a longer loop.
 
-Kept on the older routes: the few rows that `short_k_ok` leaves out, and C over 1 MB on
-one core. On 4 cores, products of 2^19 units and more use these bands where N is narrow,
+One core takes it up to a C of 64 MB. It used to stop at 1 MB. Granite Rapids, separate
+processes against main, 40-70 random shapes with K of 1-14 and a C of 1-60 MB: f64 1.13x in
+a loop, 1.14x right after a large product and 1.22x after a pause, f32 1.15x, 1.17x and
+1.17x. Past 64 MB single shapes lost (f32 3929x4746x3 0.83x). From K 10 two groups lost and
+stay: two vectors of columns plus up to half of a third, where the half-vector tiles win
+(f32 28000x33x12 0.81x), and f64 with up to 32 rows over a wide N (24x8000x14 0.90x).
+
+Kept on the older routes: the few rows that `short_k_ok` leaves out. On 4 cores, products of 2^19 units and more use these bands where N is narrow,
 and for an f32 K of 5 to 7 (`_short_k_large_ok`). f32 3000x300x7 ran at 80 GFLOPS, since the
 no-pack rule for a shallow K started at 8 and the routes below split C into too few
 pieces. That rule now starts at 5. Over 60 new random shapes per dtype in this range the
