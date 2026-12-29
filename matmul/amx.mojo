@@ -584,10 +584,19 @@ def _tile_store[
 
 
 @always_inline
-def _amx_configure():
+def _amx_configure(work: Int = 0):
     """Load the palette-1 tile config: all 8 tiles 16 rows x 64 bytes. Run
     once per worker invocation (tile config is per-thread state). The config
-    block must be 64-byte aligned (ldtilecfg #GPs otherwise)."""
+    block must be 64-byte aligned (ldtilecfg #GPs otherwise).
+
+    A product of more than `_AMX_KEEP_WORK` multiply-adds passes its `work` and
+    loads the config without looking at the current one, since
+    `_amx_release` gave that up after the last such product. This also keeps
+    the machine code of the bf16 sweep that follows as fast as it was: with the
+    comparison alone the compiler laid it out differently, and products with 65
+    to 100 columns over a deep K ran at 0.87-0.92x (3106x65x8172, 2048x65x4096,
+    3000x100x4096, 4 cores of an Emerald Rapids). Time those after an edit here
+    or in `_amx_sweep_worker`."""
     var cfg = stack_allocation[64, UInt8, alignment=64]()
     for i in range(64):
         cfg[i] = 0
@@ -595,7 +604,10 @@ def _amx_configure():
     comptime for t in range(8):
         cfg[16 + 2 * t] = 64  # colsb, low byte
         cfg[48 + t] = 16  # rows
-    _amx_load_config(cfg)
+    if work > _AMX_KEEP_WORK:
+        llvm_intrinsic["llvm.x86.ldtilecfg", NoneType](cfg)
+    else:
+        _amx_load_config(cfg)
 
 
 @always_inline
@@ -3942,7 +3954,7 @@ def _amx_sweep_worker[
         te = b_view.cols
     var half = te // 2  # bf16 elements per packed 16-column panel
 
-    _amx_configure()
+    _amx_configure(m * n * k)
 
     var dyn = chunk > 0
     # A worker with a single 32-row A block uses each packed B step once, so

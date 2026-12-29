@@ -696,6 +696,11 @@ def bf16_row_bands_ok(m: Int, n: Int, k: Int) -> Bool:
         return False
     if n % 32 == 0 and k % 32 == 0 and k > 32 and work < (1 << 21):
         return False
+    # The same for a last tile of N more than half full, from 96 to 176 rows
+    # (112x158x128 0.55x, 128x127x128 0.63x, 160x126x128 0.78x; 14 of 14 fresh
+    # shapes level or slower with bands).
+    if 96 <= m <= 176 and n > 96 and n % 32 > 16 and k % 32 == 0 and k >= 96 and work < (3 << 20):
+        return False
     if n <= 32:
         if n < 4 or m > (320 if n == 32 else 420) or k < 40:
             return False

@@ -1749,6 +1749,9 @@ Rapids, separate processes in turns against main, new random shapes, geometric m
 the best times: 1.24-1.33x in a loop (three sets, 134 in all; 1.24x with mostly round
 sizes), 1.2-1.4x right after an f32 product (59), level 4 ms
 apart (26), an f32 128^3 product right after one of these level (12).
+From 96 to 176 rows the bands lose where N ends in a tile more than half full and K
+is a multiple of 32 from 96 on (112x158x128 0.55x, 128x127x128 0.63x). The random
+sizes had no such shape. The gate leaves them out.
 
 Products with N and K both a multiple of 32 mostly stay with the main sweep, which has
 whole tiles there (64x192x256 0.7x), and a very deep K with the K splits. Core counts other than 4 are unmeasured and keep the older routes.
@@ -3109,3 +3112,25 @@ enough for that, so `bf16_rows_gemm` sends a spare product every 4 KB it copies
 copy does not help, and neither does it in the few-row and f16 kernels. Loading
 a tile config costs about 60 ns, so it is compared first and stays loaded
 between small calls on one thread.
+
+## The speed check on fixed shapes, and what it found (December 2026)
+
+Speed PRs were judged on random sizes of the kind each one aimed at. Main then turned
+out slower than a version four days older on shapes nobody had timed.
+`bench/regress.py` times 226 fixed shapes per dtype against any older version: a grid,
+round sizes, edges just off a multiple of the tile, and deep or large ones. The two
+builds take turns in processes of their own, a second copy of the old build shows the
+noise, and whatever looks slower is timed again in new processes, longer when close.
+Against the version of December 24 (94366c1), Emerald Rapids, 4 cores in loops, 104 of
+904 pairs of shape and dtype were slower. The causes:
+
+- **bf16 with 65 to 100 columns and a deep K** (0.87-0.92x): comparing the tile config
+  before loading it (`_amx_load_config`) changed how the compiler laid out the sweep
+  that follows. Moving the stack made no difference, and neither did jumping over the
+  new lines in the binary. The large products gain nothing from the comparison, so
+  they load the config straight away again. Running the sweep as a function of its own
+  was the other way tried: it got half of the loss back on some shapes and cost 1.1x
+  on narrow ones.
+- **bf16 near 128x127x128** (0.63x): the row bands of bf16few.mojo, see above.
+
+Run on PRs 407 (f32) and 420 (bf16) alone, the check finds both.
