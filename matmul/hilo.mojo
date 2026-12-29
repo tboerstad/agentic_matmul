@@ -1033,12 +1033,13 @@ def f16_hilo_gemm(
     # and 1.04x. Out: a K that
     # one chunk held (1909x1066x416 0.91x) and more rows (1221x96x3860 0.74x on
     # one core, 2312x880x608 0.93x on 4).
-    # Up to 128 columns B is far smaller than that, and the shorter chunks only cost
-    # (2048x65x4096 0.89x, 1344x128x4096 0.90x).
+    # Up to 128 columns B is far smaller than that, and with many rows the shorter
+    # chunks only cost (2048x65x4096 0.89x, 1344x128x4096 0.90x). With few they still
+    # pay (64x64x512 on 4 cores 1.3x and 1.5x, two machines).
     # Up to 23 steps were one chunk, over which a worker can take rows from another,
     # so there only with few rows each (695x1054x588 0.89-0.95x, 1525x749x472 0.95x).
     var each = ceildiv(blocks, g[0])
-    if b.cols > 128 and kb >= 14 and each <= (20 if g[0] * g[1] == 1 else 16) and (kb >= 24 or g[0] == 1 or each <= 3):
+    if (b.cols > 128 or a.rows < 1000) and kb >= 14 and each <= (20 if g[0] * g[1] == 1 else 16) and (kb >= 24 or g[0] == 1 or each <= 3):
         steps = ceildiv(kb, (kb + 4) // 8)
     # At up to 4 steps, 32 panels of a B split beforehand take 512 KB at most,
     # and every group splits A anew (180x1300x64 and 180x1300x96 1.05x,
