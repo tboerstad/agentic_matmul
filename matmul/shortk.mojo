@@ -11,7 +11,7 @@ from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.walktile import WalkPtr, _lane_mask
 from std.math import ceildiv
-from std.sys import simd_width_of, size_of
+from std.sys import CompilationTarget, simd_width_of, size_of
 from std.sys.intrinsics import masked_load, masked_store
 
 
@@ -25,13 +25,18 @@ def short_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     and 6 in f64 (f64 5x43x2 0.86x). In f32 it does from 3 with K up to 7
     (1.1-1.2x; f64 was level).
 
-    On several cores up to K 11. At K 12 to 14 the tiles have two vectors of sums,
+    On several cores up to K 11 without AMX-FP16. At K 12 to 14 the tiles have two vectors of sums,
     which fill a core only as long as it looks many rows ahead. The pool's helper
     on the same core probably takes half of that room: f32 0.76-0.97x on 4 cores of an
-    Emerald Rapids VM (10 shapes, 54x53x14 0.76x), 1.05x ahead on one core."""
+    Emerald Rapids VM (10 shapes, 54x53x14 0.76x), 1.05x ahead on one core. On a Granite Rapids VM it leads on
+    4 cores too (f64 1.05x, f32 1.03x, 37x35x14 1.17x in both), so builds for it
+    keep it."""
     comptime F32 = dtype == DType.float32
-    if k < 1 or k > SHORT_MAX_K or (k > 11 and physical_cores() > 1):
+    if k < 1 or k > SHORT_MAX_K:
         return False
+    comptime if not CompilationTarget._has_feature["amx-fp16"]():
+        if k > 11 and physical_cores() > 1:
+            return False
     return m >= 7 or (
         n > 2 * simd_width_of[dtype]()
         and (m >= (5 if F32 else 6) or (F32 and m >= 3 and k <= 7))

@@ -3179,7 +3179,8 @@ causes:
   kernel that keeps B in registers has only two vectors of sums at that K. One core
   keeps its FMAs busy by working on many rows ahead, and the pool's helper on the same
   core probably takes half of the room for that. With the pool out of the way, on one
-  core, the kernel leads by 1.05x and stays there (`short_k_ok`). None of the fixed
+  core, the kernel leads by 1.05x and stays there (`short_k_ok`). It also stays on
+  Granite Rapids, where it leads on 4 cores as well (37x35x14 1.17x). None of the fixed
   shapes had a K under 32, so the check has 36 more.
 - **bf16 on one core with 32 or 64 columns in whole tiles** (0.77-0.96x): `bf16_pick`
   took the row split, which copies A and B. The main sweep reads A in place.
