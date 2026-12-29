@@ -95,6 +95,12 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
             )
         return (PICK_SWEEP if sweep < avx else PICK_AVX, avx - sweep)
     var rows = bf16_rows_cost(m, n, k)
+    # On whole tiles of M, N and K the sweep reads both A and B with fewer copies.
+    # 32 and 64 columns, one core, two machines: 0.93x of the time from 128 rows
+    # (20 shapes, 128x32x128 1.07 and 0.79) and 0.87x at K 160 (12 shapes). Fewer
+    # rows at a short K lose (64x32x96 1.4x), wider N was level.
+    if n <= 64 and (n | k) % 32 == 0 and m % 16 == 0 and ((m >= 128 and k >= 64) or (m >= 64 and k >= 160)):
+        return (PICK_SWEEP if rows < avx else PICK_AVX, avx - rows)
     return (PICK_ROWS if rows < avx else PICK_AVX, avx - rows)
 
 

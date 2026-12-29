@@ -3117,7 +3117,7 @@ between small calls on one thread.
 
 Speed PRs were judged on random sizes of the kind each one aimed at. Main then turned
 out slower than a version four days older on shapes nobody had timed.
-`bench/regress.py` times 226 fixed shapes per dtype against any older version: a grid,
+`bench/regress.py` times 262 fixed shapes per dtype against any older version: a grid,
 round sizes, edges just off a multiple of the tile, and deep or large ones. The two
 builds take turns in processes of their own, a second copy of the old build shows the
 noise, and whatever looks slower is timed again in new processes, longer when close.
@@ -3156,6 +3156,8 @@ causes:
   for every row block, which on Emerald Rapids costs more than the packing of the
   routes below. f32 keeps them on parts with AMX-FP16, where they are 1.02x ahead,
   and at exactly 64 KB, where the same shape read 0.9x in five runs and 1.1x in two.
+  Whole 4-vector tiles of columns leave them earlier: from 200 rows and 32 KB (0.86x),
+  and past K 96. Other N do from 380 rows and 36 KB (0.91x).
 - **bf16 with 17 to 64 columns and K from 192** (0.7-0.9x): the row split copies A,
   the main sweep reads it in place. On whole tiles one thread of the sweep beats four
   of the split from 112 to 192 rows.
@@ -3173,3 +3175,16 @@ causes:
   copying tiles and even sweeps again, against whole 4-vector tiles of `nopack_gemm`
   (`whole_tiles_lead`). The first version also took 128x256x512 (0.87x of main),
   512x64x64 (0.95x) and 32 rows (0.95x), hence its limits. In f64 the same rule reads 0.98x, so f64 stays.
+- **f32 and f64 with K 12 to 14 on 4 cores** (f32 0.76-0.97x, 10 of 10 shapes): the
+  kernel that keeps B in registers has only two vectors of sums at that K. One core
+  keeps its FMAs busy by working on many rows ahead, and the pool's helper on the same
+  core probably takes half of the room for that. With the pool out of the way, on one
+  core, the kernel leads by 1.05x and stays there (`short_k_ok`). None of the fixed
+  shapes had a K under 32, so the check has 36 more.
+- **bf16 on one core with 32 or 64 columns in whole tiles** (0.77-0.96x): `bf16_pick`
+  took the row split, which copies A and B. The main sweep reads A in place.
+
+How much of a loss shows depends on the machine and the hour. The f32 row bands over
+whole 4-vector tiles were level in some runs on Emerald Rapids and 0.8-0.9x in others.
+f16 64x64x512 got 1.5x slower and passed the check on one noisy machine. A gate needs
+runs on two machines of a model, at least.

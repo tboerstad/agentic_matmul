@@ -7,6 +7,7 @@ A. A row of C is then K FMAs per vector with A's elements broadcast from memory,
 and a store.
 """
 
+from matmul.cpu_cache import physical_cores
 from matmul.fork_join import fork_join
 from matmul.walktile import WalkPtr, _lane_mask
 from std.math import ceildiv
@@ -22,9 +23,14 @@ def short_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Where this beats the other small kernels on one core in a loop. Loading B
     pays from 7 rows, and with more than two vectors of columns from 5 in f32
     and 6 in f64 (f64 5x43x2 0.86x). In f32 it does from 3 with K up to 7
-    (1.1-1.2x; f64 was level)."""
+    (1.1-1.2x; f64 was level).
+
+    On several cores up to K 11. At K 12 to 14 the tiles have two vectors of sums,
+    which fill a core only as long as it looks many rows ahead. The pool's helper
+    on the same core probably takes half of that room: f32 0.76-0.97x on 4 cores of an
+    Emerald Rapids VM (10 shapes, 54x53x14 0.76x), 1.05x ahead on one core."""
     comptime F32 = dtype == DType.float32
-    if k < 1 or k > SHORT_MAX_K:
+    if k < 1 or k > SHORT_MAX_K or (k > 11 and physical_cores() > 1):
         return False
     return m >= 7 or (
         n > 2 * simd_width_of[dtype]()
