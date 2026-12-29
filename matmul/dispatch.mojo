@@ -702,7 +702,14 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     so the result would follow from the pool's state. Up to 160 it does not:
     either way each element of C is one chain of FMAs, except for the last one
     or two columns past whole vectors in f64, which some routes below sum in
-    vectors. Those stay out as well."""
+    vectors. Those stay out as well.
+
+    B past the L1 is read in place for every row block, and from 100 rows the
+    routes below lead there (274 shapes per dtype on 4 cores, separate
+    processes, bands against those routes). f32 from 64 KB on: 0.91x on Emerald
+    Rapids (512x256x128 0.83x), 1.02x on Granite Rapids, so parts with
+    AMX-FP16 keep the bands. f64 from 64 KB on past K 96: 0.92x and 0.96x, and
+    up to 128 KB from K 64 on: 0.95x and 0.99x."""
     comptime F64 = 1 if dtype == DType.float64 else 0
     var mnk = m * n * k
     if (
@@ -712,6 +719,14 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     ):
         return False
     var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    if m >= 100 and b_kb >= 64:
+        comptime if dtype == DType.float32:
+            # 65 to 96 steps over 256 KB and more were level or ahead.
+            if not _HAS_AMX_FP16_TARGET and (b_kb < 256 or k <= 64 or k > 96):
+                return False
+        else:
+            if k > 96 or (k >= 64 and b_kb <= 128):
+                return False
     comptime if dtype == DType.float32:
         return (
             n > 24
@@ -1939,6 +1954,18 @@ def matmul_dispatch[
             else:
                 serial_gemm[dtype, 6, 2](c, a, b)
             return
+        # `_cascade` picks the same kernel up to 2^16, but only after the gates of
+        # every larger route, 60-80 ns on calls of 0.7 to 1.2 us (f32 32x32x32
+        # 1.1x, 64x32x32 1.07x). K under 90 keeps clear of `pack_tile_ok`.
+        comptime if dtype == DType.float64 or precision != Precision.FAST:
+            comptime W = simd_width_of[dtype]()
+            if (
+                m >= 13 and n > 13 and k >= 16 and k < 90 and mnk <= (1 << 16)
+                and m * ceildiv(n, W) * W * k < (1 << (17 if dtype == DType.float32 else 16))
+            ):
+                if not _tiny_split[dtype](c, a, b, mnk):
+                    small_gemm(c, a, b)
+                return
     comptime if (
         dtype == DType.bfloat16 or (dtype == DType.float16 and precision != Precision.FAST)
     ) and CompilationTarget.has_avx512f():

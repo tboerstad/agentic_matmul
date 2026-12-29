@@ -75,7 +75,16 @@ def bf16_pick(m: Int, n: Int, k: Int) -> Tuple[Int, Int]:
     # rows and 17 columns) except on a large C at one K step, up to 1.7x behind
     # (59x2189x8), and on a narrow N once 32 rows of A at the whole K crowd the
     # L1, up to 2.1x behind (409x6x424). With this rule the worst was 1.19x.
-    if (k <= 32 and n > 96 and m * n >= 24000) or (k > 300 and n <= 48):
+    # From K 192 the sweep leads on few whole tiles too: it reads A where it
+    # lies, and the row split copies it. One core, separate processes: N = 32
+    # 1.1-1.45x (128x32x256 1.45x), 17 to 31 columns 1.0-1.35x, 33 to 64
+    # columns at K 256 1.1-1.16x. Ragged rows under 96 lose (60x28x280 0.82x).
+    var deep = k >= 192 and n <= 64 and (
+        (n == 32 and (m >= 96 or m % 16 == 0))
+        or (n < 32 and k >= 224 and m >= 96)
+        or (k >= 256 and m % 16 == 0)
+    )
+    if (k <= 32 and n > 96 and m * n >= 24000) or (k > 300 and n <= 48) or deep:
         var sweep: Int
         if nt == 1:
             sweep = 59000 + 2046 * at * steps + 242 * m + 250 * k

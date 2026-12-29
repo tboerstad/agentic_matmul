@@ -639,7 +639,9 @@ def bf16_small_ok(m: Int, n: Int, k: Int) -> Bool:
     var work = m * n * k
     if work < (1 << 19):
         return m >= 32 or k <= 64 or n <= 64
-    if work > (1 << 20) and n > 32 and n <= 48:
+    # On whole tiles of N and K the sweep reads A in place (one core, 16 shapes
+    # 1.0-1.3x, 256x32x160 1.28x, 512x32x128 1.11x).
+    if work >= (1 << 20) and ((n > 32 and n <= 48) or (n | k) % 32 == 0):
         return False
     return work <= (1 << 21) and k <= 160 and n >= 20 and n <= 100 and m >= 32
 
@@ -673,7 +675,18 @@ def _loop_rows_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:
     # are not measured.
     if k < 16 and m * n * k >= (1 << 19) and (n > 400 and k < 12 or physical_cores() > 4):
         return False
-    return bf16_rows_cost(m, n, k) * (workers - 1) >= 185_000 * workers
+    if bf16_rows_cost(m, n, k) * (workers - 1) < 185_000 * workers:
+        return False
+    # Under 0.85M multiply-adds this split takes 5 or 15 us from one run to the
+    # next on 100 columns and more, and AVX-512 6 us each time (187x310x11 0.42x,
+    # 206x325x9 0.61x, 95x623x13 0.56x).
+    if k < 16:
+        var work = m * n * k
+        return n < 100 or work < (1 << 19) or work >= 850_000
+    # One thread of the main sweep, on whole tiles, is faster than this split on
+    # four: 1.0-1.5x (35 shapes, 128x32x256 1.5x). At 96 rows it is slower
+    # (96x32x288 0.81x).
+    return n != 32 or m <= 96 or m > 192 or k < 192 or k % 32 != 0
 
 
 def _loop_columns_ok(m: Int, n: Int, k: Int, workers: Int) -> Bool:

@@ -3146,3 +3146,23 @@ Against the version of December 24 (94366c1), Emerald Rapids, 4 cores in loops, 
 - **bf16 near 128x127x128** (0.63x): the row bands of bf16few.mojo, see above.
 
 Run on PRs 407 (f32) and 420 (bf16) alone, the check finds both.
+
+A second pass took the rest, and one core for the first time. There 31 of
+1064 pairs were slower (bf16 128x32x256 0.69x, the other dtypes 0.91x and better). The
+causes:
+
+- **f32 and f64 from 100 rows over a B of 64 KB and more** (0.83-0.92x, 27 shapes in
+  f32): the row bands of `_row_bands_ok`, tuned on Granite Rapids. They read B in place
+  for every row block, which on Emerald Rapids costs more than the packing of the
+  routes below. f32 keeps them on parts with AMX-FP16, where they are 1.02x ahead.
+- **bf16 with 17 to 64 columns and K from 192** (0.7-0.9x): the row split copies A,
+  the main sweep reads it in place. On whole tiles one thread of the sweep beats four
+  of the split from 112 to 192 rows.
+- **bf16 with K 10 to 15, 2^19 to 0.85M multiply-adds** (0.4-0.7x): on four threads the
+  row split takes 5 us in one run and 15 us in the next. The cause is unknown. AVX-512
+  takes 6 us every time.
+- **f16 with 1000 rows and more, up to 128 columns and a deep K** (0.88-0.95x): the
+  half-size K chunks of `f16_hilo_gemm`. They keep a B of many columns in the L2, and
+  a narrow one was never too large for it.
+- **f32 and f64 just past 2^15 multiply-adds** (32x32x32 0.9x): 60-80 ns of gates in
+  `_cascade`. `matmul_dispatch` now picks the small sweep itself up to 2^16.
