@@ -103,6 +103,16 @@ call a shape a win or loss when its verdict says so; a `tie` is within noise.
 `--quick` gives the old single-epoch ratios for a fast edit-loop check, but it is
 NOT a basis for judging a change.
 
+**Before merging any speed change, run the speed check against main:**
+`python bench/regress.py origin/main` (about 6 minutes per dtype on 4 cores after
+the builds, `--dtypes` picks some). It times 226 fixed shapes, most of them ones
+the change is not aimed at, and exits with 1 when one got slower. Random sizes
+hardly ever hit round ones, and an edit to shared code can slow a kernel that
+never runs the new lines. Both let real losses through in December 2026 (PRs 407
+and 420). Look into every SLOWER line: fix it, or say in the PR why the trade is
+worth it. `--pack` writes a kit for a machine without Mojo. After every ten or so
+speed PRs, also compare with a build from some weeks before.
+
 **Judge by % of SOL, not the linalg ratio.** `bench/focus.mojo` now measures this
 machine's own ceilings in the same process (all-core FMA peak, L3/DRAM read
 bandwidth, L3 size, via `matmul/sol.mojo`, a Mojo port of `sol/`) and prints each shape
