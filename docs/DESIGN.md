@@ -3124,6 +3124,11 @@ noise, and whatever looks slower is timed again in new processes, longer when cl
 Against the version of December 24 (94366c1), Emerald Rapids, 4 cores in loops, 104 of
 904 pairs of shape and dtype were slower. The causes:
 
+- **f32 with N of 128, 192 or 256** (0.8-0.9x): the copy-as-you-go tiles of
+  packtile.mojo. In columns of whole 4-vector tiles `nopack_gemm` never needs the
+  narrower tiles that make it slow elsewhere. At N = 256 it leads from 256 rows on, and
+  the copying tiles by 5-10% below that. The same rule for f64 lost at N = 256
+  (512x256x256 0.82x), so f64 keeps the tiles.
 - **Small f16 products with round sizes** (0.4-0.9x): the estimates of f16pick.mojo
   were fitted to kernels taking turns in one process. In loops of their own the tile
   kernels on one thread take 1.4 to 1.8 times as long next to AVX-512. From 2^18
