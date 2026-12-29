@@ -707,11 +707,12 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
 
     B past the L1 is read in place for every row block, and from 100 rows the
     routes below lead there (274 shapes per dtype on 4 cores, separate
-    processes, bands against those routes). f32 from 64 KB on: 0.91x on Emerald
+    processes, bands against those routes). f32 past 64 KB: 0.91x on Emerald
     Rapids (512x256x128 0.83x), 1.02x on Granite Rapids, so parts with
-    AMX-FP16 keep the bands. f64 from 64 KB on past K 96: 0.92x and 0.96x, and
-    up to 128 KB from K 64 on: 0.95x and 0.99x (128x256x64 1.07x there), so that
-    is for Emerald Rapids alone too."""
+    AMX-FP16 keep the bands. At 64 KB it changes with the machine (128x256x64
+    0.9x in five runs, 1.1x in two), so those keep them as well. f64 from 64 KB on
+    past K 96: 0.92x and 0.96x, and up to 128 KB from K 64 on: 0.95x and 0.99x
+    (128x256x64 1.07x there), so that is for Emerald Rapids alone too."""
     comptime F64 = 1 if dtype == DType.float64 else 0
     var mnk = m * n * k
     if (
@@ -724,7 +725,7 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if m >= 100 and b_kb >= 64:
         comptime if dtype == DType.float32:
             # 65 to 96 steps over 256 KB and more were level or ahead.
-            if not _HAS_AMX_FP16_TARGET and (b_kb < 256 or k <= 64 or k > 96):
+            if not _HAS_AMX_FP16_TARGET and b_kb > 64 and (b_kb < 256 or k <= 64 or k > 96):
                 return False
         else:
             if k > 96 or (not _HAS_AMX_FP16_TARGET and k >= 64 and b_kb <= 128):

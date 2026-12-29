@@ -3151,10 +3151,11 @@ A second pass took the rest, and one core for the first time. There 31 of
 1064 pairs were slower (bf16 128x32x256 0.69x, the other dtypes 0.91x and better). The
 causes:
 
-- **f32 and f64 from 100 rows over a B of 64 KB and more** (0.83-0.92x, 27 shapes in
+- **f32 and f64 from 100 rows over a B of 64 KB (f32 more than 64 KB)** (0.83-0.92x, 27 shapes in
   f32): the row bands of `_row_bands_ok`, tuned on Granite Rapids. They read B in place
   for every row block, which on Emerald Rapids costs more than the packing of the
-  routes below. f32 keeps them on parts with AMX-FP16, where they are 1.02x ahead.
+  routes below. f32 keeps them on parts with AMX-FP16, where they are 1.02x ahead,
+  and at exactly 64 KB, where the same shape read 0.9x in five runs and 1.1x in two.
 - **bf16 with 17 to 64 columns and K from 192** (0.7-0.9x): the row split copies A,
   the main sweep reads it in place. On whole tiles one thread of the sweep beats four
   of the split from 112 to 192 rows.
@@ -3168,4 +3169,5 @@ causes:
   `_cascade`. `matmul_dispatch` now picks the small sweep itself up to 2^16.
 - **f32 on one core with 64, 128, 192 or 256 columns** (0.93-0.96x, 20 shapes): the
   copying tiles and even sweeps again, against whole 4-vector tiles of `nopack_gemm`
-  (`whole_tiles_lead`). In f64 the same rule reads 0.98x, so f64 stays.
+  (`whole_tiles_lead`). The first version also took 128x256x512 (0.87x of main),
+  512x64x64 (0.95x) and 32 rows (0.95x), hence its limits. In f64 the same rule reads 0.98x, so f64 stays.

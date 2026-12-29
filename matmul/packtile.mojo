@@ -153,11 +153,14 @@ def whole_tiles_lead[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """The f32 products on one core whose columns fill whole 4-vector tiles, where
     `nopack_gemm` leads this kernel and the even sweeps of smalltile.mojo: 1.03x
     over 50 shapes on Emerald Rapids and as much on Granite Rapids (64x128x512
-    1.07x). Out, level or behind: under 32 rows, past 256 columns, K 129 to 200
-    (1.08x behind at worst), and f64 (1.02x behind)."""
+    1.07x). Out, level or behind: up to 32 rows (32x64x256 0.95x), past
+    256 columns, a B past 256 KB (128x256x512 0.87x), one tile of columns up to K 64
+    (512x64x64 0.95x), K 129 to 200 (0.92x at worst), and f64 (0.98x)."""
     comptime if dtype != DType.float32:
         return False
-    return n % (4 * simd_width_of[dtype]()) == 0 and n <= 256 and m >= 32 and (k <= 128 or k > 200)
+    if n % (4 * simd_width_of[dtype]()) != 0 or n > 256 or m <= 32 or n * k > (1 << 16):
+        return False
+    return k > 200 or (k <= 128 and (n > 64 or k > 64))
 
 
 def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
