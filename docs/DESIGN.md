@@ -3124,6 +3124,13 @@ noise, and whatever looks slower is timed again in new processes, longer when cl
 Against the version of December 24 (94366c1), Emerald Rapids, 4 cores in loops, 104 of
 904 pairs of shape and dtype were slower. The causes:
 
+- **Small f16 products with round sizes** (0.4-0.9x): the estimates of f16pick.mojo
+  were fitted to kernels taking turns in one process. In loops of their own the tile
+  kernels on one thread take 1.4 to 1.8 times as long next to AVX-512. From 2^18
+  multiply-adds such a pick now has to win with that factor on. Raising the estimates
+  of the tile kernels on four threads too gave 2 to 9 slower shapes, different ones on
+  three machines of the same model, because the tile unit's speed differs between
+  them, so those stay.
 - **bf16 with 65 to 100 columns and a deep K** (0.87-0.92x): comparing the tile config
   before loading it (`_amx_load_config`) changed how the compiler laid out the sweep
   that follows. Moving the stack made no difference, and neither did jumping over the

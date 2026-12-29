@@ -60,6 +60,19 @@ comptime _WHOLE_FEW_FOUR = 80
 comptime _WHOLE_HILO_ONE = 84
 comptime _WHOLE_AVX_ONE = 91
 
+# On four cores, from 2^18 multiply-adds, a tile kernel on one thread has to hold
+# up a second time against AVX-512 on four threads. The fits come from kernels
+# taking turns within one process, which flatters the tiles. These are the
+# kernels' times in percent of their estimates, next to AVX-512, by force in a
+# process of their own, in loops (76 random and round shapes, Emerald Rapids).
+# Without them 32x64x512, 128x64x128 and 64x64x128 ran at 0.4-0.7x of AVX-512.
+# A tile kernel on four threads keeps its place: raising those estimates as well
+# was right on one machine and wrong on another of the same model, since the tile
+# unit's speed differs between them (129x129x129 1.24x and 0.91x).
+comptime _ALONE_HILO_ONE = 140
+comptime _ALONE_FEW_ONE = 180
+comptime _ALONE_FOUR = 130
+
 # How much more than `amx_awake` asks for f16 has to gain on four cores to wake
 # the tile unit, in 1/100 ns. Right after an f32 300^3 call shapes with an
 # estimated gain up to 1.2 us read 0.66-0.82x (17x64x391, 6x128x488,
@@ -205,6 +218,16 @@ def f16_pick(m: Int, n: Int, k: Int) -> F16Pick:
             if t < best:
                 best = t
                 pick = F16Pick(False, True, 4, 0)
+    if four and pick.workers == 1 and m * n * k > (1 << 18):
+        var alone = (_ALONE_FEW_ONE if pick.few else _ALONE_HILO_ONE) * best // 100
+        if alone > avx:
+            # The next best is AVX-512 or the split of C's rows, if that pays.
+            var t = _ALONE_FOUR * _hilo_four(m, n, k) // 100
+            if t >= avx:
+                pick.tiles = False
+                return pick
+            pick = F16Pick(True, False, 4, 0)
+            best = t
     pick.tiles = best < avx
     pick.gain = avx - best
     return pick
