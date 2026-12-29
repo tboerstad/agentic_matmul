@@ -3164,7 +3164,9 @@ causes:
   takes 6 us every time.
 - **f16 with 1000 rows and more, up to 128 columns and a deep K** (0.88-0.95x): the
   half-size K chunks of `f16_hilo_gemm`. They keep a B of many columns in the L2, and
-  a narrow one was never too large for it.
+  a narrow one was never too large for it. The first version took fewer rows
+  too and slowed 64x64x512 by 1.5x on 4 cores. One gate run on a noisy machine had
+  missed that, so a change needs runs on two machines or more.
 - **f32 and f64 just past 2^15 multiply-adds** (32x32x32 0.9x): 60-80 ns of gates in
   `_cascade`. `matmul_dispatch` now picks the small sweep itself up to 2^16.
 - **f32 on one core with 64, 128, 192 or 256 columns** (0.93-0.96x, 20 shapes): the
