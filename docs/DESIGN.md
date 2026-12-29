@@ -3182,8 +3182,11 @@ causes:
   core, the kernel leads by 1.05x and stays there (`short_k_ok`). It also stays on
   Granite Rapids, where it leads on 4 cores as well (37x35x14 1.17x). None of the fixed
   shapes had a K under 32, so the check has 36 more.
-- **bf16 on one core with 32 or 64 columns in whole tiles** (0.77-0.96x): `bf16_pick`
-  took the row split, which copies A and B. The main sweep reads A in place.
+
+Left as it is: bf16 on one core with 32 or 64 columns in whole tiles and K 64 to 160.
+`bf16_pick` takes the row split, the main sweep reads A in place, and the two change
+places with the state of the machine. 128x32x128 runs at 0.77x of December 24 in some
+runs, and in others the sweep loses 1.07-1.25x there.
 
 How much of a loss shows depends on the machine and the hour. The f32 row bands over
 whole 4-vector tiles were level in some runs on Emerald Rapids and 0.8-0.9x in others.
