@@ -267,6 +267,14 @@ def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
         if n <= 300:
             if m < 90:
                 return 0
+            # N of whole 4-vector tiles: `nopack_gemm` reads B in place in those,
+            # its best case, and leads (Emerald Rapids, 256x128x512 0.86x,
+            # 400x192x700 0.86x, 256x256x256 0.92x with the tiles here). At
+            # N = 256 only from 256 rows on: from 120 to 255 rows these tiles
+            # read 1.05-1.1x, on Granite Rapids too. f64 keeps them for every
+            # N: there they lead at 256 (512x256x256 1.2x).
+            if n % (4 * simd_width_of[dtype]()) == 0 and (n <= 192 or (n <= 256 and m >= 256)):
+                return 0
             return 4 if k <= (1000 if m <= 600 else 500) else 0
         if m >= 80 and n <= (750 if m < 700 else 420):
             return 4 if k <= 700 else 0
