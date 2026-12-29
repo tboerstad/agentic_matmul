@@ -148,6 +148,18 @@ def _column_tile[
         i += rows
 
 
+@always_inline
+def whole_tiles_lead[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """The f32 products on one core whose columns fill whole 4-vector tiles, where
+    `nopack_gemm` leads this kernel and the even sweeps of smalltile.mojo: 1.03x
+    over 50 shapes on Emerald Rapids and as much on Granite Rapids (64x128x512
+    1.07x). Out, level or behind: under 32 rows, past 256 columns, K 129 to 200
+    (1.08x behind at worst), and f64 (1.02x behind)."""
+    comptime if dtype != DType.float32:
+        return False
+    return n % (4 * simd_width_of[dtype]()) == 0 and n <= 256 and m >= 32 and (k <= 128 or k > 200)
+
+
 def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """Whether `pack_tile_gemm` beats the other f32 and f64 kernels on one core.
     Granite Rapids VM (2 MB of L2), separate processes in turns: a grid of 9 row
@@ -170,7 +182,7 @@ def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     to 500 columns, where B is near the L1 (f64 36x60x90 0.96x); and f32 on whole
     vectors of columns with a short K (27x400x140 0.95x)."""
     comptime W = simd_width_of[dtype]()
-    if m < 20 or m > 200 or n < 60 or k < 90:
+    if m < 20 or m > 200 or n < 60 or k < 90 or whole_tiles_lead[dtype](m, n, k):
         return False
     var b_bytes = n * k * size_of[Scalar[dtype]]()
     if 10 * b_bytes > 7 * l2_cache_size():

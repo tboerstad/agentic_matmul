@@ -61,6 +61,7 @@ from matmul.packtile import (
     pack_tile_gemm,
     pack_tile_ok,
     pack_tile_split_gemm,
+    whole_tiles_lead,
 )
 from matmul.rowstream import (
     row_stream_gemm,
@@ -271,7 +272,7 @@ def _chunk_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if deep_sweep_ok[dtype](m, n, k):
         # The row stream holds what it had (f64 10x45x950 0.90x).
         return not row_stream_l2_ok[dtype](m, n, k)
-    if m < 16 or k < 200 or n < 9 or vecs > 7:
+    if m < 16 or k < 200 or n < 9 or vecs > 7 or whole_tiles_lead[dtype](m, n, k):
         return False
     var l2 = l2_cache_size()
     if m * k * ELEM > l2 * 3 // 4 or n * k * ELEM > l2 // 4:
@@ -306,7 +307,7 @@ def _one_core_sweep_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     418x446x75 0.93x), and always at 10 to 12 vectors."""
     comptime W = simd_width_of[dtype]()
     comptime ELEM = size_of[Scalar[dtype]]()
-    if m < 9 or k < 16 or not small_sweep_ok[dtype](m, n, k):
+    if m < 9 or k < 16 or whole_tiles_lead[dtype](m, n, k) or not small_sweep_ok[dtype](m, n, k):
         return False
     var l2 = l2_cache_size()
     var vecs = ceildiv(n, W)
@@ -709,7 +710,8 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     processes, bands against those routes). f32 from 64 KB on: 0.91x on Emerald
     Rapids (512x256x128 0.83x), 1.02x on Granite Rapids, so parts with
     AMX-FP16 keep the bands. f64 from 64 KB on past K 96: 0.92x and 0.96x, and
-    up to 128 KB from K 64 on: 0.95x and 0.99x."""
+    up to 128 KB from K 64 on: 0.95x and 0.99x (128x256x64 1.07x there), so that
+    is for Emerald Rapids alone too."""
     comptime F64 = 1 if dtype == DType.float64 else 0
     var mnk = m * n * k
     if (
@@ -725,7 +727,7 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
             if not _HAS_AMX_FP16_TARGET and (b_kb < 256 or k <= 64 or k > 96):
                 return False
         else:
-            if k > 96 or (k >= 64 and b_kb <= 128):
+            if k > 96 or (not _HAS_AMX_FP16_TARGET and k >= 64 and b_kb <= 128):
                 return False
     comptime if dtype == DType.float32:
         return (

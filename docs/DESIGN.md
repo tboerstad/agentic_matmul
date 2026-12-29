@@ -3166,3 +3166,6 @@ causes:
   a narrow one was never too large for it.
 - **f32 and f64 just past 2^15 multiply-adds** (32x32x32 0.9x): 60-80 ns of gates in
   `_cascade`. `matmul_dispatch` now picks the small sweep itself up to 2^16.
+- **f32 on one core with 64, 128, 192 or 256 columns** (0.93-0.96x, 20 shapes): the
+  copying tiles and even sweeps again, against whole 4-vector tiles of `nopack_gemm`
+  (`whole_tiles_lead`). In f64 the same rule reads 0.98x, so f64 stays.
