@@ -2107,8 +2107,8 @@ def _tile_trial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     machines. bf16 under 2^21 multiply-adds stays out: up to 2^19 it runs on one
     core, which next to helpers that wait for work looks slower than it is on its own
     (32x64x64 0.58x with a trial), and above that more shapes lost than gained
-    (183x110x43 0.84x, 56x126x176 0.92x). In f16 a K under 32 never gained. So does bf16 on one core, where the default
-    was level with the version of December 24."""
+    (183x110x43 0.84x, 56x126x176 0.92x). So does bf16 on one core, where the default
+    was level with the version of December 24. In f16 a K under 32 never gained."""
     if m < 16 or n < 16:
         return False
     var work = m * n * k
