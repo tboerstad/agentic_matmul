@@ -3232,6 +3232,6 @@ rules (256x64x256, Granite Rapids). A call that asks costs about 50 ns more.
 
 Adding the calls slowed shapes that never use them, by 5-11% (f64 16x53x11 and 128x32x32,
 f32 200x53x12). `pack_tile_bands` and `pack_tile_split_gemm` got a second caller, so the
-compiler stopped inlining them into `_cascade`. They are inlined by order now. For the
-same reason `matmul_dispatch` only tests the size and leaves the other limits to
+compiler stopped inlining them into `_cascade`. The first is inlined by order now, and a
+trial gets to the second through `_cascade`. For the same reason `matmul_dispatch` only tests the size and leaves the other limits to
 `_route_trial` and `_tile_trial`.

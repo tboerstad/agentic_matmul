@@ -2084,10 +2084,11 @@ def _route_trial[
             small_rows_gemm(c, a, b)
         else:
             row_bands_gemm(c, a, b)
-    elif t.route == _TILES:
-        pack_tile_split_gemm(c, a, b, bands if bands > 0 else 4)
     else:
-        _cascade[dtype, precision](c, a, b, _REST)
+        # The tiles too: with a second caller they were no longer inlined in
+        # `_cascade`, which slowed small products that never get here (f32 200x53x12
+        # 0.93x).
+        _cascade[dtype, precision](c, a, b, t.route)
     trial_end(t)
     trial_leave()
     return True
@@ -2112,6 +2113,11 @@ def _tile_trial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return False
     var work = m * n * k
     comptime if dtype == DType.float16:
+        # Up to 32 columns the default can be the ring kernel, whose gate looks at the
+        # calls before. Among other routes it isn't asked for as in a loop of its own:
+        # one core 128x32x32 0.83x with a trial, four 64x32x128 0.94x.
+        if n <= 32 and (m >= 22 if physical_cores() == 1 else m >= 64 and work >= (1 << 18) and work < (1 << 21)):
+            return False
         return k >= 32 and work >= _TRIAL_F16 and work <= (1 << 23)
     return k >= 16 and work >= _TRIAL_BF16 and work <= (1 << 23) and physical_cores() > 1
 
@@ -2223,7 +2229,8 @@ def _cascade[
     """The routes of `matmul_dispatch` past the smallest products. A
     function of its own because the compiler moves most of its size tests to
     the top, where they cost every small product 10 ns or more. `forced` is
-    `_REST` or `_NO_TILES` where a trial (matmul/trial.mojo) wants that route."""
+    `_TILES`, `_REST` or `_NO_TILES` where a trial (matmul/trial.mojo) wants that
+    route."""
     # Only f16 has a FAST variant of the cascade's kernels (native f16
     # arithmetic); every other dtype instantiates them once.
     comptime FAST = precision == Precision.FAST and dtype == DType.float16
@@ -2398,7 +2405,7 @@ def _cascade[
         # up, since a question to `pool_is_warm` counts as a call too.
         if (
             not on_amx
-            and forced != _REST
+            and forced < 0
             and _row_bands_ok[dtype](m, n, k)
             and pool_warm_peek()
             and pool_ready(physical_cores())
@@ -2413,6 +2420,8 @@ def _cascade[
         # 0.89x, f64 60x130x120 0.94x).
         if not on_amx and forced != _REST and mnk_s >= (1 << 20):
             var bands = pack_tile_bands[dtype](m, n, k)
+            if forced == _TILES and bands == 0:
+                bands = 4
             if bands > 0:
                 pack_tile_split_gemm(c, a, b, bands)
                 return
