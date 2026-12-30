@@ -1890,6 +1890,9 @@ def matmul_dispatch[
                                                time (matmul/f16pick.mojo)
         f16 + AMX-FP16, M >= 64  amx_bf16_gemm  tdpfp16ps, same kernel (K >= 128,
                                                N >= 128, M*N*K >= 2^23)
+        loops on shapes whose    _route_trial, _tile_trial  up to four of these routes
+        winner changes with the                timed in the caller's own calls, the
+        machine                                fastest one kept (matmul/trial.mojo)
         N in 1..13, K from 11-400 dot_rows_gemm f32/f64 on AVX-512: dot products in
                                                whole vectors (`dot_rows_ok`); with
                                                few rows for their K, K is split
@@ -2044,8 +2047,11 @@ def matmul_dispatch[
         (dtype == DType.bfloat16 or (dtype == DType.float16 and precision != Precision.FAST and not _HAS_AMX_FP16_TARGET))
         and CompilationTarget.has_intel_amx() and CompilationTarget.has_avx512f()
     ):
-        if _tile_trial_ok[dtype](a.rows, c.cols, a.cols):
-            _tile_trial[dtype, precision](c, a, b)
+        # `_tile_trial` holds the other limits. With all of them here bf16 products of
+        # 0.5-2 us that no trial takes were 4-9% slower on Granite Rapids (65x65x65).
+        if a.rows * c.cols * a.cols >= (_TRIAL_BF16 if dtype == DType.bfloat16 else _TRIAL_F16) and _tile_trial[
+            dtype, precision
+        ](c, a, b):
             return
     _cascade[dtype, precision](c, a, b)
 
@@ -2087,6 +2093,11 @@ def _route_trial[
     return True
 
 
+# The fewest multiply-adds of a trial, see `_tile_trial_ok`.
+comptime _TRIAL_F16 = 1 << 15
+comptime _TRIAL_BF16 = 1 << 21
+
+
 @always_inline
 def _tile_trial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     """The f16 and bf16 products on an AMX part whose routes a loop times
@@ -2101,16 +2112,17 @@ def _tile_trial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return False
     var work = m * n * k
     comptime if dtype == DType.float16:
-        return k >= 32 and work >= (1 << 15) and work <= (1 << 23)
-    return k >= 16 and work >= (1 << 21) and work <= (1 << 23) and physical_cores() > 1
+        return k >= 32 and work >= _TRIAL_F16 and work <= (1 << 23)
+    return k >= 16 and work >= _TRIAL_BF16 and work <= (1 << 23) and physical_cores() > 1
 
 
 @no_inline
 def _tile_trial[
     dtype: DType, precision: Precision
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
     """C = A * B in f16 or bf16, in a loop on the route that `trial_begin` names
-    (matmul/trial.mojo). Route 0 is what `_cascade` runs, and the others are:
+    (matmul/trial.mojo). False, with nothing done, for a shape that
+    `_tile_trial_ok` leaves out. Route 0 is what `_cascade` runs, and the others are:
 
             f16                              bf16
         1   AVX-512                          main tile sweep, all cores
@@ -2124,6 +2136,8 @@ def _tile_trial[
     race, in a table entry of their own. The routes round differently, so the last
     bits of a result can change from one call of a loop to another, as they already
     can when the tile unit or the pool wakes up."""
+    if not _tile_trial_ok[dtype](a.rows, c.cols, a.cols):
+        return False
     comptime F16 = dtype == DType.float16
     var cores = physical_cores()
     var routes = 0
@@ -2142,7 +2156,7 @@ def _tile_trial[
     if routes == 0:
         _cascade[dtype, precision](c, a, b)
         trial_leave()
-        return
+        return True
     var t = trial_begin(
         (3 if F16 else 4) + (0 if routes == 0b1111 or physical_cores() == 1 else 2),
         a.rows, c.cols, a.cols, routes, 0, 100_000,
@@ -2199,6 +2213,7 @@ def _tile_trial[
             amx_note_awake()
     trial_end(t)
     trial_leave()
+    return True
 
 
 @no_inline

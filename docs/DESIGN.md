@@ -3225,3 +3225,13 @@ What the timing has to respect, each found by losing without it:
   more shapes lost than gained (183x110x43 1.2 times as long).
 - **The same thread count in a trial and after it.** The main tile sweep picks its own
   from what ran before, so a trial timed it on four threads and the loop ran it on one.
+
+What it gives: small f16 products that took 1.2-1.4 times as long as on December 24 are at
+1.02-1.11 (128x64x32, 32x64x128, Emerald Rapids), and bf16 gains up to 1.8x over the fixed
+rules (256x64x256, Granite Rapids). A call that asks costs about 50 ns more.
+
+Adding the calls slowed shapes that never use them, by 5-11% (f64 16x53x11 and 128x32x32,
+f32 200x53x12). `pack_tile_bands` and `pack_tile_split_gemm` got a second caller, so the
+compiler stopped inlining them into `_cascade`. They are inlined by order now. For the
+same reason `matmul_dispatch` only tests the size and leaves the other limits to
+`_route_trial` and `_tile_trial`.
