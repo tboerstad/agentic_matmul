@@ -710,13 +710,12 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     processes, bands against those routes). f32 past 64 KB: 0.91x on Emerald
     Rapids (512x256x128 0.83x), 1.02x on Granite Rapids, so parts with
     AMX-FP16 keep the bands. At 64 KB it changes with the machine (128x256x64
-    0.9x in five runs, 1.1x in two), so those keep them as well, unless a rule
-    below has them. On Emerald Rapids whole 4-vector tiles of columns reach the
-    routes below earlier (two runs, separate processes, bands against those
-    routes): from 200 rows and 32 KB 0.86x (17 shapes, 256x128x64 0.84x), past K 96
-    0.85x (128x128x128, 64x256x128). From 380 rows any N from 36 KB on, 0.91x. f64 from 64 KB on
-    past K 96: 0.92x and 0.96x, and up to 128 KB from K 64 on: 0.95x and 0.99x
-    (128x256x64 1.07x there), so that is for Emerald Rapids alone too."""
+    0.9x in five runs, 1.1x in two), so those keep them as well, except whole
+    4-vector tiles of columns from 200 rows (1.06-1.25x on two machines). At 32 KB
+    such tiles were 1.03-1.28x ahead on one machine and 0.94-1.04x on a faster one.
+    f64 from 64 KB on past K 96: 0.92x and 0.96x, and up to 128 KB from K 64 on:
+    0.95x and 0.99x (128x256x64 1.07x there), so that is for Emerald Rapids alone
+    too."""
     comptime F64 = 1 if dtype == DType.float64 else 0
     var mnk = m * n * k
     if (
@@ -727,11 +726,7 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return False
     var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
     comptime if dtype == DType.float32 and not _HAS_AMX_FP16_TARGET:
-        if n % (4 * simd_width_of[dtype]()) == 0 and (
-            (m >= 200 and b_kb >= 32) or (k > 96 and b_kb >= (64 if m >= 100 else 128))
-        ):
-            return False
-        if m >= 380 and b_kb >= 36:
+        if m >= 200 and b_kb >= 64 and (k > 32 or m >= 380) and n % (4 * simd_width_of[dtype]()) == 0:
             return False
     if m >= 100 and b_kb >= 64:
         comptime if dtype == DType.float32:

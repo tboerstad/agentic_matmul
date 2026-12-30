@@ -3156,8 +3156,9 @@ causes:
   for every row block, which on Emerald Rapids costs more than the packing of the
   routes below. f32 keeps them on parts with AMX-FP16, where they are 1.02x ahead,
   and at exactly 64 KB, where the same shape read 0.9x in five runs and 1.1x in two.
-  Whole 4-vector tiles of columns leave them earlier: from 200 rows and 32 KB (0.86x),
-  and past K 96. Other N do from 380 rows and 36 KB (0.91x).
+  There whole 4-vector tiles of columns leave them from 200 rows (0.8-0.94x of the time).
+  At 32 KB the machines disagree: 256x128x64 without the bands is 1.28x on one and 0.95x on
+  another that runs these shapes almost twice as fast. Those stay on the bands.
 - **bf16 with 17 to 64 columns and K from 192** (0.7-0.9x): the row split copies A,
   the main sweep reads it in place. On whole tiles one thread of the sweep beats four
   of the split from 112 to 192 rows.
@@ -3180,7 +3181,8 @@ causes:
   keeps its FMAs busy by working on many rows ahead, and the pool's helper on the same
   core probably takes half of the room for that. With the pool out of the way, on one
   core, the kernel leads by 1.05x and stays there (`short_k_ok`). It also stays on
-  Granite Rapids, where it leads on 4 cores as well (37x35x14 1.17x). None of the fixed
+  Granite Rapids, where it leads on 4 cores as well (37x35x14 1.17x), and for one vector
+  of columns (228x8x13 1.2x). None of the fixed
   shapes had a K under 32, so the check has 36 more.
 
 Left as it is: bf16 on one core with 32 or 64 columns in whole tiles and K 64 to 160.

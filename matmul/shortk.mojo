@@ -25,7 +25,7 @@ def short_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     and 6 in f64 (f64 5x43x2 0.86x). In f32 it does from 3 with K up to 7
     (1.1-1.2x; f64 was level).
 
-    On several cores up to K 11 without AMX-FP16. At K 12 to 14 the tiles have two vectors of sums,
+    On several cores up to K 11 without AMX-FP16, past one vector of columns. At K 12 to 14 the tiles have two vectors of sums,
     which fill a core only as long as it looks many rows ahead. The pool's helper
     on the same core probably takes half of that room: f32 0.76-0.97x on 4 cores of an
     Emerald Rapids VM (10 shapes, 54x53x14 0.76x), 1.05x ahead on one core. On a Granite Rapids VM it leads on
@@ -35,7 +35,7 @@ def short_k_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     if k < 1 or k > SHORT_MAX_K:
         return False
     comptime if not CompilationTarget._has_feature["amx-fp16"]():
-        if k > 11 and physical_cores() > 1:
+        if k > 11 and n > simd_width_of[dtype]() and physical_cores() > 1:
             return False
     return m >= 7 or (
         n > 2 * simd_width_of[dtype]()
