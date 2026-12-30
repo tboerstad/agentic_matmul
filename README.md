@@ -160,6 +160,7 @@ matmul/           the library (a Mojo package)
   hiloslices.mojo   f16 on bf16 AMX tiles with K split over the cores: 49 to 512 rows, up to 608 columns, a deep K
   bf16pick.mojo     small and mid bf16 products on AMX tiles or AVX-512: picks the kernel by estimated time
   f16pick.mojo      small and mid f16 products on bf16 AMX tiles or AVX-512: picks the kernel by estimated time
+  trial.mojo        shapes whose fastest route changes with the machine: a loop times the routes and keeps the best
   f16rows.mojo      f16 with 2 to 11 rows on AVX-512, B read in place: splits K or the columns over the cores
   bf16rows.mojo     bf16 on AMX tiles for N <= 400, K <= 248: rows split, each worker with its own copy of B
   prepack.mojo      pack_b / matmul_prepacked: a bf16 or f16 B packed once for AMX

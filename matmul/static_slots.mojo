@@ -128,3 +128,20 @@ def loop_slots() -> Pointer[Int, MutUntrackedOrigin]:
     return Pointer[Int, MutUntrackedOrigin](
         unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
     )
+
+
+@no_inline
+def trial_slots(entry: Int) -> Pointer[Int, MutUntrackedOrigin]:
+    """The 64 zero-initialized words of one entry of the table in trial.mojo, 64
+    entries in all and one more, number 64, for `trial_enter`. Not inlined, for
+    the reason `static_slots` gives."""
+    var raw = __mlir_op.`pop.global_alloc`[
+        name="agentic_matmul_trial_slots".value,
+        count=__mlir_attr.`4160:index`,
+        alignment=__mlir_attr.`64:index`,
+        _type=__mlir_type.`!kgen.pointer<index>`,
+    ]()
+    return Pointer[Int, MutUntrackedOrigin](
+        unsafe_from_address=Int(mlir_value=__mlir_op.`pop.pointer_to_index`(raw))
+        + entry * 512
+    )

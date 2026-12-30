@@ -3195,3 +3195,43 @@ one machine and 15 us on the same one an hour later. The f32 row bands over
 whole 4-vector tiles were level in some runs on Emerald Rapids and 0.8-0.9x in others.
 f16 64x64x512 got 1.5x slower and passed the check on one noisy machine. A gate needs
 runs on two machines of a model, at least.
+
+## Timing the routes at run time (December 2026)
+
+After those fixes 39 of 1208 pairs of shape and dtype on 4 cores were still slower than on
+December 24 on both machines timed, most of them small f16 and bf16. Every rule by shape
+that was tried for them lost on another machine of the same model. So for these ranges the
+library times its routes in the caller's own loop and keeps the fastest
+(matmul/trial.mojo):
+
+- f32 and f64 on 4 cores, 2^19 to 2^27 multiply-adds, where the row bands and the copying
+  tiles meet the packing routes (`_trial_routes`). They give the same bits.
+- f16 on bf16 tiles with K from 32, 2^15 to 2^23, and bf16 on several cores, 2^21 to 2^23
+  (`_tile_trial`). These routes round differently, so the last bits of a result can change
+  within a loop.
+
+What the timing has to respect, each found by losing without it:
+
+- **Only one thread calling in a loop.** With 4 callers the winner of a loop lost up
+  to 2.7x in f16, and with calls 200 us apart 1.2-1.5x. `trial_enter` sees both, and such
+  calls take the default route.
+- **Time to settle.** A route on 4 cores after one on a single core runs at half speed for
+  50-100 us (f16 32x64x128 4.5 us, then 2.4 us). Each turn starts with calls that
+  don't count.
+- **Two wins in a row.** The first calls of a program can run at half speed (f32 1603x88x116
+  118 us, then 58 us).
+- **bf16 under 2^21 stays out.** Up to 2^19 it runs on one core, and with the trial it took
+  up to 1.7 times as long (32x64x64). Between the two
+  more shapes lost than gained (183x110x43 1.2 times as long).
+- **The same thread count in a trial and after it.** The main tile sweep picks its own
+  from what ran before, so a trial timed it on four threads and the loop ran it on one.
+
+What it gives: small f16 products that took 1.2-1.4 times as long as on December 24 are at
+1.02-1.11 (128x64x32, 32x64x128, Emerald Rapids), and bf16 gains up to 1.8x over the fixed
+rules (256x64x256, Granite Rapids). A call that asks costs about 50 ns more.
+
+Adding the calls slowed shapes that never use them, by 5-11% (f64 16x53x11 and 128x32x32,
+f32 200x53x12). `pack_tile_bands` and `pack_tile_split_gemm` got a second caller, so the
+compiler stopped inlining them into `_cascade`. The first is inlined by order now, and a
+trial gets to the second through `_cascade`. For the same reason `matmul_dispatch` only tests the size and leaves the other limits to
+`_route_trial` and `_tile_trial`.
