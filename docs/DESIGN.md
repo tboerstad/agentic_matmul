@@ -3182,7 +3182,7 @@ causes:
   core probably takes half of the room for that. With the pool out of the way, on one
   core, the kernel leads by 1.05x and stays there (`short_k_ok`). It also stays on
   Granite Rapids, where it leads on 4 cores as well (37x35x14 1.17x), and for one vector
-  of columns (228x8x13 1.2x). None of the fixed
+  of columns (228x8x13 1.2x) or up to 16 rows (16x53x14 1.06x). None of the fixed
   shapes had a K under 32, so the check has 36 more.
 
 Left as it is: bf16 on one core with 32 or 64 columns in whole tiles and K 64 to 160.
@@ -3190,7 +3190,8 @@ Left as it is: bf16 on one core with 32 or 64 columns in whole tiles and K 64 to
 places with the state of the machine. 128x32x128 runs at 0.77x of December 24 in some
 runs, and in others the sweep loses 1.07-1.25x there.
 
-How much of a loss shows depends on the machine and the hour. The f32 row bands over
+How much of a loss shows depends on the machine and the hour. 256x256x64 took 23 us on
+one machine and 15 us on the same one an hour later. The f32 row bands over
 whole 4-vector tiles were level in some runs on Emerald Rapids and 0.8-0.9x in others.
 f16 64x64x512 got 1.5x slower and passed the check on one noisy machine. A gate needs
 runs on two machines of a model, at least.
