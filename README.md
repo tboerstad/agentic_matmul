@@ -491,7 +491,7 @@ mojo -I . bench/sweep.mojo --iterate     # FAST: dispatch vs linalg on corner/ed
 mojo -I . bench/sweep.mojo --full        # SLOW: full per-M sweep over many aspect ratios + general grid
 mojo -I . bench/focus.mojo               # JUDGE A CHANGE: mean ± stdev + 2σ verdict over 10 epochs
 mojo -I . bench/focus.mojo --quick       # fast single-epoch sanity check (NOT for judging)
-python bench/regress.py origin/main      # BEFORE A MERGE: did any of 226 fixed shapes get slower than main?
+python bench/regress.py origin/main      # BEFORE A MERGE: did any of 262 fixed shapes get slower than main?
 python bench/sota.py                     # NumPy/SciPy/MKL benchmarks
 bash sol/run.sh                          # measure this machine's SOL (FMA peak + memory BW)
 mojo -I . tests/test_basic.mojo          # unit tests on small hand-checked shapes

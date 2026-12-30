@@ -710,9 +710,12 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     processes, bands against those routes). f32 past 64 KB: 0.91x on Emerald
     Rapids (512x256x128 0.83x), 1.02x on Granite Rapids, so parts with
     AMX-FP16 keep the bands. At 64 KB it changes with the machine (128x256x64
-    0.9x in five runs, 1.1x in two), so those keep them as well. f64 from 64 KB on
-    past K 96: 0.92x and 0.96x, and up to 128 KB from K 64 on: 0.95x and 0.99x
-    (128x256x64 1.07x there), so that is for Emerald Rapids alone too."""
+    0.9x in five runs, 1.1x in two), so those keep them as well, except whole
+    4-vector tiles of columns from 200 rows (1.06-1.25x on two machines). At 32 KB
+    such tiles were 1.03-1.28x ahead on one machine and 0.94-1.04x on a faster one.
+    f64 from 64 KB on past K 96: 0.92x and 0.96x, and up to 128 KB from K 64 on:
+    0.95x and 0.99x (128x256x64 1.07x there), so that is for Emerald Rapids alone
+    too."""
     comptime F64 = 1 if dtype == DType.float64 else 0
     var mnk = m * n * k
     if (
@@ -722,6 +725,9 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     ):
         return False
     var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    comptime if dtype == DType.float32 and not _HAS_AMX_FP16_TARGET:
+        if m >= 200 and b_kb >= 64 and (k > 32 or m >= 380) and n % (4 * simd_width_of[dtype]()) == 0:
+            return False
     if m >= 100 and b_kb >= 64:
         comptime if dtype == DType.float32:
             # 65 to 96 steps over 256 KB and more were level or ahead.
@@ -1963,7 +1969,7 @@ def matmul_dispatch[
         comptime if dtype == DType.float64 or precision != Precision.FAST:
             comptime W = simd_width_of[dtype]()
             if (
-                m >= 13 and n > 13 and k >= 16 and k < 90 and mnk <= (1 << 16)
+                m >= 13 and n > 13 and k >= 12 and k < 90 and mnk <= (1 << 16)
                 and m * ceildiv(n, W) * W * k < (1 << (17 if dtype == DType.float32 else 16))
             ):
                 if not _tiny_split[dtype](c, a, b, mnk):

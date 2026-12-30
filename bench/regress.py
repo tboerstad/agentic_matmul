@@ -16,6 +16,7 @@ for all the others:
 - deep: 16 to 100 columns with a deep K, and large products. An edit to a shared
   function changes how the compiler lays out the kernels around it, also for
   shapes that never run the new code.
+- short: K 4 to 20 over a few M and N. Each kernel for a short K has its own limit.
 - grid: the 40 shapes of the SOL and competitor reports.
 
 `--random N --seed S` adds random sizes. Compare with a build that is some weeks
@@ -27,8 +28,9 @@ the others stopped. Every shape and dtype gets a short look. What reads under
 0.96 of the old speed is timed again in four passes of fresh processes, together
 with a few others, and in eight more when two of the four stay under 0.96. It
 counts as SLOWER when the median stays under 0.96, at least 0.03 under the
-control, and more than half of the passes agree. The exit code is 1 then.
-Leave the machine idle meanwhile. It takes about 6 minutes per dtype on 4
+control, and more than half of the passes agree. The exit code is 1 then, and 2
+when a build crashed, with the shape named.
+Leave the machine idle meanwhile. It takes about 7 minutes per dtype on 4
 cores, and the builds a few minutes each.
 """
 import argparse, itertools, json, os, random, re, shutil, signal, statistics as st, subprocess, sys, tarfile, tempfile, time
@@ -64,6 +66,9 @@ def shape_set(extra, seed):
         out.setdefault(f"{m}x{n}x{k}", "deep")
     for s in ["2048x65x4096", "1500x64x8000", "3000x1000x1000", "1000x3000x300", "700x2000x3000"]:
         out.setdefault(s, "deep")
+    # Every kernel for a short K has its own limits in K.
+    for m, n, k in itertools.product([16, 54, 200], [53, 128], [4, 8, 11, 12, 14, 20]):
+        out.setdefault(f"{m}x{n}x{k}", "short")
     r = random.Random(seed)
     for _ in range(extra):
         m, n, k = (int(round(2 ** r.uniform(lo, hi))) for lo, hi in ((1, 11), (3, 11.5), (3, 11.5)))
@@ -98,24 +103,40 @@ def build(job):
     return p.stderr if p.returncode else ""
 
 
+class Died(Exception):
+    """A build that crashed on a shape."""
+
+
 class Child:
     """One build with one shape loaded, stopped except during its turns."""
 
     def __init__(self, path, shape, dtype, env, pin):
         cmd = (["taskset", "-c", pin] if pin else []) + [f"{path}_{dtype}"] + shape.split("x")
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        self.err = tempfile.TemporaryFile()
+        # In a session of its own: when the shell that started this script in the
+        # background exits, the system hangs up a process group with stopped members.
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, env=env, start_new_session=True)
         self.name = f"{os.path.basename(path)} {dtype} {shape}"
         if self.p.stdout.readline().strip() != "ready":
-            sys.exit(f"{self.name} did not start (code {self.p.wait()}, -4 is an instruction this CPU lacks: check --target-cpu)")
+            self.died()
         self.p.send_signal(signal.SIGSTOP)
+
+    def died(self):
+        code = self.p.wait()
+        self.err.seek(0)
+        said = self.err.read().decode(errors="replace").strip()[-2000:]
+        raise Died(f"CRASHED {self.name} (code {code}. -4: an instruction this CPU lacks, check --target-cpu. -1: hung up from outside)\n{said}")
 
     def turn(self):
         self.p.send_signal(signal.SIGCONT)
-        self.p.stdin.write("\n")
-        self.p.stdin.flush()
-        line = self.p.stdout.readline()
+        try:
+            self.p.stdin.write("\n")
+            self.p.stdin.flush()
+            line = self.p.stdout.readline()
+        except BrokenPipeError:
+            line = ""
         if not line:
-            sys.exit(f"{self.name} died (code {self.p.wait()}, -4 is an instruction this CPU lacks: check --target-cpu)")
+            self.died()
         t = float(line)
         self.p.send_signal(signal.SIGSTOP)
         return t
@@ -123,6 +144,7 @@ class Child:
     def close(self):
         self.p.kill()
         self.p.wait()
+        self.err.close()
 
 
 def measure(kit, dtype, shape, rounds, env, pin):
@@ -207,7 +229,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("old", nargs="?", help="the commit to compare with")
     ap.add_argument("new", nargs="?", help="the commit to check (default: the working tree)")
-    ap.add_argument("--dtypes", default=",".join(DTYPES))
+    ap.add_argument("--dtypes", default="", help="such as f32,bf16; all, or all that are in the kit")
     ap.add_argument("--groups", default="", help="only these groups of shapes, such as round,deep")
     ap.add_argument("--shapes", default="", help="only these shapes, MxNxK with commas")
     ap.add_argument("--random", type=int, default=0, metavar="N", help="add N random shapes")
@@ -220,6 +242,7 @@ def main():
     a = ap.parse_args()
     if not a.kit and not a.old:
         ap.error("name the commit to compare with, or --kit")
+    a.dtypes = a.dtypes or ",".join(d for d in DTYPES if not a.kit or os.path.exists(os.path.join(a.kit, "new_" + d)))
 
     kit = a.kit or tempfile.mkdtemp(prefix="regress_kit_")
     if not a.kit:
@@ -251,7 +274,11 @@ def main():
         shapes = {s: g for s, g in shapes.items() if g in a.groups.split(",") or g == "random"}
     if a.shapes:
         shapes = {s: shapes.get(s, "named") for s in a.shapes.split(",")}
-    slower = check(kit, shapes, a.dtypes.split(","), a.log, "0" if about["one_core"] else "")
+    try:
+        slower = check(kit, shapes, a.dtypes.split(","), a.log, "0" if about["one_core"] else "")
+    except Died as e:
+        print(e)
+        sys.exit(2)
     sys.exit(1 if slower else 0)
 
 
