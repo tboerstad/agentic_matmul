@@ -217,6 +217,10 @@ def pack_tile_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         return k >= (200 if n < 500 else 90)
 
 
+# This one and `pack_tile_split_gemm` are inlined by order: `_cascade` had them inside while
+# it was their only caller, and with calls instead small f64 products that never get here
+# took 1.05-1.1x as long (Emerald Rapids, 4 cores, 128x32x32).
+@always_inline
 def pack_tile_bands[dtype: DType](m: Int, n: Int, k: Int) -> Int:
     """How many bands to cut the rows into for `pack_tile_split_gemm` on 4
     cores, or 0 to leave the shape to the other kernels.
@@ -358,6 +362,7 @@ def pack_tile_gemm[
     scratch.release()
 
 
+@always_inline
 def pack_tile_split_gemm[
     dtype: DType
 ](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], row_bands: Int):

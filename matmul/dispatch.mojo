@@ -9,6 +9,8 @@ behind every pick live in README.md and docs/DESIGN.md.
 """
 
 from matmul.amx import (
+    _amx_geometry_bf16,
+    amx_bf16_gemm_geo,
     amx_awake,
     amx_note_awake,
     _HAS_AMX_FP16_TARGET,
@@ -29,12 +31,12 @@ from matmul.kpack import ksplit_packed_gemm
 from matmul.dotrows import dot_ksplit_gemm, dot_ksplit_ok, dot_rows_gemm, dot_rows_ok, dot_rows_work, dot_split_pays
 from matmul.fork_join import loop_under_way, pool_free, pool_is_warm, pool_ready, pool_warm_peek, sole_begin, sole_end
 from matmul.gemv import decode_gemv, gemv_cols_gemm, gemv_cols_ok
-from matmul.bf16few import bf16_bands_try, bf16_few_try, bf16_row_bands_try
+from matmul.bf16few import bf16_bands_try, bf16_few_gemm, bf16_few_try, bf16_row_bands_try
 from matmul.f16pick import f16_pick_range, f16_pick_try
 from matmul.bf16pick import PICK_AVX, bf16_four_range, bf16_four_try, bf16_pick, bf16_pick_gemm, bf16_pick_range
 from matmul.bf16rows import bf16_loop_gemm, bf16_rows_gemm, bf16_rows_ok, bf16_rows_workers, bf16_short_ok, bf16_short_sweep_ok, bf16_small_ok, bf16_sweep_cold_ok
 from matmul.f16rows import f16_rows_try
-from matmul.hilofew import f16_few_try
+from matmul.hilofew import f16_few_gemm, f16_few_try
 from matmul.hiloring import f16_ring_now, f16_ring_run
 from matmul.hiloslices import f16_slices_try
 from matmul.hilo import f16_hilo_gemm, f16_hilo_gemm_ok, f16_hilo_loop_ok, f16_hilo_small_ok
@@ -73,6 +75,7 @@ from matmul.rowstream import (
 )
 from matmul.shortk import SHORT_MAX_K, short_k_bands
 from matmul.smalltile import _ptr, chunk_sweep_gemm, deep_sweep_ok, few_rows_gemm, row_bands_gemm, small_cols_gemm, small_gemm, small_rows_gemm, small_sweep_ok
+from matmul.trial import trial_begin, trial_end, trial_enter, trial_leave
 from matmul.widestream import wide_stream_gemm, wide_stream_ok
 from matmul.widedots import WIDE_DOT_TRY_N, wide_dots_try
 from matmul.widen import widen_acquire, widen_inputs, widen_output, widen_release
@@ -725,6 +728,7 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
     ):
         return False
     var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    # From 100 rows `_trial_routes` has a loop time both, and this is where it starts.
     comptime if dtype == DType.float32 and not _HAS_AMX_FP16_TARGET:
         if m >= 200 and b_kb >= 64 and (k > 32 or m >= 380) and n % (4 * simd_width_of[dtype]()) == 0:
             return False
@@ -745,6 +749,48 @@ def _row_bands_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
         )
     else:
         return n > 20 and (n % 8 == 0 or n % 8 > 2) and m >= 8 * physical_cores() and b_kb < 400
+
+
+# Routes of f32 and f64 that a trial tells apart.
+comptime _BANDS = 0
+"""Rows split, B read in place (`_row_bands_ok`)."""
+comptime _TILES = 1
+"""Tiles that copy B as they go (`pack_tile_bands`)."""
+comptime _REST = 2
+"""The routes further down."""
+comptime _NO_TILES = 3
+"""f16 on AVX-512 (`_tile_trial`)."""
+
+
+@always_inline
+def _trial_routes[dtype: DType](m: Int, n: Int, k: Int) -> Int:
+    """The routes of an f32 or f64 product that change places with the machine, as
+    bits, or 0 to leave it on the default one. Every route adds up an element of
+    C in one chain of FMAs, so they give the same bits, except for one or two
+    columns past whole vectors in f64, which stay out. Measured on AVX-512 only."""
+    comptime F64 = 1 if dtype == DType.float64 else 0
+    if m < 64 or k < 16 or n <= 24 or physical_cores() != 4:
+        return 0
+    var mnk = m * n * k
+    if mnk < (1 << 19) or mnk > (1 << 27):
+        return 0
+    comptime if dtype == DType.float64:
+        if n % 8 == 1 or n % 8 == 2:
+            return 0
+    var b_kb = (n * k * size_of[Scalar[dtype]]()) >> 10
+    var bands = (
+        k <= 160 and mnk <= (1 << (24 - F64)) and b_kb >= 24 and b_kb < 400
+        and (k >= 32 or mnk < (1 << 21))
+    )
+    # Whole 4-vector tiles of columns, which `pack_tile_bands` leaves out in f32.
+    var whole = (
+        m >= 90 and k >= 100 and k <= 700 and n >= 128 and n <= 512 and mnk >= (1 << 20)
+        and n % (4 * simd_width_of[dtype]()) == 0
+    )
+    var tiles = whole or (mnk >= (1 << 20) and pack_tile_bands[dtype](m, n, k) > 0)
+    if not (bands or tiles):
+        return 0
+    return (1 << _REST) | ((1 if bands else 0) << _BANDS) | ((1 if tiles else 0) << _TILES)
 
 
 @always_inline
@@ -1975,6 +2021,10 @@ def matmul_dispatch[
                 if not _tiny_split[dtype](c, a, b, mnk):
                     small_gemm(c, a, b)
                 return
+            # Shapes whose fastest route changes with the machine.
+            comptime if CompilationTarget.has_avx512f():
+                if mnk >= (1 << 19) and _route_trial[dtype, precision](c, a, b):
+                    return
     comptime if (
         dtype == DType.bfloat16 or (dtype == DType.float16 and precision != Precision.FAST)
     ) and CompilationTarget.has_avx512f():
@@ -1990,16 +2040,175 @@ def matmul_dispatch[
             else:
                 _tiny_widened[dtype](c, a, b)
             return
+    comptime if (
+        (dtype == DType.bfloat16 or (dtype == DType.float16 and precision != Precision.FAST and not _HAS_AMX_FP16_TARGET))
+        and CompilationTarget.has_intel_amx() and CompilationTarget.has_avx512f()
+    ):
+        if _tile_trial_ok[dtype](a.rows, c.cols, a.cols):
+            _tile_trial[dtype, precision](c, a, b)
+            return
     _cascade[dtype, precision](c, a, b)
+
+
+@no_inline
+def _route_trial[
+    dtype: DType, precision: Precision
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]) -> Bool:
+    """C = A * B in f32 or f64 for a shape of `_trial_routes`, on the route that is
+    the fastest on this machine if the calls are a loop (matmul/trial.mojo).
+    False, with nothing done, for every other shape."""
+    var m = a.rows
+    var n = c.cols
+    var k = a.cols
+    var routes = _trial_routes[dtype](m, n, k)
+    if routes == 0:
+        return False
+    if not trial_enter() or not (pool_warm_peek() and pool_ready(4)):
+        _cascade[dtype, precision](c, a, b)
+        trial_leave()
+        return True
+    # The default is what `_cascade` runs.
+    var bands = pack_tile_bands[dtype](m, n, k) if m * n * k >= (1 << 20) else 0
+    var default = _BANDS if _row_bands_ok[dtype](m, n, k) else (_TILES if bands > 0 else _REST)
+    var t = trial_begin(
+        1 if dtype == DType.float32 else 2, m, n, k, routes | (1 << default), default, 30_000
+    )
+    if t.route == _BANDS:
+        if m * n * k < (1 << 21):
+            small_rows_gemm(c, a, b)
+        else:
+            row_bands_gemm(c, a, b)
+    elif t.route == _TILES:
+        pack_tile_split_gemm(c, a, b, bands if bands > 0 else 4)
+    else:
+        _cascade[dtype, precision](c, a, b, _REST)
+    trial_end(t)
+    trial_leave()
+    return True
+
+
+@always_inline
+def _tile_trial_ok[dtype: DType](m: Int, n: Int, k: Int) -> Bool:
+    """The f16 and bf16 products on an AMX part whose routes a loop times
+    (`_tile_trial`): those of up to a few dozen microseconds, where the speed of
+    the tile unit and of the cores next to it decides, and both differ between
+    machines. bf16 under 2^21 multiply-adds stays out: up to 2^19 it runs on one
+    core, which next to helpers that wait for work looks slower than it is on its own
+    (32x64x64 0.58x with a trial), and above that more shapes lost than gained
+    (183x110x43 0.84x, 56x126x176 0.92x). In f16 a K under 32 never gained. So does bf16 on one core, where the default
+    was level with the version of December 24."""
+    if m < 16 or n < 16:
+        return False
+    var work = m * n * k
+    comptime if dtype == DType.float16:
+        return k >= 32 and work >= (1 << 15) and work <= (1 << 23)
+    return k >= 16 and work >= (1 << 21) and work <= (1 << 23) and physical_cores() > 1
+
+
+@no_inline
+def _tile_trial[
+    dtype: DType, precision: Precision
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+    """C = A * B in f16 or bf16, in a loop on the route that `trial_begin` names
+    (matmul/trial.mojo). Route 0 is what `_cascade` runs, and the others are:
+
+            f16                              bf16
+        1   AVX-512                          main tile sweep, all cores
+        2   split of rows and columns on     split of rows on tiles, all cores
+            tiles, all cores
+        3   tiles on one core                few-row kernel on all cores up to 48
+                                             rows, else the row split on one
+
+    In f16 a loop wakes the pool, since a small one on one core would never find
+    out that all cores are faster. Too small for that, only the routes on one core
+    race, in a table entry of their own. The routes round differently, so the last
+    bits of a result can change from one call of a loop to another, as they already
+    can when the tile unit or the pool wakes up."""
+    comptime F16 = dtype == DType.float16
+    var cores = physical_cores()
+    var routes = 0
+    if trial_enter() and cores <= 4 and amx_bf16_usable():
+        if cores == 1:
+            routes = 0b1011
+        elif pool_warm_peek() and pool_ready(cores):
+            routes = 0b1111
+        elif F16:
+            var work = a.rows * c.cols * a.cols
+            if work >= (1 << 17) and loop_under_way() and pool_free():
+                routes = 0b1111
+            elif work <= (1 << 19):
+                routes = 0b1011
+                cores = 1
+    if routes == 0:
+        _cascade[dtype, precision](c, a, b)
+        trial_leave()
+        return
+    var t = trial_begin(
+        (3 if F16 else 4) + (0 if routes == 0b1111 or physical_cores() == 1 else 2),
+        a.rows, c.cols, a.cols, routes, 0, 100_000,
+    )
+    if t.route == 0:
+        _cascade[dtype, precision](c, a, b)
+    else:
+        comptime if dtype == DType.float16:
+            var done = False
+            if t.route == 3 and a.rows <= 48:
+                done = f16_few_gemm(
+                    rebind[Matrix[DType.float16]](c),
+                    rebind[Matrix[DType.float16]](a),
+                    rebind[Matrix[DType.float16]](b),
+                    1,
+                )
+            elif t.route != 1:
+                done = f16_hilo_gemm(
+                    rebind[Matrix[DType.float16]](c),
+                    rebind[Matrix[DType.float16]](a),
+                    rebind[Matrix[DType.float16]](b),
+                    cores if t.route == 2 else 1,
+                )
+            if not done:
+                # Also with an inf or a NaN.
+                _cascade[dtype, precision](c, a, b, _NO_TILES)
+        else:
+            if t.route == 3 and a.rows <= 48:
+                bf16_few_gemm(
+                    rebind[Matrix[DType.bfloat16]](c),
+                    rebind[Matrix[DType.bfloat16]](a),
+                    rebind[Matrix[DType.bfloat16]](b),
+                    cores,
+                )
+            elif t.route != 1:
+                bf16_rows_gemm(
+                    rebind[Matrix[DType.bfloat16]](c),
+                    rebind[Matrix[DType.bfloat16]](a),
+                    rebind[Matrix[DType.bfloat16]](b),
+                    cores if t.route == 2 else 1,
+                )
+            elif cores == 1:
+                amx_bf16_gemm(c, a, b)
+            else:
+                # With all threads whatever ran before, or its time in a trial
+                # says little about a loop of it.
+                var g = _amx_geometry_bf16(a.rows, a.cols, c.cols, True, True)
+                amx_bf16_gemm_geo(
+                    rebind[Matrix[DType.bfloat16]](c),
+                    rebind[Matrix[DType.bfloat16]](a),
+                    rebind[Matrix[DType.bfloat16]](b),
+                    g[0], g[1], g[2], cores, g[3], 0 if a.rows <= 48 else g[4],
+                )
+            amx_note_awake()
+    trial_end(t)
+    trial_leave()
 
 
 @no_inline
 def _cascade[
     dtype: DType, precision: Precision
-](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype]):
+](mut c: Matrix[dtype], a: Matrix[dtype], b: Matrix[dtype], forced: Int = -1):
     """The routes of `matmul_dispatch` past the smallest products. A
     function of its own because the compiler moves most of its size tests to
-    the top, where they cost every small product 10 ns or more."""
+    the top, where they cost every small product 10 ns or more. `forced` is
+    `_REST` or `_NO_TILES` where a trial (matmul/trial.mojo) wants that route."""
     # Only f16 has a FAST variant of the cascade's kernels (native f16
     # arithmetic); every other dtype instantiates them once.
     comptime FAST = precision == Precision.FAST and dtype == DType.float16
@@ -2042,14 +2251,16 @@ def _cascade[
                 return
 
     # Set when a tile kernel was the pick and had to decline: the others are not asked.
-    var tiles_off = False
+    var tiles_off = dtype == DType.float16 and forced == _NO_TILES
     # Set when the K split of matmul/hiloslices.mojo was asked here and declined, so
     # that an inf or a NaN doesn't make it run twice.
     var slices_asked = False
     # f16 with 10 to 32 columns, A split one K step ahead of the tile products
     # (matmul/hiloring.mojo). Ahead of the dot products from 10 or 11 columns.
     comptime if dtype == DType.float16 and not FAST and not _HAS_AMX_FP16_TARGET and CompilationTarget.has_intel_amx():
-        if n >= 10 and n <= 32 and m >= 22 and amx_bf16_usable() and f16_ring_now(m, n, k):
+        if tiles_off:
+            pass
+        elif n >= 10 and n <= 32 and m >= 22 and amx_bf16_usable() and f16_ring_now(m, n, k):
             if f16_ring_run(
                 rebind[Matrix[DType.float16]](c),
                 rebind[Matrix[DType.float16]](a),
@@ -2172,6 +2383,7 @@ def _cascade[
         # up, since a question to `pool_is_warm` counts as a call too.
         if (
             not on_amx
+            and forced != _REST
             and _row_bands_ok[dtype](m, n, k)
             and pool_warm_peek()
             and pool_ready(physical_cores())
@@ -2184,7 +2396,7 @@ def _cascade[
         # The same tiles with one piece of C per core. Under 2^20 multiply-adds
         # the small kernels below win in a loop (f32 80x72x100 0.90x, 90x80x101
         # 0.89x, f64 60x130x120 0.94x).
-        if not on_amx and mnk_s >= (1 << 20):
+        if not on_amx and forced != _REST and mnk_s >= (1 << 20):
             var bands = pack_tile_bands[dtype](m, n, k)
             if bands > 0:
                 pack_tile_split_gemm(c, a, b, bands)
